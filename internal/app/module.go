@@ -75,7 +75,36 @@ type Promotion struct {
 	TokenSHA256   string `json:"token_sha256,omitempty"`
 }
 
+type opRegistrar func(name string, h serve.Handler) error
+
+type agentModule struct {
+	app  *App
+	mode AgentMode
+}
+
+func (m agentModule) Configure(r *serve.Router) error {
+	return m.app.configureWith(func(name string, h serve.Handler) error {
+		return r.Register(name, func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
+			if err := m.app.AdmitAgentLive(name, raw, m.mode); err != nil {
+				return nil, err
+			}
+			return h(ctx, raw)
+		})
+	})
+}
+
+// AgentModule returns a serve.Module that exposes every jarvis.* operation
+// gated by AdmitAgentLive under mode. Human-only operations and
+// jarvis.inputs.get stay refused in default mode.
+func (a *App) AgentModule(mode AgentMode) serve.Module {
+	return agentModule{app: a, mode: mode}
+}
+
 func (a *App) Configure(r *serve.Router) error {
+	return a.configureWith(r.Register)
+}
+
+func (a *App) configureWith(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
 			return a.CampaignBudget(ctx)
@@ -341,14 +370,14 @@ func (a *App) Configure(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}
-	if err := a.configureInputs(r); err != nil {
+	if err := a.configureInputs(register); err != nil {
 		return err
 	}
-	return a.configureDiscovery(r)
+	return a.configureDiscovery(register)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.

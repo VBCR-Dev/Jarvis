@@ -533,7 +533,7 @@ func (a *App) appendInputsLog(line string) error {
 	return f.Sync()
 }
 
-func (a *App) configureInputs(r *serve.Router) error {
+func (a *App) configureInputs(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.inputs.put": handler(func(ctx context.Context, p inputsPutRequest) (struct {
 			Stored bool `json:"stored"`
@@ -579,7 +579,7 @@ func (a *App) configureInputs(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}

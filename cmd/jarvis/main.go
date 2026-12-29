@@ -10,11 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/mcpserver"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -169,8 +172,28 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+const defaultServeIdleExit = 5 * time.Minute
+
+func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
+	if opts.listen != "" {
+		if !filepath.IsAbs(opts.listen) || strings.ContainsRune(opts.listen, '\x00') {
+			return &exitError{code: exitUsage, err: errors.New("--listen needs an absolute socket path")}
+		}
+		opts.listen = filepath.Clean(opts.listen)
+	}
+	if opts.idleExitSet {
+		if opts.listen == "" {
+			return &exitError{code: exitUsage, err: errors.New("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")}
+		}
+		if opts.idleExit <= 0 || opts.idleExit > serve.MaxIdleExit {
+			return &exitError{code: exitUsage, err: fmt.Errorf("--idle-exit must be between 1ns and %s", serve.MaxIdleExit)}
+		}
+	}
+	if opts.mcpTokenFile != "" && opts.mcpListen == "" {
+		return &exitError{code: exitUsage, err: errors.New("--mcp-token-file requires --mcp-listen")}
+	}
+
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
@@ -180,7 +203,53 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return err
 	}
 	defer a.Close()
-	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+
+	var gw *mcpserver.Gateway
+	var mcpCaller *mcpserver.AppCaller
+	if opts.mcpListen != "" {
+		mcpCaller, err = mcpserver.NewAppCaller(ctx, a, app.AgentModeDefault)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mcpCaller.Close() }()
+		gw, err = mcpserver.Start(mcpserver.Config{
+			ListenAddr: opts.mcpListen,
+			TokenFile:  opts.mcpTokenFile,
+			App:        a,
+			Caller:     mcpCaller,
+			Mode:       app.AgentModeDefault,
+			Log:        stderr,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = gw.Close(shutCtx)
+		}()
+	}
+
+	if opts.listen != "" {
+		sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stopSig()
+		sockSrv, listenErr := serve.ListenSocket(sigCtx, serve.SocketConfig{
+			Path: opts.listen,
+			Options: serve.Options{
+				HardRules: true,
+				Modules:   []serve.Module{a.AgentModule(app.AgentModeDefault)},
+			},
+			IdleExit: opts.idleExit,
+			Log:      stderr,
+		})
+		if listenErr != nil {
+			return listenErr
+		}
+		_, _ = fmt.Fprintf(stderr, "jarvis serve: listening on %s (pid %d); idle exit %s\n", sockSrv.Path(), os.Getpid(), opts.idleExit)
+		err = sockSrv.Serve(sigCtx)
+	} else {
+		err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+	}
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.
 	err = errors.Join(err, shutdownGusset(2*time.Second))
@@ -189,6 +258,55 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	// captures it alongside the real stderr.
 	_, _ = drainGussetLogs(os.Stderr)
 	return err
+}
+
+func runMCP(ctx context.Context, rawOpts any, _ []string, _ io.Reader, _, stderr io.Writer) error {
+	opts := rawOpts.(*mcpFlags)
+	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	absRoot, _, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	a, err := app.New(sigCtx, app.Config{Root: absRoot})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+
+	var caller mcpserver.Caller
+	if opts.socket != "" {
+		if !filepath.IsAbs(opts.socket) || strings.ContainsRune(opts.socket, '\x00') {
+			return &exitError{code: exitUsage, err: errors.New("--socket needs an absolute socket path")}
+		}
+		caller, err = mcpserver.NewSocketCaller(sigCtx, filepath.Clean(opts.socket))
+		if err != nil {
+			return err
+		}
+	} else {
+		caller, err = mcpserver.NewAppCaller(sigCtx, a, app.AgentModeDefault)
+		if err != nil {
+			return err
+		}
+	}
+	defer func() { _ = caller.Close() }()
+
+	gw, err := mcpserver.Start(mcpserver.Config{
+		ListenAddr: opts.listen,
+		TokenFile:  opts.tokenFile,
+		App:        a,
+		Caller:     caller,
+		Mode:       app.AgentModeDefault,
+		Log:        stderr,
+	})
+	if err != nil {
+		return err
+	}
+	<-sigCtx.Done()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return gw.Close(shutCtx)
 }
 
 func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {

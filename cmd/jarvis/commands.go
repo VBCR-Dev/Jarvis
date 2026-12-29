@@ -238,6 +238,18 @@ type codegenFlags struct {
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	listen       string
+	idleExit     time.Duration
+	idleExitSet  bool
+	mcpListen    string
+	mcpTokenFile string
+}
+
+type mcpFlags struct {
+	rootFlags
+	listen    string
+	socket    string
+	tokenFile string
 }
 
 type opsFlags struct {
@@ -485,16 +497,36 @@ var commandRegistry = []*commandSpec{
 		name:        "serve",
 		tokens:      []string{"serve"},
 		group:       groupHost,
-		summary:     "Run the stdio JSON-RPC host plane for the workbench",
+		summary:     "Run the stdio or Unix-socket JSON-RPC host plane (and optional loopback MCP gateway)",
 		usage:       "jarvis serve [flags]",
 		serveLogged: true,
 		flags: func(fs *flag.FlagSet) any {
-			o := &serveFlags{}
+			o := &serveFlags{idleExit: defaultServeIdleExit}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.listen, "listen", "", "serve the agent-gated NDJSON host plane on an absolute Unix socket path")
+			fs.Var(optionalDurationFlag{value: &o.idleExit, set: &o.idleExitSet}, "idle-exit", "idle shutdown timeout for --listen (default 5m, max 24h)")
+			fs.StringVar(&o.mcpListen, "mcp-listen", "", "also serve the Bearer-authenticated loopback HTTP/WebSocket MCP gateway on 127.0.0.1:PORT")
+			fs.StringVar(&o.mcpTokenFile, "mcp-token-file", "", "absolute 0600 file path for the --mcp-listen launch Bearer token (default: private state dir)")
 			return o
 		},
 		run: runServe,
+	},
+	{
+		name:    "mcp",
+		tokens:  []string{"mcp"},
+		group:   groupHost,
+		summary: "Run the Bearer-authenticated loopback HTTP/WebSocket MCP gateway",
+		usage:   "jarvis mcp --listen 127.0.0.1:PORT [--socket /abs/path/jarvis.sock] [--token-file /abs/path/mcp.token] [--root DIR]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &mcpFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.listen, "listen", "127.0.0.1:0", "loopback-only bind address (must be 127.0.0.1:PORT)")
+			fs.StringVar(&o.socket, "socket", "", "optional absolute Unix socket path of a running `jarvis serve --listen` daemon to multiplex over")
+			fs.StringVar(&o.tokenFile, "token-file", "", "absolute 0600 file path for the per-launch Bearer token (default: private state dir)")
+			return o
+		},
+		run: runMCP,
 	},
 	{
 		name:    "gusset-check",

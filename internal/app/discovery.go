@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -54,14 +53,14 @@ type discoveryGetRequest struct {
 	OmitScreenshot     bool   `json:"omit_screenshot,omitempty"`
 }
 
-func (a *App) configureDiscovery(r *serve.Router) error {
-	if err := r.Register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
+func (a *App) configureDiscovery(register opRegistrar) error {
+	if err := register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
 		id, err := a.Discover(p)
 		return runID{id}, err
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
+	return register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
 		return a.runView(p.RunID, p.CursorRecords, nil, viewOptions{
 			KnownObservationID: p.KnownObservationID,
 			OmitScreenshot:     p.OmitScreenshot,

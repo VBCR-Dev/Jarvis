@@ -1,21 +1,30 @@
-# Agent CLI
+# Agent CLI and Runtime Transports
 
-Agents drive Jarvis from a shell. They do not need an MCP server or a
-long-lived `jarvis serve` pipe. Two shapes cover this:
+Agents can drive Jarvis from a shell, through a unified `manvi serve` host
+plane via dynamic Unix-socket proxying, or over a Bearer-authenticated loopback
+HTTP/WebSocket MCP gateway:
 
 - **`jarvis ops` and `jarvis call`** run one host-plane operation per process.
   They use the same `serve` server and handlers the workbench reaches over
   stdio, so no behaviour is implemented twice.
 - **`jarvis replay --events` and `jarvis discover --events`** run a workflow
   unattended. They stream NDJSON and stop at the first human gate.
+- **`jarvis serve --listen` + `manvi serve --module`** loads Jarvis dynamically
+  at runtime behind a single `manvi serve` sidecar connection without compiling
+  Jarvis into `manvi`. See [Dynamic Manvi proxy module](#dynamic-manvi-proxy-module).
+- **`jarvis serve --mcp-listen` / `jarvis mcp`** exposes a concurrent
+  loopback-only (`127.0.0.1`) HTTP and WebSocket MCP gateway with per-launch
+  random Bearer tokens for multi-client and browser-adjacent consumers. See
+  [Loopback HTTP/WebSocket MCP gateway](#loopback-httpwebsocket-mcp-gateway).
 - **Yolo mode** (`--yolo`, or `JARVIS_AGENT_MODE=yolo` in the agent's
   environment) lets an agent operate Jarvis as a person would. It answers gates
   on stdin, acts, takes over, promotes, and stores inputs. Every run and
   promotion it makes is recorded as the agent's. See [Yolo mode](#yolo-mode).
 
-Code: `cmd/jarvis/agent.go`, `cmd/jarvis/watch.go`, and `internal/app/agent.go`
-(the classification table and the gate), and `internal/app/operator.go`
-(agent attribution).
+Code: `cmd/jarvis/agent.go`, `cmd/jarvis/watch.go`, `cmd/jarvis/main.go`,
+`internal/app/agent.go` (the classification table and `AdmitAgent` /
+`AdmitAgentLive`), `internal/mcpserver/` (loopback HTTP/WebSocket MCP gateway),
+and `internal/app/operator.go` (agent attribution).
 
 ## `jarvis ops`
 
@@ -205,6 +214,98 @@ Two places still say "human" and are known residue:
 `operator.json` is the authority for both. The verifier reads neither actors
 nor unlisted files. That conclusion comes from reading the `dc-evidence` and
 `dc-verify` sources, not from a verified run.
+
+## Dynamic Manvi proxy module
+
+A host that already manages a `manvi serve` sidecar (such as WayLode) can reach
+`jarvis.*` operations over the same NDJSON stream without compiling Jarvis into
+`manvi`:
+
+1. **Start Jarvis on a peer-UID-authenticated Unix socket** (or let Manvi spawn
+   it from the declaration's `command`/`args`):
+
+   ```sh
+   jarvis serve --listen /abs/0700-dir/jarvis.sock --idle-exit 5m --root /path/to/Jarvis
+   ```
+
+   `jarvis serve --listen` reuses Manvi's `serve.ListenSocket` (`0700` directory,
+   `0600` socket, `SO_PEERCRED`/`LOCAL_PEERCRED` same-UID verification) and
+   registers `App.AgentModule(AgentModeDefault)`, gating every `jarvis.*` call
+   through `AdmitAgentLive`. `OpHumanOnly` operations (including
+   `jarvis.catalog.promote`, `jarvis.key.set`, `jarvis.run.takeover`, and
+   `jarvis.inputs.get`) stay refused with `E_AGENT_REFUSED`, while live
+   process-scoped operations (such as `jarvis.job.get` for polling async
+   `jarvis.doctor` jobs) are admitted after human-only checks pass.
+
+2. **Declare the external module** in a JSON file outside the repository:
+
+   ```json
+   {
+     "name": "jarvis",
+     "namespace": "jarvis",
+     "socket": "/abs/0700-dir/jarvis.sock",
+     "command": "/abs/path/to/jarvis",
+     "args": ["serve", "--listen", "/abs/0700-dir/jarvis.sock", "--idle-exit", "5m"]
+   }
+   ```
+
+   `command` and `args` are optional when `jarvis serve --listen` is already
+   running.
+
+3. **Authorize the declaration's SHA-256 fingerprint** in Manvi's MCP trust
+   store (`~/.config/manvi/mcp-trust.json`, `MANVI_MCP_TRUST_FILE`, or
+   `MANVI_MCP_TRUST`). Running `manvi serve --module /abs/jarvis-module.json`
+   before authorization fails closed and prints the exact `sha256:...`
+   fingerprint without spawning or dialing Jarvis.
+
+4. **Start `manvi serve` with `--module`** (repeatable, or via
+   `MANVI_SERVE_MODULES`):
+
+   ```sh
+   MANVI_MCP_TRUST="sha256:..." manvi serve --module /abs/jarvis-module.json
+   ```
+
+   At startup, `manvi serve` verifies trust, connects to the Unix socket,
+   inspects `hello`, registers only `<namespace>.*` (`jarvis.*`) operations on
+   `serve.Router`, and refuses reserved Manvi namespaces or operation name
+   collisions. `Manvi/scripts/check-consumers.sh` exercises this full path at
+   runtime.
+
+## Loopback HTTP/WebSocket MCP gateway
+
+For concurrent local MCP clients (Manvi agents, IDE MCP clients, or local
+browser-extension bridges such as Vani), Jarvis provides a loopback-only HTTP
+(`POST /mcp`) and WebSocket (`GET /mcp/ws` or `GET /mcp` with
+`Upgrade: websocket`) MCP gateway:
+
+```sh
+# Run alongside the Unix-socket daemon (zero controller-slot contention):
+jarvis serve --listen /abs/0700-dir/jarvis.sock --mcp-listen 127.0.0.1:8787
+
+# Or run standalone (direct in-process, or multiplexed over an existing socket):
+jarvis mcp --listen 127.0.0.1:8787 --socket /abs/0700-dir/jarvis.sock
+```
+
+Security and concurrency rules:
+
+- **Loopback-only binding:** `--mcp-listen` / `--listen` accepts only
+  `127.0.0.1:<port>` and refuses `0.0.0.0`, `::`, or non-loopback hosts.
+- **Per-launch random Bearer token:** Generated with `crypto/rand` and written
+  exclusively to a `0600` file in the user's private state directory (default
+  `$XDG_STATE_HOME/jarvis/mcp.token` / `~/.local/state/jarvis/mcp.token`,
+  overridable with `--mcp-token-file` / `--token-file`). The token is never
+  printed to stdout, stderr, or durable logs, and is removed on shutdown.
+- **Authentication and `Origin` guardrails:** Missing or invalid
+  `Authorization: Bearer <token>` headers are rejected with HTTP `401`. Any
+  cross-site `Origin` header (anything other than `http(s)://127.0.0.1` or
+  `http(s)://localhost`) is rejected with HTTP `403`.
+- **Concurrent MCP multiplexing:** Multiple clients can invoke `initialize`,
+  `tools/list`, and `tools/call` concurrently over HTTP and WebSocket without
+  controller-slot contention. Async operations such as `jarvis.doctor` are
+  polled via `jarvis.job.get` automatically.
+- **Agent gate:** Every `tools/call` request is gated through `AdmitAgentLive`,
+  keeping `OpHumanOnly` operations and `jarvis.inputs.get` excluded from
+  `tools/list` and refused with `E_AGENT_REFUSED` if invoked directly.
 
 ## Exit codes
 
