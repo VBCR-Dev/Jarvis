@@ -250,6 +250,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	steps := []workflow.Step{}
 	published := false
 	actions := 0
+	frameGate := newLumaFrameGate()
+	splitter := newSplitDecider(a.decideRouter)
+	fastPathHits := 0
+	var fastPathEvents []fastPathAuditEvent
 	capture := func(ctx context.Context) (computer.Observation, error) {
 		var last error
 		for attempt := 0; attempt < 3; attempt++ {
@@ -279,16 +283,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return computer.Observation{}, last
 	}
 	observedResult := func(o computer.Observation) tools.Result {
-		png, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		o.Screenshot.Base64 = ""
-		raw, err := json.Marshal(o)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: png}}}
+		res, _ := formatDiscoveryObservationResult(o, frameGate)
+		return res
 	}
 	register := func(name, description, schema string, fn tools.Handler) error {
 		return registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: name, Description: description, InputSchema: json.RawMessage(schema)}, Handler: fn, Group: tools.GroupCore})
@@ -303,16 +299,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
-		var args discoveryStepArgs
-		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
+	executeStep := func(ctx context.Context, args discoveryStepArgs) (computer.Observation, tools.Result) {
 		if published {
-			return tools.Result{Text: "capability already frozen", IsError: true}
+			return computer.Observation{}, tools.Result{Text: "capability already frozen", IsError: true}
 		}
 		if actions >= discoveryMaxActions {
-			return tools.Result{Text: "40 action limit reached", IsError: true}
+			return computer.Observation{}, tools.Result{Text: "40 action limit reached", IsError: true}
 		}
 		actions++
 		e.mu.Lock()
@@ -323,7 +315,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		e.mu.Unlock()
 		ladder, err := discoveryTargetSelector(args)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
 		}
 		target := ""
 		if args.Kind != "conclude" {
@@ -331,11 +323,11 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		step, err := discoveryStepFromArgs(fmt.Sprintf("step_%02d", actions), target, args, req.Inputs)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
 		}
 		if args.Kind == "conclude" {
 			steps = append(steps, step)
-			return tools.Result{Text: "recorded conclude " + args.Outcome}
+			return computer.Observation{}, tools.Result{Text: "recorded conclude " + args.Outcome}
 		}
 		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}}
 		currentSteps := []workflow.Step{step}
@@ -345,15 +337,15 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(actions), Application: binding.Profile.Application, Description: "Scoped discovery activity", Parameters: params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
 		raw, err := json.Marshal(capability)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
 		}
 		program, err := workflow.Compile(raw)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
 		}
 		run, err := computer.StartRun(ctx, computer.RunOptions{Program: program, Inputs: req.Inputs, Desktop: client, Session: s, Privacy: privacy, OnRecord: record})
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
 		}
 		e.mu.Lock()
 		e.run = run
@@ -384,15 +376,31 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			}
 		}
 		if stopErr := stopDiscoveryAfterStep(e.cancel, result, err); stopErr != nil {
-			return tools.Result{Text: clean(stopErr.Error()), IsError: true}
+			return computer.Observation{}, tools.Result{Text: clean(stopErr.Error()), IsError: true}
 		}
 		targets[target] = ladder
 		steps = append(steps, step)
 		o, err := capture(ctx)
 		if err != nil {
+			return computer.Observation{}, tools.Result{Text: err.Error(), IsError: true}
+		}
+		if splitter != nil {
+			// Run bounded step_done verification asynchronously on the fast decide.Router.
+			doneCh := splitter.checkStepDoneAsync(ctx, req.Task, o)
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+			}
+		}
+		return o, observedResult(o)
+	}
+	if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
+		var args discoveryStepArgs
+		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		return observedResult(o)
+		_, res := executeStep(ctx, args)
+		return res
 	}); err != nil {
 		failure = err
 		return
@@ -434,27 +442,50 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
-	if err != nil {
-		failure = err
-		return
+	var outcome agent.Outcome
+	fastPathCompleted := false
+	if _, grammarOK := parseInstantGrammar(strings.TrimSpace(req.Task), nil, binding.Policy); grammarOK {
+		if initObs, capErr := capture(ctx); capErr == nil {
+			if match, audit, ok := matchInstantCommand(req.Task, &initObs, binding.Policy, req.Inputs); ok {
+				_, stepRes := executeStep(ctx, match.StepArgs)
+				if !stepRes.IsError {
+					audit.Executed = true
+					fastPathHits++
+					fastPathCompleted = true
+				} else {
+					audit.DeclineReason = "execution_failed"
+				}
+				fastPathEvents = append(fastPathEvents, audit)
+			} else {
+				fastPathEvents = append(fastPathEvents, audit)
+			}
+		}
 	}
-	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
-	if err != nil {
-		failure = err
-		return
-	}
-	names := []string{}
-	for _, p := range params {
-		names = append(names, p.Name)
-	}
-	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
-	if err != nil {
-		failure = err
-	}
-	if !published && failure == nil {
-		failure = errors.New("discovery ended without a compiled capability")
+	var fixtureUsed string
+	if !fastPathCompleted {
+		provider, used, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
+		if err != nil {
+			failure = err
+			return
+		}
+		fixtureUsed = used
+		system := discoverySystemPrompt(DiscoveryPromptRevision)
+		loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+		if err != nil {
+			failure = err
+			return
+		}
+		names := []string{}
+		for _, p := range params {
+			names = append(names, p.Name)
+		}
+		outcome, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
+		if err != nil {
+			failure = err
+		}
+		if !published && failure == nil {
+			failure = errors.New("discovery ended without a compiled capability")
+		}
 	}
 	// A cancelled run must still record what it spent, so the evidence read
 	// keeps the caller's values but not its cancellation; Snapshot bounds the
@@ -477,19 +508,40 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	e.mu.Unlock()
 	metadata := struct {
-		Model          string          `json:"model"`
-		PromptRevision string          `json:"prompt_revision"`
-		Provider       string          `json:"provider"`
-		Fixture        string          `json:"fixture,omitempty"`
-		Live           bool            `json:"live"`
-		EvidenceClass  string          `json:"evidence_class"`
-		Published      bool            `json:"published"`
-		Steps          int             `json:"model_steps"`
-		ToolCalls      int             `json:"tool_calls"`
-		Usage          llm.Usage       `json:"usage"`
-		Budget         budget.Snapshot `json:"budget"`
-		PriceRevision  string          `json:"price_revision"`
-	}{DiscoveryModel, DiscoveryPromptRevision, req.Provider, fixtureUsed, discoveryLive(req.Provider), discoveryEvidenceClass(req.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
+		Model          string               `json:"model"`
+		PromptRevision string               `json:"prompt_revision"`
+		Provider       string               `json:"provider"`
+		Fixture        string               `json:"fixture,omitempty"`
+		Live           bool                 `json:"live"`
+		EvidenceClass  string               `json:"evidence_class"`
+		Published      bool                 `json:"published"`
+		Steps          int                  `json:"model_steps"`
+		ToolCalls      int                  `json:"tool_calls"`
+		Usage          llm.Usage            `json:"usage"`
+		Budget         budget.Snapshot      `json:"budget"`
+		PriceRevision  string               `json:"price_revision"`
+		LumaGateSkips  int                  `json:"luma_gate_skips,omitempty"`
+		FastPathHits   int                  `json:"fast_path_hits,omitempty"`
+		FastPathEvents []fastPathAuditEvent `json:"fast_path_events,omitempty"`
+		SplitDecider   []splitDecisionAudit `json:"split_decider,omitempty"`
+	}{
+		Model:          DiscoveryModel,
+		PromptRevision: DiscoveryPromptRevision,
+		Provider:       req.Provider,
+		Fixture:        fixtureUsed,
+		Live:           discoveryLive(req.Provider),
+		EvidenceClass:  discoveryEvidenceClass(req.Provider),
+		Published:      published,
+		Steps:          outcome.Steps,
+		ToolCalls:      outcome.ToolCalls,
+		Usage:          outcome.Usage,
+		Budget:         snapshot,
+		PriceRevision:  campaignPriceRevision,
+		LumaGateSkips:  frameGate.skipCount(),
+		FastPathHits:   fastPathHits,
+		FastPathEvents: fastPathEvents,
+		SplitDecider:   splitter.snapshot(),
+	}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
 		failure = err
 	}

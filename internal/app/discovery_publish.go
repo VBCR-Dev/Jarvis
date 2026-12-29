@@ -25,6 +25,7 @@ type discoveryStepArgs struct {
 	Next       string              `json:"next"`
 	Otherwise  string              `json:"otherwise"`
 	Predicate  workflow.Predicate  `json:"predicate"`
+	ScrollY    int64               `json:"scroll_y,omitempty"`
 }
 
 type discoveryPublishArgs struct {
@@ -107,7 +108,7 @@ func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map
 		step.Effect = "change"
 	}
 	switch args.Kind {
-	case "press", "set_value", "extract", "wait", "branch":
+	case "press", "click", "set_value", "scroll", "extract", "wait", "branch":
 		if target == "" {
 			return workflow.Step{}, errors.New("step needs a target")
 		}
@@ -119,6 +120,12 @@ func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map
 		}
 	default:
 		return workflow.Step{}, fmt.Errorf("unsupported step kind %q", args.Kind)
+	}
+	if args.Kind == "scroll" {
+		if args.ScrollY == 0 || args.ScrollY < -20 || args.ScrollY > 20 {
+			return workflow.Step{}, errors.New("invalid scroll_y value")
+		}
+		step.Input = workflow.Ref{Source: "literal", Literal: workflow.Value{Type: "integer", Integer: args.ScrollY}}
 	}
 	if args.Kind == "set_value" {
 		if _, ok := inputs[args.Parameter]; !ok {
