@@ -1,21 +1,38 @@
-# Agent CLI
+# Agent CLI and Runtime Bridge
 
-Agents drive Jarvis from a shell. They do not need an MCP server or a
-long-lived `jarvis serve` pipe. Two shapes cover this:
+Agents can drive Jarvis either from one-shot shell commands or over a persistent
+Unix-socket daemon and stdio MCP bridge:
 
 - **`jarvis ops` and `jarvis call`** run one host-plane operation per process.
   They use the same `serve` server and handlers the workbench reaches over
   stdio, so no behaviour is implemented twice.
 - **`jarvis replay --events` and `jarvis discover --events`** run a workflow
   unattended. They stream NDJSON and stop at the first human gate.
+- **`jarvis serve --listen PATH [--idle-exit D]`** runs a persistent Unix-socket
+  host-plane daemon (via Manvi's `serve.ListenSocket`) with `0700` directory
+  permissions, `0600` socket permissions, symlink rejection, and kernel peer-UID
+  verification (`SO_PEERCRED`/`LOCAL_PEERCRED`). Active runs and background jobs
+  are reported via `BackgroundActivity` so the daemon stays alive while work is
+  in flight and exits cleanly after `--idle-exit` (default `5m`) once idle.
+- **`jarvis mcp [--socket PATH] [--idle-exit D] [--root DIR] [--yolo]`** speaks
+  JSON-RPC 2.0 MCP (`2024-11-05` through `2025-11-25`) over stdio (reserving
+  stdout strictly for JSON-RPC frames and writing diagnostics to stderr) and
+  bridges tool calls to a persistent `jarvis serve --listen` daemon, lazily
+  starting one when needed.
+- **Agent Plugin 1.0 manifest** (`plugins/jarvis/plugin.json` and
+  `plugins/jarvis/mcp.json`) lets Manvi's `mcp.Manager` discover Jarvis at
+  runtime. Discovery remains fail-closed until the operator authorizes the exact
+  SHA-256 `Fingerprint` in `mcp-trust.json` or `MANVI_MCP_TRUST`.
 - **Yolo mode** (`--yolo`, or `JARVIS_AGENT_MODE=yolo` in the agent's
   environment) lets an agent operate Jarvis as a person would. It answers gates
   on stdin, acts, takes over, promotes, and stores inputs. Every run and
-  promotion it makes is recorded as the agent's. See [Yolo mode](#yolo-mode).
+  promotion it makes is recorded as the agent's. `jarvis.inputs.get` stays
+  refused in every mode over `call` and `mcp`. See [Yolo mode](#yolo-mode).
 
-Code: `cmd/jarvis/agent.go`, `cmd/jarvis/watch.go`, and `internal/app/agent.go`
-(the classification table and the gate), and `internal/app/operator.go`
-(agent attribution).
+Code: `cmd/jarvis/agent.go`, `cmd/jarvis/mcp.go`, `cmd/jarvis/watch.go`,
+`internal/app/agent.go` (the classification table and `AdmitAgent` /
+`AdmitAgentPersistent`), `internal/app/mcp_tools.go` (typed MCP tool schemas),
+and `internal/app/operator.go` (agent attribution).
 
 ## `jarvis ops`
 

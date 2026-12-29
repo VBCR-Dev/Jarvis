@@ -14,7 +14,7 @@ func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
 		"doctor", "discover", "budget", "compile", "replay", "drift",
 		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
-		"serve", "gusset-check", "ops", "call", "logs",
+		"serve", "mcp", "gusset-check", "ops", "call", "logs",
 	}
 	if len(commandRegistry) != len(allCommands) {
 		t.Fatalf("commandRegistry has %d commands, want %d", len(commandRegistry), len(allCommands))
@@ -55,7 +55,8 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"catalog promote": {"root", "id", "revision", "approval-token", "approvers"},
 		"catalog history": {"root", "id"},
 		"codegen":         {"root", "capability", "out"},
-		"serve":           {"root", "broker", "verifier", "bank"},
+		"serve":           {"root", "broker", "verifier", "bank", "listen", "idle-exit"},
+		"mcp":             {"root", "broker", "verifier", "bank", "socket", "idle-exit", "yolo"},
 		"gusset-check":    nil,
 		"ops":             {"root", "timeout", "yolo"},
 		"call":            {"root", "timeout", "yolo", "params"},

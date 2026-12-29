@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "jarvis",
+  "version": "0.1.0",
+  "description": "Jarvis desktop computer-use and inputs host plane over a persistent Unix-socket daemon.",
+  "author": {
+    "name": "Jarvis Contributors"
+  },
+  "homepage": "https://jarvis.vbcr.dev/",
+  "capabilities": [
+    "tools"
+  ]
+}

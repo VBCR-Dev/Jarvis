@@ -192,6 +192,18 @@ func (j *jobRegistry) cancel(id string) (JobView, error) {
 	return view, nil
 }
 
+func (j *jobRegistry) activeCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	count := 0
+	for _, job := range j.jobs {
+		if job.running {
+			count++
+		}
+	}
+	return count
+}
+
 func asyncHandler[P, R any](a *App, operation string, limit time.Duration, fn func(context.Context, P) (R, error)) serve.Handler {
 	return handler(func(_ context.Context, p P) (JobView, error) {
 		return a.jobs.start(a.ctx, operation, limit, func(ctx context.Context) (json.RawMessage, error) {

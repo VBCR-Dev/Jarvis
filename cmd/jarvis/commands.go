@@ -238,6 +238,17 @@ type codegenFlags struct {
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	listen      string
+	idleExit    time.Duration
+	idleExitSet bool
+}
+
+type mcpFlags struct {
+	rootFlags
+	hostBinaryFlags
+	socket   string
+	idleExit time.Duration
+	yolo     bool
 }
 
 type opsFlags struct {
@@ -485,16 +496,35 @@ var commandRegistry = []*commandSpec{
 		name:        "serve",
 		tokens:      []string{"serve"},
 		group:       groupHost,
-		summary:     "Run the stdio JSON-RPC host plane for the workbench",
-		usage:       "jarvis serve [flags]",
+		summary:     "Run the JSON-RPC host plane on stdio or a persistent Unix socket",
+		usage:       "jarvis serve [--listen PATH [--idle-exit D]] [flags]",
 		serveLogged: true,
 		flags: func(fs *flag.FlagSet) any {
-			o := &serveFlags{}
+			o := &serveFlags{idleExit: defaultServeIdleExit}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.listen, "listen", "", "absolute Unix socket path for persistent daemon mode (0600 socket, peer-UID checked)")
+			fs.Var(optionalDurationFlag{value: &o.idleExit, set: &o.idleExitSet}, "idle-exit", "with --listen: exit after this `duration` with no client and no active run or job (default 5m)")
 			return o
 		},
 		run: runServe,
+	},
+	{
+		name:    "mcp",
+		tokens:  []string{"mcp"},
+		group:   groupHost,
+		summary: "Run the stdio MCP bridge backed by a persistent jarvis serve --listen daemon",
+		usage:   "jarvis mcp [--socket PATH] [--idle-exit D] [--root DIR] [--yolo] [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &mcpFlags{idleExit: defaultServeIdleExit}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.socket, "socket", "", "Unix socket path of jarvis serve --listen daemon (default: per-root runtime socket; also JARVIS_MCP_SOCKET)")
+			fs.DurationVar(&o.idleExit, "idle-exit", defaultServeIdleExit, "idle-exit duration passed when lazily starting jarvis serve --listen")
+			fs.BoolVar(&o.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit human-only ops except jarvis.inputs.get")
+			return o
+		},
+		run: runMCP,
 	},
 	{
 		name:    "gusset-check",

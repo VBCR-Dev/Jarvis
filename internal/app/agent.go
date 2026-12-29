@@ -185,6 +185,21 @@ func AgentAsync(op string) bool { return agentOps[op].async }
 // AdmitAgent decides whether a one-shot agent call may send op with params.
 // inline reports that params came from the command line. Nil admits.
 func (a *App) AdmitAgent(op string, params json.RawMessage, inline bool, mode AgentMode) *serve.Error {
+	return a.admitAgent(op, params, inline, mode, false)
+}
+
+// AdmitAgentPersistent decides whether an agent connected to a persistent
+// `jarvis serve --listen` daemon (such as `jarvis mcp`) may invoke op with
+// params. It enforces the exact same OpHumanOnly-before-OpProcessScoped order
+// as AdmitAgent: OpHumanOnly ops, non-safe jarvis.run.control kinds, and
+// jarvis.inputs.get stay refused by default (and jarvis.inputs.get stays
+// refused in every mode, including yolo), while OpProcessScoped ops are
+// admitted because the persistent daemon holds live runs and jobs.
+func (a *App) AdmitAgentPersistent(op string, params json.RawMessage, mode AgentMode) *serve.Error {
+	return a.admitAgent(op, params, false, mode, true)
+}
+
+func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode AgentMode, persistent bool) *serve.Error {
 	if op == serve.OpHello {
 		return nil
 	}
@@ -201,15 +216,16 @@ func (a *App) AdmitAgent(op string, params json.RawMessage, inline bool, mode Ag
 		}
 	}
 	switch {
-	case p.class == OpHumanOnly && mode == AgentModeYolo && p.live:
+	case p.class == OpHumanOnly && mode == AgentModeYolo && p.live && !persistent:
 		return refuse(ErrProcessScoped, "%s needs a live run or credential that a one-shot call does not hold; in yolo mode answer it on jarvis replay|discover --events --yolo stdin, and set GEMINI_API_KEY in the environment", op)
-	case p.class == OpHumanOnly && mode == AgentModeYolo && p.yolo:
+	case p.class == OpHumanOnly && mode == AgentModeYolo && (p.yolo || (persistent && p.live)):
 	case p.class == OpHumanOnly && mode == AgentModeYolo:
 		return refuse(ErrAgentRefused, "%s stays refused in yolo mode: it prints a stored secret and no run needs it", op)
 	case p.class == OpHumanOnly:
 		return refuse(ErrAgentRefused, "%s is human-only: it approves, acts, promotes, sets a credential, reads or writes a sensitive input, or writes an export", op)
-	case p.class == OpProcessScoped:
+	case p.class == OpProcessScoped && !persistent:
 		return refuse(ErrProcessScoped, "%s addresses a run or job held in the memory of the process that started it; a one-shot call has none. Use jarvis replay --events or jarvis discover --events", op)
+	case p.class == OpProcessScoped && persistent:
 	case p.class == OpAgent:
 	default:
 		return refuse(ErrAgentRefused, "%s has no usable classification", op)
