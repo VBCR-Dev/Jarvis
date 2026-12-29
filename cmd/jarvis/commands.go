@@ -170,6 +170,7 @@ type replayFlags struct {
 	inputs     string
 	fault      string
 	variant    string
+	mode       string
 	assisted   bool
 	unattended bool
 }
@@ -341,6 +342,7 @@ var commandRegistry = []*commandSpec{
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.StringVar(&o.mode, "mode", "drive", "execution mode (drive|dry_run|background|guide)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
 			addRunWatchFlags(fs, &o.runWatchFlags)

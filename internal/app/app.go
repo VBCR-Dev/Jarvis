@@ -54,6 +54,7 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
+	Mode           computer.SessionMode      `json:"mode,omitempty"`
 	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
@@ -502,6 +503,11 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	mode, err := computer.NormalizeSessionMode(req.Mode)
+	if err != nil {
+		return "", err
+	}
+	req.Mode = mode
 	if req.Tenant != "north" && req.Tenant != "south" {
 		return "", errors.New("tenant must be north or south")
 	}
@@ -577,6 +583,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		RunID:           e.view.RunID,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
+		Mode:            req.Mode,
 		BankDirName:     e.view.RunID,
 		ExtraArgs:       extraArgs,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
@@ -648,7 +655,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted, Mode: req.Mode})
 	if err != nil {
 		failure = err
 		recorder.file.Close()

@@ -15,6 +15,7 @@ type bankSessionOptions struct {
 	RunID               string
 	Tenant              string
 	PID                 uint32
+	Mode                computer.SessionMode
 	BankDirName         string
 	ExtraArgs           []string
 	ReadOnlyTargets     []computer.Selector
@@ -58,10 +59,18 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 		}
 		pid = uint32(bank.cmd.Process.Pid)
 	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
+	// No deadline of Jarvis's own: AttachReadyWithMode bounds itself (25 s) and
 	// lets an attempt in flight finish, where a shorter deadline here would cut
 	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	var (
+		session   computer.Session
+		admission computer.AttachmentReadiness
+	)
+	if opts.Mode == "" || opts.Mode == computer.ModeDrive {
+		session, admission, err = client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	} else {
+		session, admission, err = client.AttachReadyWithMode(ctx, opts.RunID, pid, opts.ReadOnlyTargets, opts.Mode)
+	}
 	if opts.OnAdmission != nil {
 		opts.OnAdmission(admission)
 	}
