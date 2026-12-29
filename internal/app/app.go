@@ -44,6 +44,7 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	voice          voiceState
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -267,6 +268,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.StopVoice()
 	a.mu.Lock()
 	c := a.client
 	pending := make([]*runEntry, 0, len(a.runs))
