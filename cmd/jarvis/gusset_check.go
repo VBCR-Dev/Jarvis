@@ -25,6 +25,9 @@ func gussetCheck(ctx context.Context, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err := gussetcheck.SelfTest(ctx)
+	if err == nil {
+		err = gussetcheck.CheckPolicyGate(ctx)
+	}
 	// Bounded, like serve's exit: Close joins without a limit, so a stuck
 	// engine would hang the check it is supposed to report on.
 	err = errors.Join(err, gussetcheck.Shutdown(2*time.Second))
@@ -35,6 +38,6 @@ func gussetCheck(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("gusset-check: %w", err)
 	}
-	_, err = fmt.Fprintln(out, "gusset-check: ok (parity, match-any, panic firewall)")
+	_, err = fmt.Fprintln(out, "gusset-check: ok (parity, match-any, panic firewall, jarvis.policy_gate)")
 	return err
 }

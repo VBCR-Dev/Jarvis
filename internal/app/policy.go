@@ -26,15 +26,16 @@ type PolicySelector struct {
 // may only narrow it — never widen windows, targets, kinds, effects, or the
 // unattended_change flag.
 type PolicyDocument struct {
-	SchemaVersion      int              `json:"schema_version"`
-	Application        string           `json:"application"`
-	Windows            []string         `json:"windows"`
-	EditableFields     []PolicySelector `json:"editable_fields"`
-	ReadOnlyTargets    []PolicySelector `json:"read_only_targets"`
-	PermittedStepKinds []string         `json:"permitted_step_kinds"`
-	PermittedEffects   []string         `json:"permitted_effects"`
-	SensitiveTargets   []PolicySelector `json:"sensitive_targets"`
-	UnattendedChange   bool             `json:"unattended_change"`
+	SchemaVersion                   int              `json:"schema_version"`
+	Application                     string           `json:"application"`
+	Windows                         []string         `json:"windows"`
+	EditableFields                  []PolicySelector `json:"editable_fields"`
+	ReadOnlyTargets                 []PolicySelector `json:"read_only_targets"`
+	PermittedStepKinds              []string         `json:"permitted_step_kinds"`
+	PermittedEffects                []string         `json:"permitted_effects"`
+	SensitiveTargets                []PolicySelector `json:"sensitive_targets"`
+	UnattendedChange                bool             `json:"unattended_change"`
+	RequirePreEncodePasswordMasking *bool            `json:"require_pre_encode_password_masking,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -103,7 +104,16 @@ func (p PolicyDocument) validate() error {
 			}
 		}
 	}
+	if p.RequirePreEncodePasswordMasking != nil && !*p.RequirePreEncodePasswordMasking {
+		return errors.New("policy cannot disable pre-encode password-manager masking")
+	}
 	return nil
+}
+
+// RequiresPreEncodePasswordMasking reports whether the policy mandates
+// pre-encode password-manager pixel masking on every broker capture request.
+func (p PolicyDocument) RequiresPreEncodePasswordMasking() bool {
+	return p.RequirePreEncodePasswordMasking == nil || *p.RequirePreEncodePasswordMasking
 }
 
 func (s PolicySelector) validate() error {

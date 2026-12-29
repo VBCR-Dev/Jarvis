@@ -73,7 +73,11 @@ func TestMain(m *testing.M) {
 			if os.Getenv("JARVIS_DIAGNOSTIC_PROBE_DELAY") == "1" {
 				time.Sleep(2 * time.Second)
 			}
-			result = []byte(`{"qualification":"fixture"}`)
+			if os.Getenv("JARVIS_DIAGNOSTIC_NO_PRE_ENCODE_MASKING") == "1" {
+				result = []byte(`{"qualification":"fixture"}`)
+			} else {
+				result = []byte(`{"qualification":"fixture","screen_capture":{"pre_encode_password_masking":true}}`)
+			}
 		case "attach":
 			attachAttempts++
 			if os.Getenv("JARVIS_DIAGNOSTIC_ATTACH_FAIL") == "1" {
@@ -324,5 +328,35 @@ func TestCloseCancelsBlockedRunAndRetiresAdmission(t *testing.T) {
 	}
 	if _, err := a.Start(req); err == nil {
 		t.Fatal("closed app admitted another run")
+	}
+}
+
+func TestBrokerWithoutPreEncodePasswordMaskingIsRejected(t *testing.T) {
+	t.Setenv("JARVIS_DIAGNOSTIC_NO_PRE_ENCODE_MASKING", "1")
+	log := filepath.Join(t.TempDir(), "broker-ops")
+	t.Setenv("JARVIS_DIAGNOSTIC_LOG", log)
+	a, req := diagnosticApp(t, "Diagnostic bank")
+	id, err := a.Start(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	view, err := a.Wait(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view.Error, "pre-encode password-manager masking") {
+		t.Fatalf("broker without pre-encode password-manager masking was not rejected: %q", view.Error)
+	}
+	if view.Observation != nil {
+		t.Fatal("capture succeeded against a broker without pre-encode password-manager masking")
+	}
+	ops, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ops), "observe\n") || strings.Contains(string(ops), "attach\n") {
+		t.Fatalf("broker was attached or observed despite lacking pre-encode masking: %s", ops)
 	}
 }

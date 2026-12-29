@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bank-demo", "crates/desktop-ui", "crates/workbench"]
+members = ["crates/bank-demo", "crates/desktop-ui", "crates/jarvis-policy-gate", "crates/workbench"]
 
 [workspace.package]
 version = "0.2.0"

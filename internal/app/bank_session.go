@@ -39,6 +39,15 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 	if err != nil {
 		return nil, err
 	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	probe, probeErr := client.Probe(probeCtx)
+	probeCancel()
+	if probeErr != nil {
+		return nil, errors.Join(fmt.Errorf("broker probe failed: %w", probeErr), a.discardBroker(client))
+	}
+	if !computer.HasPreEncodePasswordMasking(probe) {
+		return nil, errors.Join(errors.New("broker does not advertise pre-encode password-manager masking"), a.discardBroker(client))
+	}
 	pid := opts.PID
 	var bank *ownedBank
 	if pid == 0 {
