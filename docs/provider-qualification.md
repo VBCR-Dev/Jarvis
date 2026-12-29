@@ -1,34 +1,64 @@
-# Live Gemini qualification
+# Live Provider Qualification
 
-The adapter's mock-wire and saved-history tests have passed. No credentialed
-Gemini qualification has run in this checkout. These checks require a credential
-entered locally; do not put it in a capability, command argument, evidence export,
-repository file, or chat. The workbench stores its credential only in memory.
+The adapter mock-wire and saved-history tests have passed. No credentialed live
+provider qualification has run in this checkout. These checks require a
+credential entered locally; do not put it in a capability, command argument,
+evidence export, repository file, or chat. The workbench stores credentials
+only in memory.
 
-The configured stable identifier is `gemini-3.8-flash`, with image input and
-function calling documented by [Google's model reference](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash).
-The campaign ledger conservatively uses the published 2027 standard token prices,
-above the current promotional rates, and reserves before every HTTP attempt.
-[Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
+Jarvis separates model usage into two explicit roles configured in
+`.local/model-profile.json` (defaulting to `gemini` / `gemini-3.8-flash` for
+both roles when no custom profile is present):
 
-## End-to-end procedure
+- **Planner (`planner`)**: Multimodal tool-calling models used for workflow
+  discovery (`App.Discover`) across Manvi's `llm.Provider` adapters (`gemini`,
+  `anthropic`, `bedrock`, `xai`, `local`, `openaicompat`, plus offline
+  `fixture`).
+- **Decider (`decider`)**: Bounded multiple-choice models or services used for
+  assisted recovery (`App.Assist`) and bounded verification choices. Supports
+  any Manvi `llm.Provider` adapter as well as Vani `decide`-style HTTP (`jev`
+  via `/v1/systemone` or `/v1beta/decisions`) and Unix-socket (`lappi`)
+  backends, with ordered fallback and optional non-acting shadow evaluation.
 
-1. Build the pinned sources and run `./build/jarvis doctor` from the same launch
-   environment as discovery. Require working accessibility and selected-window
-   capture; a credential-presence flag does not prove provider access.
-2. Run a live discovery against the synthetic bank:
+Spend is tracked per role and per backend under
+`.local/spend/<YYYY-MM-DD>/<role>-<backend>.json` using Manvi's
+`llm/budget` pricing catalog (with local models metered at zero cost) and
+enforces configurable daily caps before each HTTP attempt.
+
+---
+
+## Gate 1: Multimodal Planner Qualification (`App.Discover`)
+
+Applies to any `planner` provider/model pair (default: `gemini-3.8-flash`,
+with image input and function calling documented by
+[Google's model reference](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash)
+and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)).
+
+1. **Preflight & credentials**: Build the pinned sources and run
+   `./build/jarvis doctor` from the same launch environment as discovery.
+   Require working accessibility, selected-window capture, and a configured
+   credential for every provider referenced by the active profile (e.g.
+   `gemini_credential`, `anthropic_credential`, `xai_credential`,
+   `bedrock_credential`, `openaicompat_credential`). A credential-presence flag
+   does not prove provider access.
+2. **Live multimodal discovery**: Run discovery against the synthetic bank
+   (using the active profile's `planner` or overriding with `--provider`):
 
    ```text
    ./build/jarvis discover --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
    ```
 
-3. Inspect that run's desktop journal, masked frames and public model session.
-   Require, in order: scoped screenshot; actual model tool decision; admitted
-   and dispatched native execution; a fresh screenshot supplied as the tool
-   result; and a subsequent actual model decision. An offered tool or a compiled
-   artifact alone does not prove this sequence. Account changes additionally
-   require the actual human approval checkpoint.
-4. Continue using the private saved session for that exact run:
+3. **Ordered observation/tool/result proof**: Inspect that run's desktop
+   journal, masked frames, `discovery.json`, and public model session. Require:
+   - `discovery.json` records exact `role: "planner"`, `provider`, `model`,
+     and `price_revision`.
+   - In order: scoped screenshot; actual model tool decision; admitted and
+     dispatched native execution; a fresh screenshot supplied as the tool
+     result; and a subsequent actual model decision. An offered tool or a
+     compiled artifact alone does not prove this sequence. Account changes
+     additionally require the actual human approval checkpoint.
+4. **Same-provider continuation & cross-provider fail-closed**: Continue using
+   the private saved session for that exact run with the same provider:
 
    ```text
    ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
@@ -36,19 +66,69 @@ above the current promotional rates, and reserves before every HTTP attempt.
 
    Require a new live provider request after restoration and another native
    observation/tool/result cycle. Local deserialization success is insufficient.
-   Private continuation files are never published artifacts.
-5. Replay the resulting immutable catalog artifact against a fresh bank process,
-   supplying `scenarios/balance-m1001.contract.json` independently. Confirm zero
-   model requests and a passed evidence report; use the qualification harness's
+   Verify that attempting `--resume-session` with a different provider when the
+   saved session contains non-portable reasoning or provider replay blocks fails
+   closed with an explicit error rather than silently dropping state. Private
+   continuation files are never published artifacts.
+5. **Independent zero-model replay**: Replay the resulting immutable catalog
+   artifact against a fresh bank process, supplying
+   `scenarios/balance-m1001.contract.json` independently. Confirm zero model
+   requests and a passed evidence report; use the qualification harness's
    saved-state oracle to establish the real bank outcome.
 
-Retain exact model/prompt revision, sanitized public events, request/usage and
-ledger outcomes, discovery artifact bytes, and the independent replay bundle.
-Missing credentials, rate refusal, budget exhaustion or a failed stage remains
-an explicit incomplete qualification. Discovery's artifact manifest intentionally
-reports `not_evaluated`; publishing a proposal cannot assert task acceptance.
+---
 
-The existing upstream `manvi probe gemini --model gemini-3.8-flash` checks a
-single tool-call wire exchange. It is useful adapter diagnosis, but is separate
-from Jarvis's budgeted campaign and does not replace this screenshot/native
-execution/save-and-restore sequence.
+## Gate 2: Bounded Decider Qualification (`App.Assist`)
+
+Applies to any `decider` backend (`llm.Provider` adapter, `jev` HTTP endpoint,
+or `lappi` Unix socket) before promoting it from shadow to primary.
+
+1. **Endpoint & credential hygiene**:
+   - Plain `http://` endpoints are restricted to literal loopback hosts
+     (`localhost`, `127.0.0.0/8`, `::1`; never DNS-resolved); all remote
+     endpoints must use `https://`.
+   - Strict host-to-key binding: environment credentials (such as
+     `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`,
+     `OPENROUTER_API_KEY`) are only sent to their canonical provider hosts.
+     Custom endpoints require an explicit `key_env` or `jarvis.key.set`.
+2. **Rule-7 allowlist containment**: Verify under seeded UI faults that the
+   decider can only select from the caller's allowlisted safe recovery targets
+   (`Back`, `Dismiss`, or explicit decline). Any out-of-set choice, malformed
+   response, or raw desktop action is rejected and falls through or aborts
+   safely; native dispatch remains exclusively in `App.assist`.
+3. **Ordered fallback & per-backend daily caps**: Configure a primary and
+   secondary backend in `decider.backends`. Verify that:
+   - Transport/auth failures or daily spend cap exhaustion on the primary
+     backend cleanly fail over to the secondary backend without mutating state.
+   - Exhausting one backend's daily cap does not block another backend or
+     zero-cost local models.
+4. **Shadow evaluation before promotion**: Configure a candidate backend as
+   `decider.shadow` alongside a qualified primary. Run assisted recovery and
+   inspect `assistance.json` to confirm:
+   - `assistance.json` records `role: "decider"`, primary `provider`, `model`,
+     `price_revision`, and the shadow backend's `reading` / `disagreed` /
+     `error` telemetry.
+   - The shadow backend never dispatches desktop actions, never mutates run
+     state, and is cancelled after `shadow_grace` so a slow or hung shadow
+     never blocks the primary recovery deadline.
+5. **Latency & refusal profile**: For local Unix-socket (`lappi`) or local
+   HTTP (`jev` / `local`) deciders, verify single-deadline enforcement, clean
+   handling of `noul` / `degraded` / `refused` status readings, and agreement
+   rate against the primary before promoting the candidate to primary.
+
+---
+
+## Retention & Incomplete Qualification
+
+Retain exact role, provider, model, prompt/price revision, sanitized public
+events, request/usage and per-backend ledger outcomes, `discovery.json` /
+`assistance.json` manifests, discovery artifact bytes, and the independent
+replay bundle. Missing credentials, rate refusal, budget exhaustion, or a
+failed stage remains an explicit incomplete qualification. Discovery's artifact
+manifest intentionally reports `not_evaluated`; publishing a proposal cannot
+assert task acceptance.
+
+The existing upstream `manvi probe <provider> --model <model>` checks a single
+tool-call wire exchange. It is useful adapter diagnosis, but is separate from
+Jarvis's budgeted campaign and does not replace these screenshot/native
+execution/save-and-restore or bounded decider qualification sequences.

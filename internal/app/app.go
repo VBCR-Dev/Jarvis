@@ -31,6 +31,10 @@ type Config struct {
 	// Operator is empty for a person or OperatorAgent for an agent in yolo
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
+	// ModelProfile optionally overrides the workspace .local/model-profile.json
+	// configuration. When nil, App loads .local/model-profile.json or falls back
+	// to DefaultModelProfile().
+	ModelProfile *ModelProfile
 }
 type App struct {
 	jobs           jobRegistry
@@ -43,7 +47,9 @@ type App struct {
 	runs           map[string]*runEntry
 	client         *computer.Client
 	credentials    *credentials.Resolver
+	modelProfile   ModelProfile
 	assistProvider func() llm.Provider
+	assistDecider  func() *DeciderRouter
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -262,8 +268,52 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Bank == "" {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
+	var profile ModelProfile
+	if cfg.ModelProfile != nil {
+		profile, err = cfg.ModelProfile.NormalizeAndValidate()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		profile, err = LoadModelProfile(root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resolver := credentials.NewResolver()
+	resolver.Require(credentials.Requirement{
+		Provider: ProviderOpenRouter,
+		EnvVars:  []string{"OPENROUTER_API_KEY"},
+		Doc:      "https://openrouter.ai/keys",
+		Optional: true,
+	})
+	resolver.Require(credentials.Requirement{
+		Provider: ProviderOpenAICompat,
+		EnvVars:  []string{"OPENAI_API_KEY"},
+		Doc:      "API key for an OpenAI-compatible endpoint",
+		Optional: true,
+	})
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: resolver, modelProfile: profile}, nil
+}
+
+// ModelProfile returns the active workspace planner/decider ModelProfile.
+func (a *App) ModelProfile() ModelProfile {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.modelProfile
+}
+
+// SetModelProfile validates, persists, and activates a new workspace ModelProfile.
+func (a *App) SetModelProfile(p ModelProfile) error {
+	saved, err := SaveModelProfile(a.cfg.Root, p)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.modelProfile = saved
+	a.mu.Unlock()
+	return nil
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -802,7 +852,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if err != nil {
 		return RunView{}, err
 	}
-	geminiConfigured := a.geminiConfigured()
+	deciderOK, missingReason := a.deciderConfigured()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cursor < 0 || cursor > len(e.view.Records) {
@@ -835,7 +885,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
+	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if e.program != nil {
 			v.PendingActionID = v.State.ActionID(e.program)
@@ -1300,13 +1350,16 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string          `json:"platform"`
-	Architecture     string          `json:"architecture"`
-	Broker           json.RawMessage `json:"broker,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	GeminiConfigured bool            `json:"gemini_configured"`
-	Binaries         map[string]bool `json:"binaries"`
-	Qualification    string          `json:"qualification"`
+	Platform                string               `json:"platform"`
+	Architecture            string               `json:"architecture"`
+	Broker                  json.RawMessage      `json:"broker,omitempty"`
+	Error                   string               `json:"error,omitempty"`
+	GeminiConfigured        bool                 `json:"gemini_configured"`
+	ModelProfile            *ModelProfileSummary `json:"model_profile,omitempty"`
+	ProviderCredentials     map[string]bool      `json:"provider_credentials,omitempty"`
+	ProfileCredentialsReady bool                 `json:"profile_credentials_ready,omitempty"`
+	Binaries                map[string]bool      `json:"binaries"`
+	Qualification           string               `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
@@ -1338,6 +1391,27 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	cancelGusset()
 	_, err := a.credentials.Resolve("gemini")
 	d.GeminiConfigured = err == nil
+	profile := a.ModelProfile()
+	summary := profile.Summary()
+	d.ModelProfile = &summary
+	referenced := profile.ReferencedProviders()
+	if len(referenced) > 0 {
+		d.ProviderCredentials = make(map[string]bool, len(referenced))
+		allReady := true
+		for _, prov := range referenced {
+			if !providerRequiresCredential(prov) {
+				d.ProviderCredentials[prov] = true
+				continue
+			}
+			_, perr := a.credentials.Resolve(prov)
+			ok := perr == nil
+			d.ProviderCredentials[prov] = ok
+			if !ok {
+				allReady = false
+			}
+		}
+		d.ProfileCredentialsReady = allReady
+	}
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()
