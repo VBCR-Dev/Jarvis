@@ -56,11 +56,20 @@ jobs:
           # The platform the project's native qualification was recorded on.
           - os: macos-latest
             advisory: false
+            build_flags: ''
           # Blocking gate alongside macOS: Linux desktop development libraries
           # are installed before `dev test` so Go, cgo, and desktop Rust builds
           # fail pull requests before merge.
           - os: ubuntu-latest
             advisory: false
+            build_flags: ''
+          # Blocking Windows MSVC gate: compiles Go (CGO_ENABLED=0) and Rust
+          # MSVC workspaces and runs unit/safefile/native tests. Gusset is
+          # unix-only so Windows builds with --engine=false. Headless CI does
+          # not claim interactive desktop qualification.
+          - os: windows-latest
+            advisory: false
+            build_flags: '--engine=false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,7 +86,7 @@ jobs:
         run: go run ./cmd/dev test
 
       - name: Build and bundle
-        run: go run ./cmd/dev build
+        run: go run ./cmd/dev build ${{ matrix.build_flags }}
 
       - name: Prune and measure Rust cache
         if: success() && steps.build-env.outputs.rust-cache-hit != 'true'
