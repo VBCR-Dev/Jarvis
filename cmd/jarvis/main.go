@@ -306,9 +306,14 @@ func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 }
 
 func validateWatchFlags(w runWatchFlags, maxTimeout time.Duration) (app.AgentMode, error) {
-	mode, err := resolveAgentMode(w.yolo)
+	mode, err := resolveWatchAgentMode(w.yolo, w.floor)
 	if err != nil {
 		return "", &exitError{code: exitUsage, err: err}
+	}
+	if mode == app.AgentModeFloor {
+		if err := app.CheckFloorEngineLinked(); err != nil {
+			return "", &exitError{code: exitRefused, err: err}
+		}
 	}
 	if w.timeout < 0 || (w.timeoutSet && w.timeout == 0) {
 		return "", &exitError{code: exitUsage, err: errors.New("--timeout must be positive")}
@@ -464,7 +469,12 @@ func watchAndExport(ctx context.Context, a *app.App, id string, mode app.AgentMo
 
 func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchExportHost, id string, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
 	fmt.Fprintln(stderr, "run", id)
-	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace, abort: abort}
+	o := watchOptions{events: w.events, mode: mode, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace, abort: abort}
+	if mode == app.AgentModeFloor {
+		o.floorEvaluator = app.NewFloorClient(app.PolicyDocument{
+			GateProfile: app.GateProfileFloor,
+		}, app.DefaultFloorTimeout)
+	}
 	switch {
 	case w.events:
 		if err := writeLine(stdout, runEvent{Event: "started", RunID: id}); err != nil {

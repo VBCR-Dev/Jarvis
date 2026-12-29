@@ -29,11 +29,21 @@ type runHost interface {
 	ActHuman(ctx context.Context, id, spec string) error
 }
 
+// floorGateEvaluator consults the Gusset-hosted Rust floor safety evaluator
+// on candidate human gates in floor mode.
+type floorGateEvaluator interface {
+	EvaluateGate(ctx context.Context, v app.RunView) (app.FloorVerdict, error)
+}
+
 type watchOptions struct {
 	// events writes one NDJSON event per line on stdout. Without answers, a
 	// run that reaches a human gate is cancelled and the command exits
 	// exitNeedsHuman: an unattended caller cannot answer the gate.
 	events bool
+	// mode selects default, floor, or yolo gate handling.
+	mode app.AgentMode
+	// floorEvaluator evaluates candidate gates when mode == app.AgentModeFloor.
+	floorEvaluator floorGateEvaluator
 	// answers are yolo-mode control lines from stdin (--events --yolo); the
 	// channel closes at EOF. Nil means no caller answers gates.
 	answers <-chan answer
@@ -62,6 +72,9 @@ type runEvent struct {
 	ObservationID string                 `json:"observation_id,omitempty"`
 	Controller    string                 `json:"controller,omitempty"`
 	Reason        string                 `json:"reason,omitempty"`
+	Decision      string                 `json:"decision,omitempty"`
+	Code          string                 `json:"code,omitempty"`
+	Category      string                 `json:"category,omitempty"`
 	Answer        string                 `json:"answer,omitempty"`
 	Path          string                 `json:"path,omitempty"`
 	Progress      *app.DiscoveryProgress `json:"progress,omitempty"`
@@ -346,6 +359,96 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			prompted = key
 			if interrupted || cancelledAtGate {
 				continue
+			}
+			if o.mode == app.AgentModeFloor {
+				gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason}
+				if o.floorEvaluator == nil {
+					gate.Reason = "floor safety evaluator is not configured (fail-closed)"
+					if err := emit(runEvent{Event: "floor_verdict", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, Decision: string(app.FloorDecisionConfirm), Code: "FAIL_CLOSED", Reason: gate.Reason}); err != nil {
+						return err
+					}
+					if err := emit(gate); err != nil {
+						return err
+					}
+					if err := cancelAtGate(v.State.Epoch); err != nil {
+						return err
+					}
+					continue
+				}
+				verdict, evalErr := o.floorEvaluator.EvaluateGate(ctx, v)
+				if evalErr != nil {
+					// Fail closed on any evaluator error (ErrPoisoned, ErrPanic, timeout, ErrNotLinked).
+					failReason := fmt.Sprintf("floor evaluator failed closed: %v", evalErr)
+					gate.Reason = failReason
+					if err := emit(runEvent{Event: "floor_verdict", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, Decision: string(app.FloorDecisionConfirm), Code: "FAIL_CLOSED", Reason: failReason}); err != nil {
+						return err
+					}
+					if err := emit(gate); err != nil {
+						return err
+					}
+					if err := cancelAtGate(v.State.Epoch); err != nil {
+						return err
+					}
+					continue
+				}
+				switch verdict.Decision {
+				case app.FloorDecisionAllow:
+					if err := emit(runEvent{Event: "floor_verdict", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, Decision: string(verdict.Decision), Code: verdict.Code, Reason: verdict.Reason}); err != nil {
+						return err
+					}
+					ctrlKind := "approve"
+					if v.State.Phase == workflow.Paused {
+						ctrlKind = "resume"
+					}
+					if err := h.Control(ctx, id, computer.Control{Kind: ctrlKind, Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}); err != nil {
+						gate.Reason = fmt.Sprintf("floor allow control %s failed: %v", ctrlKind, err)
+						if err := emit(gate); err != nil {
+							return err
+						}
+						if err := cancelAtGate(v.State.Epoch); err != nil {
+							return err
+						}
+					}
+					continue
+				case app.FloorDecisionFloorUnasked:
+					// Non-fatal refusal: emit floor_refusal and send deny so the run can handle it without crashing.
+					if err := emit(runEvent{Event: "floor_refusal", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Decision: string(verdict.Decision), Code: verdict.Code, Reason: verdict.Reason}); err != nil {
+						return err
+					}
+					if !o.events {
+						fmt.Fprintf(o.stderr, "floor refusal (%s): %s\n", verdict.Code, verdict.Reason)
+					}
+					if v.State.Phase == workflow.AwaitingApproval {
+						if err := h.Control(ctx, id, computer.Control{Kind: "deny", Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}); err != nil {
+							gate.Reason = fmt.Sprintf("floor refusal deny failed: %v", err)
+							if err := cancelAtGate(v.State.Epoch); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					if err := cancelAtGate(v.State.Epoch); err != nil {
+						return err
+					}
+					continue
+				default:
+					// Mandatory human confirmation (or unrecognized verdict -> fail closed).
+					gate.Code = verdict.Code
+					gate.Category = verdict.Category
+					if verdict.Reason != "" {
+						gate.Reason = verdict.Reason
+					}
+					if err := emit(runEvent{Event: "floor_verdict", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, Decision: string(app.FloorDecisionConfirm), Code: verdict.Code, Category: verdict.Category, Reason: gate.Reason}); err != nil {
+						return err
+					}
+					if err := emit(gate); err != nil {
+						return err
+					}
+					if err := cancelAtGate(v.State.Epoch); err != nil {
+						return err
+					}
+					continue
+				}
 			}
 			if !o.events {
 				if linesClosed {

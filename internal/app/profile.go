@@ -156,6 +156,9 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 		if err != nil {
 			return out, err
 		}
+		if err = ValidateWorkspacePolicyOverride(policy, overlayRaw); err != nil {
+			return out, err
+		}
 		o, err := workflow.DecodeOverlay(overlayRaw)
 		if err != nil {
 			return out, err

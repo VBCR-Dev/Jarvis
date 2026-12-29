@@ -49,13 +49,17 @@ const (
 )
 
 // AgentMode is how much an agent call may do. The default refuses every
-// human-only op. Yolo is the owner's explicit choice to let agents operate
-// Jarvis like a person; it is resolved only in cmd/jarvis, from --yolo or
-// JARVIS_AGENT_MODE=yolo, and every run it starts is marked agent-operated.
+// human-only op. Floor enables unattended execution gated by the Gusset-hosted
+// Rust floor safety evaluator (allowing routine actions while gating sends,
+// deletes, purchases, payments, credentials, and high-risk actions). Yolo is
+// the owner's explicit choice to let agents operate Jarvis like a person; it
+// is resolved only in cmd/jarvis, from --yolo or JARVIS_AGENT_MODE=yolo, and
+// every run it starts is marked agent-operated.
 type AgentMode string
 
 const (
 	AgentModeDefault AgentMode = ""
+	AgentModeFloor   AgentMode = "floor"
 	AgentModeYolo    AgentMode = "yolo"
 )
 
@@ -66,10 +70,12 @@ func ParseAgentMode(value string) (AgentMode, error) {
 	switch strings.TrimSpace(value) {
 	case "", "default":
 		return AgentModeDefault, nil
+	case "floor":
+		return AgentModeFloor, nil
 	case "yolo":
 		return AgentModeYolo, nil
 	}
-	return "", fmt.Errorf("agent mode %q is neither default nor yolo", value)
+	return "", fmt.Errorf("agent mode %q is not default, floor, or yolo", value)
 }
 
 type opPolicy struct {

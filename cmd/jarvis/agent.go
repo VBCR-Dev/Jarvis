@@ -188,30 +188,46 @@ func executeAgentCommand(ctx context.Context, command string, base agentBaseFlag
 // environment, so `jarvis serve` (the workbench host) and cmd/qualify
 // cannot inherit the mode.
 func resolveAgentMode(yolo bool) (app.AgentMode, error) {
+	return resolveWatchAgentMode(yolo, false)
+}
+
+// resolveWatchAgentMode resolves agent mode for replay/discover, supporting
+// --yolo, --floor, or JARVIS_AGENT_MODE in the environment.
+func resolveWatchAgentMode(yolo, floor bool) (app.AgentMode, error) {
+	if yolo && floor {
+		return "", errors.New("--yolo and --floor cannot be used together")
+	}
 	mode, err := app.ParseAgentMode(os.Getenv("JARVIS_AGENT_MODE"))
 	if err != nil {
 		return "", fmt.Errorf("JARVIS_AGENT_MODE: %w", err)
 	}
 	if yolo {
 		mode = app.AgentModeYolo
+	} else if floor {
+		mode = app.AgentModeFloor
 	}
 	return mode, nil
 }
 
-// operatorFor is the App operator a mode implies. Yolo errs toward "agent":
-// a run started in yolo mode is marked agent-operated even at a terminal.
+// operatorFor is the App operator a mode implies. Yolo and floor err toward
+// "agent": a run started in either mode is marked agent-operated even at a
+// terminal.
 func operatorFor(mode app.AgentMode) string {
-	if mode == app.AgentModeYolo {
+	if mode == app.AgentModeYolo || mode == app.AgentModeFloor {
 		return app.OperatorAgent
 	}
 	return ""
 }
 
 func modeName(mode app.AgentMode) string {
-	if mode == app.AgentModeYolo {
+	switch mode {
+	case app.AgentModeYolo:
 		return "yolo"
+	case app.AgentModeFloor:
+		return "floor"
+	default:
+		return "default"
 	}
-	return "default"
 }
 
 func refusal(code, format string, args ...any) *serve.Error {

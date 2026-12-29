@@ -1,8 +1,10 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -10,6 +12,20 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
+
+// Gate profile names admitted in PolicyDocument.
+const (
+	GateProfileStrict = "strict"
+	GateProfileFloor  = "floor"
+)
+
+// DefaultRiskThreshold is the default [0, 1] risk gate threshold when a policy
+// does not specify risk_threshold explicitly.
+const DefaultRiskThreshold = 0.8
+
+// CanonicalFloorCategories are the immutable safety floor categories that
+// cannot be removed by any policy or workspace overlay.
+var CanonicalFloorCategories = []string{"send", "delete", "purchase", "payment", "credential"}
 
 // PolicySelector is the reviewed allowlist shape for UI targets. It mirrors the
 // current Selector fields (role/name/identifier/ancestor/visual) so policy
@@ -35,6 +51,9 @@ type PolicyDocument struct {
 	PermittedEffects   []string         `json:"permitted_effects"`
 	SensitiveTargets   []PolicySelector `json:"sensitive_targets"`
 	UnattendedChange   bool             `json:"unattended_change"`
+	GateProfile        string           `json:"gate_profile,omitempty"`
+	FloorCategories    []string         `json:"floor_categories,omitempty"`
+	RiskThreshold      *float64         `json:"risk_threshold,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -100,6 +119,151 @@ func (p PolicyDocument) validate() error {
 		for _, s := range field.list {
 			if err := s.validate(); err != nil {
 				return fmt.Errorf("policy %s: %w", field.name, err)
+			}
+		}
+	}
+	switch strings.TrimSpace(p.GateProfile) {
+	case "", GateProfileStrict, GateProfileFloor:
+	default:
+		return fmt.Errorf("policy gate_profile %q is not %q or %q", p.GateProfile, GateProfileStrict, GateProfileFloor)
+	}
+	if p.RiskThreshold != nil {
+		if err := validateRiskThresholdBounds(*p.RiskThreshold); err != nil {
+			return fmt.Errorf("policy risk_threshold: %w", err)
+		}
+	}
+	for _, cat := range p.FloorCategories {
+		if strings.TrimSpace(cat) == "" {
+			return errors.New("policy floor_categories contains an empty value")
+		}
+	}
+	return nil
+}
+
+func validateRiskThresholdBounds(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+		return fmt.Errorf("must be a finite number in [0, 1], got %v", v)
+	}
+	return nil
+}
+
+// EffectiveGateProfile returns the policy's gate profile, defaulting to strict.
+func (p PolicyDocument) EffectiveGateProfile() string {
+	if prof := strings.TrimSpace(p.GateProfile); prof != "" {
+		return prof
+	}
+	return GateProfileStrict
+}
+
+// EffectiveRiskThreshold returns the policy's risk threshold or DefaultRiskThreshold.
+func (p PolicyDocument) EffectiveRiskThreshold() float64 {
+	if p.RiskThreshold != nil {
+		return *p.RiskThreshold
+	}
+	return DefaultRiskThreshold
+}
+
+// EffectiveFloorCategories returns the union of CanonicalFloorCategories and
+// any extra policy-configured FloorCategories, ensuring canonical categories
+// are never dropped.
+func (p PolicyDocument) EffectiveFloorCategories() []string {
+	out := make([]string, 0, len(CanonicalFloorCategories)+len(p.FloorCategories))
+	seen := make(map[string]bool, len(CanonicalFloorCategories)+len(p.FloorCategories))
+	for _, c := range CanonicalFloorCategories {
+		out = append(out, c)
+		seen[c] = true
+	}
+	for _, raw := range p.FloorCategories {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" || seen[c] {
+			continue
+		}
+		out = append(out, c)
+		seen[c] = true
+	}
+	return out
+}
+
+func gateProfileStrength(profile string) int {
+	switch strings.ToLower(strings.TrimSpace(profile)) {
+	case "", GateProfileStrict, "default":
+		return 2
+	case GateProfileFloor:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ValidateWorkspacePolicyOverride refuses untrusted workspace-local overlays or
+// configs that attempt to disable confirmations/floor evaluation, downgrade
+// GateProfile, remove floor-protected categories, or relax RiskThreshold
+// (modeled on Freefall PR #112).
+func ValidateWorkspacePolicyOverride(base PolicyDocument, rawOverlay []byte) error {
+	if len(strings.TrimSpace(string(rawOverlay))) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawOverlay, &fields); err != nil {
+		return fmt.Errorf("workspace policy override is not a JSON object: %w", err)
+	}
+	for key, val := range fields {
+		lower := strings.ToLower(strings.TrimSpace(key))
+		switch lower {
+		case "confirmations", "floor_enabled", "evaluator_enabled":
+			var b bool
+			if err := json.Unmarshal(val, &b); err != nil || !b {
+				return fmt.Errorf("untrusted workspace overlay cannot disable %s", key)
+			}
+		case "disable_floor", "disable_confirmations", "bypass_floor":
+			var b bool
+			if err := json.Unmarshal(val, &b); err != nil || b {
+				return fmt.Errorf("untrusted workspace overlay cannot set %s", key)
+			}
+		case "unattended_change":
+			var b bool
+			if err := json.Unmarshal(val, &b); err != nil {
+				return fmt.Errorf("untrusted workspace overlay has invalid %s", key)
+			}
+			if b && !base.UnattendedChange {
+				return errors.New("untrusted workspace overlay cannot enable unattended_change")
+			}
+		case "gate_profile":
+			var prof string
+			if err := json.Unmarshal(val, &prof); err != nil {
+				return fmt.Errorf("untrusted workspace overlay has invalid gate_profile: %w", err)
+			}
+			norm := strings.ToLower(strings.TrimSpace(prof))
+			if norm != GateProfileStrict && norm != GateProfileFloor {
+				return fmt.Errorf("untrusted workspace overlay specifies unsupported gate_profile %q", prof)
+			}
+			if gateProfileStrength(norm) < gateProfileStrength(base.EffectiveGateProfile()) {
+				return fmt.Errorf("untrusted workspace overlay cannot downgrade gate_profile from %q to %q", base.EffectiveGateProfile(), norm)
+			}
+		case "floor_categories":
+			var cats []string
+			if err := json.Unmarshal(val, &cats); err != nil {
+				return fmt.Errorf("untrusted workspace overlay has invalid floor_categories: %w", err)
+			}
+			present := make(map[string]bool, len(cats))
+			for _, c := range cats {
+				present[strings.ToLower(strings.TrimSpace(c))] = true
+			}
+			for _, required := range base.EffectiveFloorCategories() {
+				if !present[required] {
+					return fmt.Errorf("untrusted workspace overlay cannot remove floor-protected category %q", required)
+				}
+			}
+		case "risk_threshold":
+			var threshold float64
+			if err := json.Unmarshal(val, &threshold); err != nil {
+				return fmt.Errorf("untrusted workspace overlay has invalid risk_threshold: %w", err)
+			}
+			if err := validateRiskThresholdBounds(threshold); err != nil {
+				return fmt.Errorf("untrusted workspace overlay risk_threshold: %w", err)
+			}
+			if threshold > base.EffectiveRiskThreshold() {
+				return fmt.Errorf("untrusted workspace overlay cannot relax risk_threshold from %.3f to %.3f", base.EffectiveRiskThreshold(), threshold)
 			}
 		}
 	}

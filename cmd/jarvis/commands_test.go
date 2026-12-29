@@ -44,9 +44,9 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
 		"doctor":          {"root", "broker", "verifier", "bank", "require-gemini"},
 		"budget":          {"root"},
-		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "floor", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
-		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "floor", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},
 		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},

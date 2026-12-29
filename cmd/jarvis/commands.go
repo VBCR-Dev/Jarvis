@@ -104,6 +104,7 @@ func (f optionalDurationFlag) Set(s string) error {
 type runWatchFlags struct {
 	events      bool
 	yolo        bool
+	floor       bool
 	timeout     time.Duration
 	timeoutSet  bool
 	gateTimeout time.Duration
@@ -111,8 +112,9 @@ type runWatchFlags struct {
 }
 
 func addRunWatchFlags(fs *flag.FlagSet, dst *runWatchFlags) {
-	fs.BoolVar(&dst.events, "events", false, "write NDJSON run events on stdout; without --yolo, read no stdin and cancel at a human gate (exit 4)")
+	fs.BoolVar(&dst.events, "events", false, "write NDJSON run events on stdout; without --yolo or --floor, read no stdin and cancel at a human gate (exit 4)")
 	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo); with --events, answer gates with NDJSON controls on stdin; the run is recorded as agent-operated")
+	fs.BoolVar(&dst.floor, "floor", false, "unattended floor safety mode (also JARVIS_AGENT_MODE=floor); evaluates candidate gates through the Gusset Rust floor evaluator and gates sends, deletes, purchases, payments, and credentials")
 	fs.Var(optionalDurationFlag{value: &dst.timeout, set: &dst.timeoutSet}, "timeout", "overall `duration` limit for the run (replay defaults to unbounded; discover defaults to 15m; exit 5 on timeout)")
 	fs.DurationVar(&dst.gateTimeout, "gate-timeout", 5*time.Minute, "with --events --yolo: how long a gate waits for an answer before the run is cancelled")
 	fs.StringVar(&dst.exportPath, "export", "", "write the finished run's evidence to this .zip")
