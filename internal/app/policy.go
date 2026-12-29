@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -22,9 +23,25 @@ type PolicySelector struct {
 	Ancestor   string                 `json:"ancestor,omitempty"`
 }
 
+// ScriptPolicy defines reviewed host-plane allowlists for run_command,
+// run_applescript, and run_browser_script steps in schema version 2 policies.
+// Profiles and tenant overlays may only narrow these allowlists — never widen
+// binaries, argv patterns, working directory roots, environment keys, or
+// browser URL origins.
+type ScriptPolicy struct {
+	AllowedBinaries       []string `json:"allowed_binaries"`
+	AllowedArgvPatterns   []string `json:"allowed_argv_patterns,omitempty"`
+	AllowedRoots          []string `json:"allowed_roots"`
+	AllowedEnvKeys        []string `json:"allowed_env_keys,omitempty"`
+	AllowedBrowserOrigins []string `json:"allowed_browser_origins,omitempty"`
+	AlwaysConfirmBinaries []string `json:"always_confirm_binaries,omitempty"`
+	MaxOutputBytes        int      `json:"max_output_bytes,omitempty"`
+	TimeoutSeconds        int      `json:"timeout_seconds,omitempty"`
+}
+
 // PolicyDocument is the reviewed application allowlist. Profiles and overlays
-// may only narrow it — never widen windows, targets, kinds, effects, or the
-// unattended_change flag.
+// may only narrow it — never widen windows, targets, kinds, effects, script
+// policy rules, or the unattended_change flag.
 type PolicyDocument struct {
 	SchemaVersion      int              `json:"schema_version"`
 	Application        string           `json:"application"`
@@ -35,6 +52,7 @@ type PolicyDocument struct {
 	PermittedEffects   []string         `json:"permitted_effects"`
 	SensitiveTargets   []PolicySelector `json:"sensitive_targets"`
 	UnattendedChange   bool             `json:"unattended_change"`
+	ScriptPolicy       *ScriptPolicy    `json:"script_policy,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -63,8 +81,11 @@ func (a *App) loadPolicy(application string) (PolicyDocument, []byte, string, er
 }
 
 func (p PolicyDocument) validate() error {
-	if p.SchemaVersion != 1 || p.Application == "" {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.Application == "" {
 		return errors.New("policy identity is invalid")
+	}
+	if p.SchemaVersion == 1 && p.ScriptPolicy != nil {
+		return errors.New("schema_version 1 policy cannot declare script_policy; bump to schema_version 2")
 	}
 	if len(p.Windows) == 0 {
 		return errors.New("policy requires at least one window title")
@@ -103,7 +124,129 @@ func (p PolicyDocument) validate() error {
 			}
 		}
 	}
+	if p.ScriptPolicy != nil {
+		if err := p.ScriptPolicy.validate(); err != nil {
+			return fmt.Errorf("policy script_policy: %w", err)
+		}
+	}
 	return nil
+}
+
+func (sp ScriptPolicy) validate() error {
+	if len(sp.AllowedBinaries) == 0 {
+		return errors.New("allowed_binaries must be non-empty")
+	}
+	seenBin := map[string]bool{}
+	for _, b := range sp.AllowedBinaries {
+		trimmed := strings.TrimSpace(b)
+		if trimmed == "" || trimmed != b || strings.ContainsAny(b, "*? \t\r\n\x00") || strings.Contains(b, "..") {
+			return fmt.Errorf("invalid or wildcard binary allowlist entry %q", b)
+		}
+		if seenBin[b] {
+			return fmt.Errorf("duplicate allowed_binaries entry %q", b)
+		}
+		seenBin[b] = true
+	}
+	for _, pat := range sp.AllowedArgvPatterns {
+		trimmed := strings.TrimSpace(pat)
+		if trimmed == "" || trimmed == "*" || trimmed == "**" || strings.Trim(trimmed, "* ") == "" {
+			return fmt.Errorf("invalid or wildcard-only argv pattern %q", pat)
+		}
+	}
+	if len(sp.AllowedRoots) == 0 {
+		return errors.New("allowed_roots must be non-empty")
+	}
+	seenRoot := map[string]bool{}
+	for _, r := range sp.AllowedRoots {
+		if strings.TrimSpace(r) == "" || !strings.HasPrefix(r, "/") || strings.ContainsRune(r, 0) {
+			return fmt.Errorf("allowed_roots entry %q must be an absolute path", r)
+		}
+		for _, seg := range strings.Split(r, "/") {
+			if seg == ".." {
+				return fmt.Errorf("allowed_roots entry %q must not contain traversal", r)
+			}
+		}
+		clean := filepath.Clean(r)
+		if clean == string(filepath.Separator) {
+			return errors.New("allowed_roots cannot permit filesystem root '/'")
+		}
+		if seenRoot[clean] {
+			return fmt.Errorf("duplicate allowed_roots entry %q", r)
+		}
+		seenRoot[clean] = true
+	}
+	withheld := map[string]bool{}
+	for _, k := range childenv.Withheld() {
+		withheld[childenv.Key(k)] = true
+	}
+	seenEnv := map[string]bool{}
+	for _, k := range sp.AllowedEnvKeys {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=*? \t\r\n\x00") {
+			return fmt.Errorf("invalid allowed_env_keys entry %q", k)
+		}
+		ck := childenv.Key(k)
+		if withheld[ck] {
+			return fmt.Errorf("allowed_env_keys cannot permit withheld secret %q", k)
+		}
+		if seenEnv[ck] {
+			return fmt.Errorf("duplicate allowed_env_keys entry %q", k)
+		}
+		seenEnv[ck] = true
+	}
+	seenOrigin := map[string]bool{}
+	for _, origin := range sp.AllowedBrowserOrigins {
+		if err := validateOrigin(origin); err != nil {
+			return fmt.Errorf("allowed_browser_origins %q: %w", origin, err)
+		}
+		if seenOrigin[origin] {
+			return fmt.Errorf("duplicate allowed_browser_origins entry %q", origin)
+		}
+		seenOrigin[origin] = true
+	}
+	for _, b := range sp.AlwaysConfirmBinaries {
+		if strings.TrimSpace(b) == "" || strings.ContainsAny(b, "*? \t\r\n\x00") {
+			return fmt.Errorf("invalid always_confirm_binaries entry %q", b)
+		}
+	}
+	if sp.MaxOutputBytes < 0 || sp.MaxOutputBytes > workflow.MaxArtifactBytes {
+		return errors.New("max_output_bytes must be within 0..1048576")
+	}
+	if sp.TimeoutSeconds < 0 || sp.TimeoutSeconds > 300 {
+		return errors.New("timeout_seconds must be within 0..300")
+	}
+	return nil
+}
+
+func validateOrigin(origin string) error {
+	rest := ""
+	switch {
+	case strings.HasPrefix(origin, "https://"):
+		rest = strings.TrimPrefix(origin, "https://")
+	case strings.HasPrefix(origin, "http://"):
+		rest = strings.TrimPrefix(origin, "http://")
+	default:
+		return errors.New("origin must start with http:// or https://")
+	}
+	if rest == "" || strings.ContainsAny(rest, "/*?# \t\r\n@") {
+		return errors.New("origin must be scheme://host[:port] without wildcards or paths")
+	}
+	return nil
+}
+
+// ToComputerScriptPolicy converts a reviewed ScriptPolicy into the host-plane
+// runner's ScriptPolicyConfig.
+func (sp ScriptPolicy) ToComputerScriptPolicy(unattendedChange bool) computer.ScriptPolicyConfig {
+	return computer.ScriptPolicyConfig{
+		AllowedBinaries:       append([]string(nil), sp.AllowedBinaries...),
+		AllowedArgvPatterns:   append([]string(nil), sp.AllowedArgvPatterns...),
+		AllowedRoots:          append([]string(nil), sp.AllowedRoots...),
+		AllowedEnvKeys:        append([]string(nil), sp.AllowedEnvKeys...),
+		AllowedBrowserOrigins: append([]string(nil), sp.AllowedBrowserOrigins...),
+		AlwaysConfirmBinaries: append([]string(nil), sp.AlwaysConfirmBinaries...),
+		UnattendedChange:      unattendedChange,
+		MaxOutputBytes:        sp.MaxOutputBytes,
+		TimeoutSeconds:        sp.TimeoutSeconds,
+	}
 }
 
 func (s PolicySelector) validate() error {

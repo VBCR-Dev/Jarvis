@@ -648,7 +648,8 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	scriptRunner := newScriptRunnerForBinding(binding)
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, ScriptRunner: scriptRunner, OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
 		failure = err
 		recorder.file.Close()

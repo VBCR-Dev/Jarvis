@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -49,6 +52,7 @@ type Profile struct {
 	Overlays        []string             `json:"overlays,omitempty"`
 	Kind            string               `json:"kind,omitempty"`
 	Parameters      []workflow.Parameter `json:"parameters,omitempty"`
+	ScriptPolicy    *ScriptPolicy        `json:"script_policy,omitempty"`
 }
 
 // tenantOverlay is one reviewed specialization and the exact bytes it was read
@@ -146,6 +150,11 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 			return out, fmt.Errorf("binding attempts to widen input policy for %s", target.Name)
 		}
 	}
+	if p.ScriptPolicy != nil {
+		if err := assertScriptPolicyNarrowing(policy.ScriptPolicy, p.ScriptPolicy); err != nil {
+			return out, fmt.Errorf("profile script_policy widens reviewed policy: %w", err)
+		}
+	}
 	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
 	paths := p.Overlays
 	if p.Overlay != "" {
@@ -188,7 +197,172 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 			return fmt.Errorf("overlay target %s rung %d widens policy with %s", name, i, want.label())
 		}
 	}
+	if o.ScriptPolicy != nil {
+		if err := assertOverlayScriptPolicyNarrowing(policy.ScriptPolicy, o.ScriptPolicy); err != nil {
+			return fmt.Errorf("overlay script_policy widens policy: %w", err)
+		}
+	}
 	return nil
+}
+
+// assertScriptPolicyNarrowing refuses any profile ScriptPolicy that introduces
+// script execution without a reviewed base or widens binaries, argv patterns,
+// working directory roots, env keys, browser origins, output limits, or timeout.
+func assertScriptPolicyNarrowing(base, narrow *ScriptPolicy) error {
+	if narrow == nil {
+		return nil
+	}
+	if base == nil {
+		return errors.New("reviewed policy does not declare script_policy")
+	}
+	if err := narrow.validate(); err != nil {
+		return err
+	}
+	return assertScriptAllowlistsSubset(base, narrow.AllowedBinaries, narrow.AllowedArgvPatterns, narrow.AllowedRoots, narrow.AllowedEnvKeys, narrow.AllowedBrowserOrigins, narrow.MaxOutputBytes, narrow.TimeoutSeconds)
+}
+
+func assertOverlayScriptPolicyNarrowing(base *ScriptPolicy, over *workflow.ScriptPolicyOverlay) error {
+	if over == nil {
+		return nil
+	}
+	if base == nil {
+		return errors.New("reviewed policy does not declare script_policy")
+	}
+	return assertScriptAllowlistsSubset(base, over.AllowedBinaries, over.AllowedArgvPatterns, over.AllowedRoots, over.AllowedEnvKeys, over.AllowedBrowserOrigins, over.MaxOutputBytes, over.TimeoutSeconds)
+}
+
+func assertScriptAllowlistsSubset(base *ScriptPolicy, binaries, argvPatterns, roots, envKeys, origins []string, maxOutput, timeout int) error {
+	for _, b := range binaries {
+		if !slices.Contains(base.AllowedBinaries, b) {
+			return fmt.Errorf("binary %q is outside reviewed allowed_binaries", b)
+		}
+	}
+	if len(base.AllowedArgvPatterns) > 0 {
+		for _, pat := range argvPatterns {
+			if !slices.Contains(base.AllowedArgvPatterns, pat) {
+				return fmt.Errorf("argv pattern %q is outside reviewed allowed_argv_patterns", pat)
+			}
+		}
+	} else if len(argvPatterns) > 0 {
+		for _, pat := range argvPatterns {
+			trimmed := strings.TrimSpace(pat)
+			if trimmed == "" || trimmed == "*" || trimmed == "**" {
+				return fmt.Errorf("invalid argv pattern %q", pat)
+			}
+		}
+	}
+	for _, r := range roots {
+		if !pathWithinAllowedRoots(r, base.AllowedRoots) {
+			return fmt.Errorf("root %q is outside reviewed allowed_roots", r)
+		}
+	}
+	allowedEnv := map[string]bool{}
+	for _, k := range base.AllowedEnvKeys {
+		allowedEnv[childenv.Key(k)] = true
+	}
+	for _, k := range envKeys {
+		if !allowedEnv[childenv.Key(k)] {
+			return fmt.Errorf("env key %q is outside reviewed allowed_env_keys", k)
+		}
+	}
+	for _, origin := range origins {
+		if !slices.Contains(base.AllowedBrowserOrigins, origin) {
+			return fmt.Errorf("browser origin %q is outside reviewed allowed_browser_origins", origin)
+		}
+	}
+	if maxOutput > 0 && base.MaxOutputBytes > 0 && maxOutput > base.MaxOutputBytes {
+		return fmt.Errorf("max_output_bytes %d exceeds reviewed limit %d", maxOutput, base.MaxOutputBytes)
+	}
+	if timeout > 0 && base.TimeoutSeconds > 0 && timeout > base.TimeoutSeconds {
+		return fmt.Errorf("timeout_seconds %d exceeds reviewed limit %d", timeout, base.TimeoutSeconds)
+	}
+	return nil
+}
+
+func pathWithinAllowedRoots(candidate string, allowedRoots []string) bool {
+	if strings.TrimSpace(candidate) == "" || !strings.HasPrefix(candidate, "/") || strings.ContainsRune(candidate, 0) {
+		return false
+	}
+	for _, seg := range strings.Split(candidate, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleanCandidate := filepath.Clean(candidate)
+	for _, root := range allowedRoots {
+		cleanRoot := filepath.Clean(root)
+		if cleanRoot == string(filepath.Separator) || !filepath.IsAbs(cleanRoot) {
+			continue
+		}
+		if cleanCandidate == cleanRoot {
+			return true
+		}
+		rel, err := filepath.Rel(cleanRoot, cleanCandidate)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveScriptPolicy returns the narrowest ScriptPolicy across the reviewed
+// PolicyDocument, Profile, and selected capability Overlay.
+func effectiveScriptPolicy(policy PolicyDocument, profile Profile, overlay *workflow.Overlay) *ScriptPolicy {
+	if policy.ScriptPolicy == nil {
+		return nil
+	}
+	eff := *policy.ScriptPolicy
+	eff.AllowedBinaries = append([]string(nil), eff.AllowedBinaries...)
+	eff.AllowedArgvPatterns = append([]string(nil), eff.AllowedArgvPatterns...)
+	eff.AllowedRoots = append([]string(nil), eff.AllowedRoots...)
+	eff.AllowedEnvKeys = append([]string(nil), eff.AllowedEnvKeys...)
+	eff.AllowedBrowserOrigins = append([]string(nil), eff.AllowedBrowserOrigins...)
+	eff.AlwaysConfirmBinaries = append([]string(nil), eff.AlwaysConfirmBinaries...)
+
+	if profile.ScriptPolicy != nil {
+		eff.AllowedBinaries = append([]string(nil), profile.ScriptPolicy.AllowedBinaries...)
+		if len(profile.ScriptPolicy.AllowedArgvPatterns) > 0 {
+			eff.AllowedArgvPatterns = append([]string(nil), profile.ScriptPolicy.AllowedArgvPatterns...)
+		}
+		eff.AllowedRoots = append([]string(nil), profile.ScriptPolicy.AllowedRoots...)
+		if profile.ScriptPolicy.AllowedEnvKeys != nil {
+			eff.AllowedEnvKeys = append([]string(nil), profile.ScriptPolicy.AllowedEnvKeys...)
+		}
+		if profile.ScriptPolicy.AllowedBrowserOrigins != nil {
+			eff.AllowedBrowserOrigins = append([]string(nil), profile.ScriptPolicy.AllowedBrowserOrigins...)
+		}
+		if profile.ScriptPolicy.MaxOutputBytes > 0 {
+			eff.MaxOutputBytes = profile.ScriptPolicy.MaxOutputBytes
+		}
+		if profile.ScriptPolicy.TimeoutSeconds > 0 {
+			eff.TimeoutSeconds = profile.ScriptPolicy.TimeoutSeconds
+		}
+	}
+	if overlay != nil && overlay.ScriptPolicy != nil {
+		ov := overlay.ScriptPolicy
+		if len(ov.AllowedBinaries) > 0 {
+			eff.AllowedBinaries = append([]string(nil), ov.AllowedBinaries...)
+		}
+		if len(ov.AllowedArgvPatterns) > 0 {
+			eff.AllowedArgvPatterns = append([]string(nil), ov.AllowedArgvPatterns...)
+		}
+		if len(ov.AllowedRoots) > 0 {
+			eff.AllowedRoots = append([]string(nil), ov.AllowedRoots...)
+		}
+		if ov.AllowedEnvKeys != nil {
+			eff.AllowedEnvKeys = append([]string(nil), ov.AllowedEnvKeys...)
+		}
+		if ov.AllowedBrowserOrigins != nil {
+			eff.AllowedBrowserOrigins = append([]string(nil), ov.AllowedBrowserOrigins...)
+		}
+		if ov.MaxOutputBytes > 0 {
+			eff.MaxOutputBytes = ov.MaxOutputBytes
+		}
+		if ov.TimeoutSeconds > 0 {
+			eff.TimeoutSeconds = ov.TimeoutSeconds
+		}
+	}
+	return &eff
 }
 
 func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocument) error {
@@ -209,6 +383,28 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 			// Change-effect steps remain expressible; unattended_change=false means
 			// the host must not treat them as silently auto-approved. Admission of
 			// assisted/human control is enforced by the runner, not by deleting the kind.
+		}
+		if step.IsScript() {
+			sp := effectiveScriptPolicy(policy, profile, nil)
+			if sp == nil {
+				return fmt.Errorf("script step %s rejected: reviewed policy has no script_policy", step.ID)
+			}
+			if !pathWithinAllowedRoots(step.Root, sp.AllowedRoots) {
+				return fmt.Errorf("script step %s root %q is outside allowed_roots", step.ID, step.Root)
+			}
+			allowedEnv := map[string]bool{}
+			for _, k := range sp.AllowedEnvKeys {
+				allowedEnv[childenv.Key(k)] = true
+			}
+			for _, k := range step.EnvKeys {
+				if !allowedEnv[childenv.Key(k)] {
+					return fmt.Errorf("script step %s env key %q is outside allowed_env_keys", step.ID, k)
+				}
+			}
+			if step.Kind == "run_browser_script" && !slices.Contains(sp.AllowedBrowserOrigins, step.Origin) {
+				return fmt.Errorf("script step %s origin %q is outside allowed_browser_origins", step.ID, step.Origin)
+			}
+			continue
 		}
 		selector := p.Capability().Targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {

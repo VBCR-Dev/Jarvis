@@ -139,6 +139,22 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		}
 		r.bundle.Actions[i].Disposition = disposition
 	}
+	if record.Kind == "event" && record.Event != nil {
+		switch record.Event.Kind {
+		case "script_checked", "script_completed":
+			if i := r.actionIndex(record.ActionID); i >= 0 {
+				r.bundle.Actions[i].Disposition = "succeeded"
+			}
+		case "script_denied":
+			if i := r.actionIndex(record.ActionID); i >= 0 {
+				r.bundle.Actions[i].Disposition = "not_dispatched"
+			}
+		case "script_failed":
+			if i := r.actionIndex(record.ActionID); i >= 0 {
+				r.bundle.Actions[i].Disposition = "failed"
+			}
+		}
+	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete && record.Event.Observation.Matches == 1 {
 		for _, step := range r.program.Capability().Steps {
 			if record.ActionID == r.bundle.RunID+":"+step.ID && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
@@ -195,6 +211,9 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			}
 		}
 	}
+	if (record.Kind == "script_decision" || record.Kind == "script_result") && record.Script != nil {
+		r.sequence++
+	}
 	stored, artifacts, err := r.desktopJournal.append(record, r.sequence)
 	if err != nil {
 		return "", err
@@ -213,7 +232,52 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
 		}
 	}
+	if (stored.Kind == "script_decision" || stored.Kind == "script_result") && stored.Script != nil && len(artifacts) > 0 {
+		r.sequence++
+		artIDs := make([]string, 0, len(artifacts))
+		for _, a := range artifacts {
+			artIDs = append(artIDs, a.ID)
+		}
+		facts := factsFromScript(*stored.Script)
+		r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{
+			Sequence:      r.sequence,
+			RunID:         r.bundle.RunID,
+			SessionID:     r.bundle.SessionID,
+			Epoch:         record.Epoch,
+			AfterActionID: record.ActionID,
+			Facts:         facts,
+			ArtifactIDs:   artIDs,
+		})
+	}
 	return framePrefix, nil
+}
+
+func factsFromScript(sc computer.ScriptRecord) map[string]json.RawMessage {
+	facts := map[string]json.RawMessage{}
+	put := func(k string, v any) {
+		if b, err := json.Marshal(v); err == nil {
+			facts[k] = b
+		}
+	}
+	if sc.Decision != "" {
+		put("script.decision", sc.Decision)
+	}
+	if sc.Kind != "" {
+		put("script.kind", sc.Kind)
+	}
+	if sc.ArgvSHA256 != "" {
+		put("script.argv_sha256", sc.ArgvSHA256)
+	}
+	if sc.Executed {
+		put("script.exit_code", sc.ExitCode)
+		if sc.StdoutSHA256 != "" {
+			put("script.stdout_sha256", sc.StdoutSHA256)
+		}
+		if sc.StderrSHA256 != "" {
+			put("script.stderr_sha256", sc.StderrSHA256)
+		}
+	}
+	return facts
 }
 func stepIDFromAction(actionID, runID string) string {
 	prefix := runID + ":"
