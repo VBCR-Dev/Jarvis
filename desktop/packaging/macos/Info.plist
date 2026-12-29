@@ -10,5 +10,7 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleShortVersionString</key><string>0.2.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>Jarvis Workbench captures scoped windows of reviewed desktop applications to inspect UI state and record sanitized evidence.</string>
+    <key>NSAccessibilityUsageDescription</key><string>Jarvis Workbench reads the accessibility tree and dispatches explicitly approved element actions for reviewed desktop applications.</string>
 </dict>
 </plist>

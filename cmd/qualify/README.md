@@ -14,6 +14,22 @@ Linux requires the logged-in X11 session. macOS permissions must belong to the
 actual process launch. Permission refusal, absent state, and unfinished bounded
 cancellation remain blocked; they do not count as success.
 
+## Idle-desktop operator checklist
+
+Before starting a campaign, `cmd/qualify` prints an operator checklist and, on
+macOS non-interactive runs, waits for at least 3 seconds of continuous HID idle
+time (`--idle-wait`, bounded by `--idle-timeout`, pass `--idle-wait=0` to skip):
+
+1. Keep keyboard, mouse buttons, scroll wheel, and drags idle during the run.
+   The macOS hardware input guard (`input_guard.rs`) strictly refuses
+   state-changing input (`keyboard`, `pointer_button`, `scroll`, `drag`) rather
+   than weakening safety to pass an active-desktop run.
+2. Close or pause competing windows, notifications, and screen savers that can
+   steal foreground focus.
+3. On macOS, verify Accessibility and Screen Recording permissions are granted
+   to the launching process or signed `JarvisWorkbench.app` (signed via
+   `JARVIS_MACOS_SIGN_IDENTITY` during `go run ./cmd/dev build`).
+
 ## Explicit human approval
 
 Creation and post-commit faults need a human at a terminal:
