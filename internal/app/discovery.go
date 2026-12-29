@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -43,6 +44,8 @@ type DiscoveryRequest struct {
 	PID           uint32                    `json:"pid,omitempty"`
 	ResumeSession string                    `json:"resume_session,omitempty"`
 	Provider      string                    `json:"provider,omitempty"`
+	Model         string                    `json:"model,omitempty"`
+	BaseURL       string                    `json:"base_url,omitempty"`
 	Fixture       string                    `json:"fixture,omitempty"`
 	TimeoutMS     int64                     `json:"timeout_ms,omitempty"`
 }
@@ -85,20 +88,24 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
 	}
-	providerKind, err := normalizeDiscoveryProvider(req.Provider)
+	spec, err := llmadapter.ParseModelSpec(req.Provider, req.Model, req.BaseURL)
 	if err != nil {
 		return "", err
 	}
-	req.Provider = providerKind
-	if providerKind == DiscoveryProviderGemini {
-		if _, err := a.credentials.Resolve("gemini"); err != nil {
-			return "", errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
+	req.Provider = spec.Vendor
+	req.Model = spec.Model
+	req.BaseURL = spec.BaseURL
+	if spec.Vendor == DiscoveryProviderFixture {
+		if req.Fixture != "" {
+			// An empty fixture path means the embedded transcript, which needs no
+			// admission check. Only an explicitly supplied file is validated here.
+			if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
+				return "", err
+			}
 		}
-	} else if req.Fixture != "" {
-		// An empty fixture path means the embedded transcript, which needs no
-		// admission check. Only an explicitly supplied file is validated here.
-		if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
-			return "", err
+	} else if !spec.IsKeyless() {
+		if _, err := a.credentials.Resolve(spec.CredentialKey()); err != nil {
+			return "", missingVendorCredentialError(spec.Vendor)
 		}
 	}
 	binding, err := a.profile(req.Tenant)
@@ -434,15 +441,20 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
+	spec, err := llmadapter.ParseModelSpec(req.Provider, req.Model, req.BaseURL)
 	if err != nil {
 		failure = err
 		return
 	}
-	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+	provider, fixtureUsed, err := newDiscoveryLLMProviderForSpec(spec, req.Fixture, a.credentials.Resolve, scrubber.Clean, ledger)
 	if err != nil {
-		failure = err
+		failure = llmadapter.ScrubError(err, scrubber.Clean)
+		return
+	}
+	system := discoverySystemPrompt(DiscoveryPromptRevision)
+	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: spec.Model, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+	if err != nil {
+		failure = llmadapter.ScrubError(err, scrubber.Clean)
 		return
 	}
 	names := []string{}
@@ -451,7 +463,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
 	if err != nil {
-		failure = err
+		failure = llmadapter.ScrubError(err, scrubber.Clean)
 	}
 	if !published && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
@@ -489,7 +501,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		Usage          llm.Usage       `json:"usage"`
 		Budget         budget.Snapshot `json:"budget"`
 		PriceRevision  string          `json:"price_revision"`
-	}{DiscoveryModel, DiscoveryPromptRevision, req.Provider, fixtureUsed, discoveryLive(req.Provider), discoveryEvidenceClass(req.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
+	}{spec.Model, DiscoveryPromptRevision, spec.Vendor, fixtureUsed, discoveryLive(spec.Vendor), discoveryEvidenceClass(spec.Vendor), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
 		failure = err
 	}

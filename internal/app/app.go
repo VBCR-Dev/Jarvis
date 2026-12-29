@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -31,6 +32,11 @@ type Config struct {
 	// Operator is empty for a person or OperatorAgent for an agent in yolo
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
+	// Provider, Model, and BaseURL configure the default active LLM target for
+	// doctor checks and assisted recovery (empty defaults to gemini:gemini-3.8-flash).
+	Provider string
+	Model    string
+	BaseURL  string
 }
 type App struct {
 	jobs           jobRegistry
@@ -54,6 +60,9 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
+	AssistProvider string                    `json:"assist_provider,omitempty"`
+	AssistModel    string                    `json:"assist_model,omitempty"`
+	AssistBaseURL  string                    `json:"assist_base_url,omitempty"`
 	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
@@ -233,6 +242,7 @@ type runEntry struct {
 	expected          evidence.Request
 	done              chan struct{}
 	assisted          bool
+	assistSpec        llmadapter.ModelSpec
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
@@ -263,7 +273,31 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	resolver := credentials.NewResolver()
+	llmadapter.RegisterCredentialRequirements(resolver)
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: resolver}, nil
+}
+
+func (a *App) defaultModelSpec() (llmadapter.ModelSpec, error) {
+	provider := strings.TrimSpace(a.cfg.Provider)
+	model := strings.TrimSpace(a.cfg.Model)
+	baseURL := strings.TrimSpace(a.cfg.BaseURL)
+	if provider == "" {
+		if env := strings.TrimSpace(os.Getenv("JARVIS_PROVIDER")); env != "" {
+			provider = env
+		} else if env := strings.TrimSpace(os.Getenv("JARVIS_MODEL")); env != "" && strings.Contains(env, ":") {
+			provider = env
+		}
+	}
+	if model == "" {
+		if env := strings.TrimSpace(os.Getenv("JARVIS_MODEL")); env != "" && !strings.Contains(env, ":") {
+			model = env
+		}
+	}
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("JARVIS_BASE_URL"))
+	}
+	return llmadapter.ParseModelSpec(provider, model, baseURL)
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -536,6 +570,20 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	var assistSpec llmadapter.ModelSpec
+	if req.Assisted || req.AssistProvider != "" || req.AssistModel != "" || req.AssistBaseURL != "" {
+		if req.AssistProvider != "" || req.AssistModel != "" || req.AssistBaseURL != "" {
+			assistSpec, err = llmadapter.ParseModelSpec(req.AssistProvider, req.AssistModel, req.AssistBaseURL)
+		} else {
+			assistSpec, err = a.defaultModelSpec()
+		}
+		if err != nil {
+			return "", err
+		}
+		if !assistSpec.IsLive() {
+			return "", fmt.Errorf("assisted recovery requires a live model provider, not %q", assistSpec.Vendor)
+		}
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
@@ -547,6 +595,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	entry.assistSpec = assistSpec
 	req.Inputs = inputs
 	id := entry.view.RunID
 	go a.execute(ctx, entry, p, binding, contract, req)
@@ -802,9 +851,15 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if err != nil {
 		return RunView{}, err
 	}
-	geminiConfigured := a.geminiConfigured()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	assistSpec := e.assistSpec
+	if assistSpec.Vendor == "" {
+		if defSpec, specErr := a.defaultModelSpec(); specErr == nil {
+			assistSpec = defSpec
+		}
+	}
+	providerConfigured := a.providerConfigured(assistSpec)
 	if cursor < 0 || cursor > len(e.view.Records) {
 		return RunView{}, errRecordCursor
 	}
@@ -835,7 +890,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
+	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, providerConfigured)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if e.program != nil {
 			v.PendingActionID = v.State.ActionID(e.program)
@@ -1300,13 +1355,16 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string          `json:"platform"`
-	Architecture     string          `json:"architecture"`
-	Broker           json.RawMessage `json:"broker,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	GeminiConfigured bool            `json:"gemini_configured"`
-	Binaries         map[string]bool `json:"binaries"`
-	Qualification    string          `json:"qualification"`
+	Platform            string          `json:"platform"`
+	Architecture        string          `json:"architecture"`
+	Broker              json.RawMessage `json:"broker,omitempty"`
+	Error               string          `json:"error,omitempty"`
+	GeminiConfigured    bool            `json:"gemini_configured"`
+	ActiveProvider      string          `json:"active_provider,omitempty"`
+	ProviderConfigured  bool            `json:"provider_configured,omitempty"`
+	ConfiguredProviders map[string]bool `json:"configured_providers,omitempty"`
+	Binaries            map[string]bool `json:"binaries"`
+	Qualification       string          `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
@@ -1328,7 +1386,17 @@ func gussetStatus(err error) string {
 }
 
 func (a *App) Doctor(ctx context.Context) Diagnostic {
-	d := Diagnostic{Platform: runtime.GOOS, Architecture: runtime.GOARCH, Binaries: map[string]bool{}, Qualification: "not_tested"}
+	return a.DoctorForProvider(ctx, "")
+}
+
+func (a *App) DoctorForProvider(ctx context.Context, providerOverride string) Diagnostic {
+	d := Diagnostic{
+		Platform:            runtime.GOOS,
+		Architecture:        runtime.GOARCH,
+		Binaries:            map[string]bool{},
+		ConfiguredProviders: map[string]bool{},
+		Qualification:       "not_tested",
+	}
 	for name, path := range map[string]string{"broker": a.cfg.Broker, "bank": a.cfg.Bank, "verifier": a.cfg.Verifier} {
 		info, err := os.Stat(path)
 		d.Binaries[name] = err == nil && info.Mode().IsRegular()
@@ -1336,8 +1404,22 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
 	cancelGusset()
-	_, err := a.credentials.Resolve("gemini")
-	d.GeminiConfigured = err == nil
+	for _, vendor := range llmadapter.CredentialVendors() {
+		_, err := a.credentials.Resolve(vendor)
+		d.ConfiguredProviders[vendor] = err == nil
+	}
+	d.GeminiConfigured = d.ConfiguredProviders[llmadapter.VendorGemini]
+	spec, specErr := a.defaultModelSpec()
+	if strings.TrimSpace(providerOverride) != "" {
+		spec, specErr = llmadapter.ParseModelSpec(providerOverride, "", "")
+	}
+	if specErr == nil {
+		d.ActiveProvider = spec.Vendor
+		d.ProviderConfigured = a.providerConfigured(spec)
+	} else {
+		d.ActiveProvider = strings.TrimSpace(providerOverride)
+		d.ProviderConfigured = false
+	}
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()

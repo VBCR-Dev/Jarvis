@@ -135,7 +135,9 @@ func addAgentBaseFlags(fs *flag.FlagSet, dst *agentBaseFlags) {
 type doctorFlags struct {
 	rootFlags
 	hostBinaryFlags
-	requireGemini bool
+	provider        string
+	requireGemini   bool
+	requireProvider bool
 }
 
 type discoverFlags struct {
@@ -146,6 +148,8 @@ type discoverFlags struct {
 	inputs        string
 	task          string
 	provider      string
+	model         string
+	baseURL       string
 	fixture       string
 	resumeSession string
 }
@@ -165,13 +169,16 @@ type replayFlags struct {
 	hostBinaryFlags
 	targetFlags
 	runWatchFlags
-	capability string
-	contract   string
-	inputs     string
-	fault      string
-	variant    string
-	assisted   bool
-	unattended bool
+	capability     string
+	contract       string
+	inputs         string
+	fault          string
+	variant        string
+	assisted       bool
+	assistProvider string
+	assistModel    string
+	assistBaseURL  string
+	unattended     bool
 }
 
 type driftFlags struct {
@@ -271,7 +278,9 @@ var commandRegistry = []*commandSpec{
 			o := &doctorFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.provider, "provider", "", "active model provider or vendor:model spec to check (default: JARVIS_PROVIDER/JARVIS_MODEL or gemini)")
 			fs.BoolVar(&o.requireGemini, "require-gemini", false, "exit non-zero when Gemini credential is not configured")
+			fs.BoolVar(&o.requireProvider, "require-provider", false, "exit non-zero when the active model provider is not configured")
 			return o
 		},
 		run: runDoctor,
@@ -289,7 +298,9 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
+			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: vendor or vendor:model (gemini, openai, anthropic, openrouter, ollama, lmstudio, vllm, openai-compatible) or fixture")
+			fs.StringVar(&o.model, "model", "", "override model name for --provider")
+			fs.StringVar(&o.baseURL, "base-url", "", "override base URL for --provider (e.g. http://127.0.0.1:11434/v1)")
 			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
 			addRunWatchFlags(fs, &o.runWatchFlags)
@@ -342,6 +353,9 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery LLM: vendor or vendor:model (default: gemini)")
+			fs.StringVar(&o.assistModel, "assist-model", "", "override model name for assisted recovery")
+			fs.StringVar(&o.assistBaseURL, "assist-base-url", "", "override base URL for assisted recovery")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

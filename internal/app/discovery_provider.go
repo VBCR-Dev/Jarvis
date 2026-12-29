@@ -7,18 +7,25 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 )
 
 const (
-	DiscoveryProviderGemini  = "gemini"
-	DiscoveryProviderFixture = "fixture"
-	DiscoveryEvidenceLive    = "live"
-	DiscoveryEvidenceNotLive = "not live"
+	DiscoveryProviderGemini           = llmadapter.VendorGemini
+	DiscoveryProviderOpenAI           = llmadapter.VendorOpenAI
+	DiscoveryProviderAnthropic        = llmadapter.VendorAnthropic
+	DiscoveryProviderOpenRouter       = llmadapter.VendorOpenRouter
+	DiscoveryProviderOllama           = llmadapter.VendorOllama
+	DiscoveryProviderLMStudio         = llmadapter.VendorLMStudio
+	DiscoveryProviderVLLM             = llmadapter.VendorVLLM
+	DiscoveryProviderOpenAICompatible = llmadapter.VendorOpenAICompatible
+	DiscoveryProviderFixture          = llmadapter.VendorFixture
+	DiscoveryEvidenceLive             = "live"
+	DiscoveryEvidenceNotLive          = "not live"
 )
 
 // defaultDiscoveryFixture is the recorded tool transcript used by --provider
@@ -37,25 +44,20 @@ var defaultDiscoveryFixture []byte
 const defaultDiscoveryFixtureName = "embedded:balance-tool-transcript.json"
 
 func normalizeDiscoveryProvider(name string) (string, error) {
-	switch name {
-	case "", DiscoveryProviderGemini:
-		return DiscoveryProviderGemini, nil
-	case DiscoveryProviderFixture:
-		return DiscoveryProviderFixture, nil
-	default:
-		return "", fmt.Errorf("provider must be %s or %s", DiscoveryProviderGemini, DiscoveryProviderFixture)
-	}
+	return llmadapter.NormalizeVendor(name)
 }
 
 func discoveryEvidenceClass(provider string) string {
-	if provider == DiscoveryProviderFixture {
+	vendor, err := llmadapter.NormalizeVendor(provider)
+	if err == nil && vendor == DiscoveryProviderFixture {
 		return DiscoveryEvidenceNotLive
 	}
 	return DiscoveryEvidenceLive
 }
 
 func discoveryLive(provider string) bool {
-	return provider == DiscoveryProviderGemini
+	vendor, err := llmadapter.NormalizeVendor(provider)
+	return err == nil && vendor != DiscoveryProviderFixture
 }
 
 // resolveDiscoveryFixture validates an explicitly supplied fixture path. An
@@ -74,19 +76,29 @@ func resolveDiscoveryFixture(path string) (string, error) {
 	return abs, nil
 }
 
-func newDiscoveryLLMProvider(provider, fixturePath string, resolveGemini func() (credentials.Secret, error), ledger *budget.Ledger) (llm.Provider, string, error) {
-	kind, err := normalizeDiscoveryProvider(provider)
+func newDiscoveryLLMProvider(provider, fixturePath string, resolveKey func() (credentials.Secret, error), ledger *budget.Ledger) (llm.Provider, string, error) {
+	spec, err := llmadapter.ParseModelSpec(provider, "", "")
 	if err != nil {
 		return nil, "", err
 	}
-	switch kind {
-	case DiscoveryProviderFixture:
+	var resolve func(string) (credentials.Secret, error)
+	if resolveKey != nil {
+		resolve = func(string) (credentials.Secret, error) { return resolveKey() }
+	}
+	return newDiscoveryLLMProviderForSpec(spec, fixturePath, resolve, nil, ledger)
+}
+
+func newDiscoveryLLMProviderForSpec(spec llmadapter.ModelSpec, fixturePath string, resolve func(string) (credentials.Secret, error), scrub func(string) string, ledger *budget.Ledger) (llm.Provider, string, error) {
+	if _, err := llmadapter.NormalizeVendor(spec.Vendor); err != nil {
+		return nil, "", err
+	}
+	if spec.Vendor == DiscoveryProviderFixture {
 		if fixturePath == "" {
 			inner, err := replay.Decode(defaultDiscoveryFixture, defaultDiscoveryFixtureName)
 			if err != nil {
 				return nil, "", err
 			}
-			// Replay fixtures are not AttemptGated; budget wrapping belongs only to live Gemini HTTP.
+			// Replay fixtures are not AttemptGated; budget wrapping belongs only to live cloud HTTP.
 			return inner, defaultDiscoveryFixtureName, nil
 		}
 		path, err := resolveDiscoveryFixture(fixturePath)
@@ -98,7 +110,13 @@ func newDiscoveryLLMProvider(provider, fixturePath string, resolveGemini func() 
 			return nil, "", err
 		}
 		return inner, path, nil
-	default:
-		return &budget.Provider{Inner: &campaignGemini{Adapter: gemini.New("", resolveGemini)}, Ledger: ledger}, "", nil
 	}
+	inner, err := llmadapter.NewRegistry().Build(spec, llmadapter.BuildOptions{
+		Resolve: resolve,
+		Scrub:   scrub,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return wrapProviderWithBudget(spec, inner, ledger), "", nil
 }

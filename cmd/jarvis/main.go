@@ -197,16 +197,16 @@ func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank})
+	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Provider: opts.provider})
 	if err != nil {
 		return err
 	}
 	defer a.Close()
-	diag := a.Doctor(ctx)
+	diag := a.DoctorForProvider(ctx, opts.provider)
 	if err := writeJSON(stdout, doctorReport{Diagnostic: diag, Log: currentLogStatus()}); err != nil {
 		return err
 	}
-	if !diag.Ready || (opts.requireGemini && !diag.GeminiConfigured) {
+	if !diag.Ready || (opts.requireGemini && !diag.GeminiConfigured) || (opts.requireProvider && !diag.ProviderConfigured) {
 		return &exitError{code: exitFailed}
 	}
 	return nil
@@ -374,6 +374,9 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		Fault:          opts.fault,
 		Variant:        opts.variant,
 		Assisted:       opts.assisted,
+		AssistProvider: opts.assistProvider,
+		AssistModel:    opts.assistModel,
+		AssistBaseURL:  opts.assistBaseURL,
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
@@ -416,6 +419,8 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		PID:           uint32(opts.pid),
 		ResumeSession: opts.resumeSession,
 		Provider:      opts.provider,
+		Model:         opts.model,
+		BaseURL:       opts.baseURL,
 		Fixture:       opts.fixture,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
 	})

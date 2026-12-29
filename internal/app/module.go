@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -149,10 +150,19 @@ func (a *App) Configure(r *serve.Router) error {
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
-		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
+		"jarvis.run.assist": handler(func(_ context.Context, p struct {
+			RunID    string `json:"run_id"`
+			Provider string `json:"provider,omitempty"`
+			Model    string `json:"model,omitempty"`
+			BaseURL  string `json:"base_url,omitempty"`
+		}) (struct {
 			Admitted bool `json:"admitted"`
 		}, error) {
-			err := a.Assist(p.RunID)
+			err := a.AssistWithOptions(p.RunID, AssistOptions{
+				Provider: p.Provider,
+				Model:    p.Model,
+				BaseURL:  p.BaseURL,
+			})
 			return struct {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
@@ -212,10 +222,17 @@ func (a *App) Configure(r *serve.Router) error {
 			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
-			Key string `json:"key"`
+			Provider string `json:"provider,omitempty"`
+			Key      string `json:"key"`
 		}) (struct {
 			Configured bool `json:"configured"`
 		}, error) {
+			vendor, err := llmadapter.ValidateCredentialVendor(p.Provider)
+			if err != nil {
+				return struct {
+					Configured bool `json:"configured"`
+				}{}, err
+			}
 			if len(p.Key) < 16 || len(p.Key) > 4096 {
 				return struct {
 					Configured bool `json:"configured"`
@@ -225,11 +242,11 @@ func (a *App) Configure(r *serve.Router) error {
 			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
 			// reports it. Asking here refuses the key now, rather than letting
 			// the next discovery or assist run call it unavailable.
-			a.credentials.Set("gemini", credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve("gemini"); err != nil {
+			a.credentials.Set(vendor, credentials.NewSecret(p.Key, "workbench-memory"))
+			if _, err := a.credentials.Resolve(vendor); err != nil {
 				return struct {
 					Configured bool `json:"configured"`
-				}{}, fmt.Errorf("Gemini credential was not configured: %w", err)
+				}{}, fmt.Errorf("%s credential was not configured: %w", vendorDisplayName(vendor), err)
 			}
 			return struct {
 				Configured bool `json:"configured"`

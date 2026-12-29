@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
 )
 
 const (
@@ -51,7 +53,7 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, probeCheck)
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
-	checks = append(checks, checkGeminiCredential(d))
+	checks = append(checks, checkModelCredential(d))
 
 	ready := true
 	for _, c := range checks {
@@ -368,6 +370,56 @@ func screenCaptureRemediation(platform string) string {
 		return "Run Jarvis in an interactive Windows desktop session where window capture is permitted."
 	default:
 		return "Grant screen capture permissions for Jarvis and re-run doctor."
+	}
+}
+
+func checkModelCredential(d Diagnostic) DiagnosticCheck {
+	active := strings.ToLower(strings.TrimSpace(d.ActiveProvider))
+	if active == "" || active == llmadapter.VendorGemini {
+		return checkGeminiCredential(d)
+	}
+	info, ok := llmadapter.LookupVendor(active)
+	if !ok {
+		return DiagnosticCheck{
+			ID:          "model_credential",
+			Label:       "Model provider",
+			Scope:       DiagnosticScopeDiscovery,
+			Status:      DiagnosticStatusWarn,
+			Detail:      fmt.Sprintf("Configured provider %q is not recognized.", d.ActiveProvider),
+			Remediation: fmt.Sprintf("Set --provider or JARVIS_PROVIDER to one of %s.", strings.Join(llmadapter.SupportedVendors(), ", ")),
+		}
+	}
+	display := vendorDisplayName(info.Name)
+	if info.Keyless {
+		return DiagnosticCheck{
+			ID:     "model_credential",
+			Label:  display + " provider",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
+			Detail: fmt.Sprintf("%s is configured for Discovery and assisted recovery (no API key required).", display),
+		}
+	}
+	configured := d.ProviderConfigured
+	if !configured && d.ConfiguredProviders != nil {
+		configured = d.ConfiguredProviders[info.CredentialKey]
+	}
+	if configured {
+		return DiagnosticCheck{
+			ID:     "model_credential",
+			Label:  display + " credential",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
+			Detail: fmt.Sprintf("%s credential is configured for Discovery and assisted recovery.", display),
+		}
+	}
+	envHint := strings.Join(info.EnvVars, " or ")
+	return DiagnosticCheck{
+		ID:          "model_credential",
+		Label:       display + " credential",
+		Scope:       DiagnosticScopeDiscovery,
+		Status:      DiagnosticStatusWarn,
+		Detail:      fmt.Sprintf("%s credential is not configured.", display),
+		Remediation: fmt.Sprintf("Set %s in the environment or enter a session key for %q in Diagnostics before starting Discovery.", envHint, info.CredentialKey),
 	}
 }
 

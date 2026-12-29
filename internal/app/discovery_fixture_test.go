@@ -250,8 +250,11 @@ func TestDiscoverRejectsUnknownProviderWithoutCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: "openai", Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "provider") {
+	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: "unknown-vendor", Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "provider") {
 		t.Fatalf("err = %v", err)
+	}
+	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: DiscoveryProviderOpenAI, Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "OpenAI credential") {
+		t.Fatalf("openai without key err = %v", err)
 	}
 	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: DiscoveryProviderGemini, Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "Gemini credential") {
 		t.Fatalf("gemini without key err = %v", err)

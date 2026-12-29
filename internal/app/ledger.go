@@ -5,9 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmadapter"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // campaignPriceRevision names the rate table below in the discovery record.
@@ -33,6 +37,173 @@ type campaignGemini struct{ *gemini.Adapter }
 
 // PriceOf answers budget.Pricer for every model the campaign may use.
 func (*campaignGemini) PriceOf(string) (budget.Prices, bool) { return campaignLedgerPrices, true }
+
+// vendorModelPrices returns conservative per-token rates (in nano-USD/token)
+// for a billable cloud vendor/model pair. Local and loopback servers return
+// (budget.Prices{}, false) so they record zero cloud spend.
+func vendorModelPrices(vendor, model, baseURL string) (budget.Prices, bool) {
+	v := strings.ToLower(strings.TrimSpace(vendor))
+	m := strings.ToLower(strings.TrimSpace(model))
+
+	switch v {
+	case llmadapter.VendorOllama, llmadapter.VendorLMStudio, llmadapter.VendorVLLM, llmadapter.VendorFixture:
+		return budget.Prices{}, false
+	case llmadapter.VendorOpenAICompatible:
+		if baseURL == "" || llmadapter.IsLoopbackURL(baseURL) {
+			return budget.Prices{}, false
+		}
+		return budget.Prices{Rates: budget.Rates{
+			Input:      2000,
+			Output:     8000,
+			CacheWrite: 2000,
+			CacheRead:  2000,
+		}}, true
+	case llmadapter.VendorGemini:
+		return campaignLedgerPrices, true
+	case llmadapter.VendorOpenAI:
+		switch {
+		case strings.Contains(m, "mini") || strings.Contains(m, "nano"):
+			return budget.Prices{Rates: budget.Rates{
+				Input:      400,
+				Output:     1600,
+				CacheWrite: 400,
+				CacheRead:  400,
+			}}, true
+		case strings.Contains(m, "gpt-4.1"):
+			return budget.Prices{Rates: budget.Rates{
+				Input:      2000,
+				Output:     8000,
+				CacheWrite: 2000,
+				CacheRead:  2000,
+			}}, true
+		default:
+			return budget.Prices{Rates: budget.Rates{
+				Input:      3000,
+				Output:     12000,
+				CacheWrite: 3000,
+				CacheRead:  3000,
+			}}, true
+		}
+	case llmadapter.VendorAnthropic:
+		switch {
+		case strings.Contains(m, "opus"):
+			return budget.Prices{Rates: budget.Rates{
+				Input:      15000,
+				Output:     75000,
+				CacheWrite: 18750,
+				CacheRead:  1500,
+			}}, true
+		case strings.Contains(m, "haiku"):
+			return budget.Prices{Rates: budget.Rates{
+				Input:      1000,
+				Output:     5000,
+				CacheWrite: 1250,
+				CacheRead:  100,
+			}}, true
+		default:
+			return budget.Prices{Rates: budget.Rates{
+				Input:      3000,
+				Output:     15000,
+				CacheWrite: 3750,
+				CacheRead:  300,
+			}}, true
+		}
+	case llmadapter.VendorOpenRouter:
+		switch {
+		case strings.Contains(m, "gemini"):
+			return campaignLedgerPrices, true
+		case strings.Contains(m, "opus"):
+			return budget.Prices{Rates: budget.Rates{
+				Input:      15000,
+				Output:     75000,
+				CacheWrite: 15000,
+				CacheRead:  15000,
+			}}, true
+		default:
+			return budget.Prices{Rates: budget.Rates{
+				Input:      3000,
+				Output:     15000,
+				CacheWrite: 3000,
+				CacheRead:  3000,
+			}}, true
+		}
+	default:
+		return budget.Prices{}, false
+	}
+}
+
+// campaignMeteredProvider attaches multi-vendor pricing to any llm.Provider
+// while forwarding transport and budget interfaces to the inner adapter.
+type campaignMeteredProvider struct {
+	inner   llm.Provider
+	vendor  string
+	baseURL string
+}
+
+var (
+	_ llm.Provider                   = (*campaignMeteredProvider)(nil)
+	_ budget.Pricer                  = (*campaignMeteredProvider)(nil)
+	_ transport.AttemptGatedProvider = (*campaignMeteredProvider)(nil)
+	_ budget.MaxTokensReporter       = (*campaignMeteredProvider)(nil)
+	_ budget.UnbilledRejector        = (*campaignMeteredProvider)(nil)
+)
+
+func (p *campaignMeteredProvider) Name() string { return p.inner.Name() }
+func (p *campaignMeteredProvider) Capability(model string) (llm.Capability, bool) {
+	return p.inner.Capability(model)
+}
+func (p *campaignMeteredProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	return p.inner.Stream(ctx, req)
+}
+func (p *campaignMeteredProvider) PriceOf(model string) (budget.Prices, bool) {
+	return vendorModelPrices(p.vendor, model, p.baseURL)
+}
+func (p *campaignMeteredProvider) AttemptGateSupported() bool {
+	if g, ok := p.inner.(transport.AttemptGatedProvider); ok {
+		return g.AttemptGateSupported()
+	}
+	return false
+}
+func (p *campaignMeteredProvider) AppliedMaxTokens(req llm.Request) int {
+	if r, ok := p.inner.(budget.MaxTokensReporter); ok {
+		return r.AppliedMaxTokens(req)
+	}
+	if req.MaxTokens > 0 {
+		return req.MaxTokens
+	}
+	if cap, ok := p.inner.Capability(req.Model); ok && cap.MaxOutputTokens > 0 {
+		return cap.MaxOutputTokens
+	}
+	return 8192
+}
+func (p *campaignMeteredProvider) RejectionUnbilled(status int) bool {
+	if r, ok := p.inner.(budget.UnbilledRejector); ok {
+		return r.RejectionUnbilled(status)
+	}
+	return false
+}
+func (p *campaignMeteredProvider) ReplayableOn(fromModel, toModel string) bool {
+	if r, ok := p.inner.(llm.ReasoningReplayer); ok {
+		return r.ReplayableOn(fromModel, toModel)
+	}
+	return fromModel == toModel
+}
+
+// wrapProviderWithBudget wraps billable cloud providers with budget.Provider so
+// spend is metered against the shared campaign ledger, while leaving local
+// zero-cost providers unbilled.
+func wrapProviderWithBudget(spec llmadapter.ModelSpec, inner llm.Provider, ledger *budget.Ledger) llm.Provider {
+	if ledger == nil || !spec.IsBillable() {
+		return inner
+	}
+	if _, priced := vendorModelPrices(spec.Vendor, spec.Model, spec.BaseURL); !priced {
+		return inner
+	}
+	return &budget.Provider{
+		Inner:  &campaignMeteredProvider{inner: inner, vendor: spec.Vendor, baseURL: spec.BaseURL},
+		Ledger: ledger,
+	}
+}
 
 func campaignLedgerPath(root string) string {
 	return filepath.Join(root, ".local", "gemini-campaign.json")
