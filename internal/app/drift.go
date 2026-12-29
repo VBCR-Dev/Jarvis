@@ -27,6 +27,10 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if err != nil {
 		return nil, binding, err
 	}
+	return a.compileForBinding(path, binding)
+}
+
+func (a *App) compileForBinding(path string, binding tenantBinding) (*workflow.Program, tenantBinding, error) {
 	raw, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes)
 	if err != nil {
 		return nil, binding, err
@@ -100,23 +104,24 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           runID,
+		Application:     binding.Profile.Application,
 		Tenant:          tenant,
 		PID:             pid,
 		BankDirName:     "drift-" + runID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
-		MismatchError: func(actualTitle string) error {
-			return fmt.Errorf("attached window %q does not match profile", actualTitle)
+		WindowMatcher:   binding.Profile.windowMatcher(),
+		MismatchError: func(actual computer.Window) error {
+			return fmt.Errorf("attached window %q does not match profile", actual.Title)
 		},
 		IgnoreCleanupErrors: true,
 	})
 	if err != nil {
 		return out, err
 	}
-	defer bs.close(nil, nil)
-	client, session := bs.client, bs.session
+	defer as.close(nil, nil)
+	client, session := as.client, as.session
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one
@@ -143,5 +148,9 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs), nil
+	windowTitle := session.Window.Title
+	if windowTitle == "" {
+		windowTitle = binding.Profile.WindowTitle
+	}
+	return BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs), nil
 }

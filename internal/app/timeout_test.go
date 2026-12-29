@@ -214,11 +214,11 @@ func TestServeStartAndDiscoveryBackwardCompatibility(t *testing.T) {
 		payload string
 		wantErr string
 	}{
-		{"jarvis.run.start", `{"tenant":"west"}`, "tenant must be north or south"},
-		{"jarvis.run.start", `{"tenant":"west","timeout_ms":5000}`, "tenant must be north or south"},
+		{"jarvis.run.start", `{"tenant":"west"}`, "unknown tenant binding"},
+		{"jarvis.run.start", `{"tenant":"west","timeout_ms":5000}`, "unknown tenant binding"},
 		{"jarvis.run.start", `{"tenant":"north","timeout_ms":-1}`, "timeout_ms must be non-negative"},
-		{"jarvis.discovery.start", `{"tenant":"west","task":"hi"}`, "tenant must be north or south"},
-		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","timeout_ms":900000}`, "tenant must be north or south"},
+		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","provider":"fixture"}`, "unknown tenant binding"},
+		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","provider":"fixture","timeout_ms":900000}`, "unknown tenant binding"},
 		{"jarvis.discovery.start", `{"tenant":"north","task":"hi","timeout_ms":-1}`, "timeout_ms must be non-negative"},
 	}
 	for _, tc := range cases {

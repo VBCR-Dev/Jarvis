@@ -494,6 +494,32 @@ func timeoutFailure(timeout time.Duration, failure error) error {
 	return base
 }
 
+func validateStartSwitches(profile Profile, fault, variant string) error {
+	if profile.Application != BankApplication {
+		if fault != "" && fault != "none" {
+			return errors.New("fault switch is only supported for jarvis-bank")
+		}
+		if variant != "" && variant != "none" {
+			return errors.New("variant switch is only supported for jarvis-bank")
+		}
+		return nil
+	}
+	switch fault {
+	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
+	default:
+		return errors.New("unsupported bank fault")
+	}
+	switch variant {
+	case "", "none", "renamed-controls":
+	default:
+		return errors.New("unsupported bank variant")
+	}
+	if variant == "renamed-controls" && profile.Tenant != "south" {
+		return errors.New("renamed-controls variant requires south tenant")
+	}
+	return nil
+}
+
 func (a *App) Start(req StartRequest) (string, error) {
 	if err := a.ctx.Err(); err != nil {
 		return "", err
@@ -502,23 +528,17 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	binding, err := a.profile(req.Tenant)
+	if err != nil {
+		return "", err
 	}
-	switch req.Fault {
-	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
-	default:
-		return "", errors.New("unsupported bank fault")
+	if err = validateStartSwitches(binding.Profile, req.Fault, req.Variant); err != nil {
+		return "", err
 	}
-	switch req.Variant {
-	case "", "none", "renamed-controls":
-	default:
-		return "", errors.New("unsupported bank variant")
+	if req.PID == 0 && binding.Profile.Application != BankApplication {
+		return "", fmt.Errorf("target PID is required for non-bank application %q", binding.Profile.Application)
 	}
-	if req.Variant == "renamed-controls" && req.Tenant != "south" {
-		return "", errors.New("renamed-controls variant requires south tenant")
-	}
-	p, binding, err := a.CompileForTenant(req.CapabilityPath, req.Tenant)
+	p, binding, err := a.compileForBinding(req.CapabilityPath, binding)
 	if err != nil {
 		return "", err
 	}
@@ -567,34 +587,37 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		})
 	}()
 	var extraArgs []string
-	if req.Fault != "" && req.Fault != "none" {
-		extraArgs = append(extraArgs, "--fault", req.Fault)
+	if binding.Profile.Application == BankApplication {
+		if req.Fault != "" && req.Fault != "none" {
+			extraArgs = append(extraArgs, "--fault", req.Fault)
+		}
+		if req.Variant != "" && req.Variant != "none" {
+			extraArgs = append(extraArgs, "--variant", req.Variant)
+		}
 	}
-	if req.Variant != "" && req.Variant != "none" {
-		extraArgs = append(extraArgs, "--variant", req.Variant)
-	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
+		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
 		BankDirName:     e.view.RunID,
 		ExtraArgs:       extraArgs,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
+		WindowMatcher:   binding.Profile.windowMatcher(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
 			e.mu.Unlock()
 		},
-		MismatchError: func(string) error {
-			return errors.New("attached window does not match the bank profile")
+		MismatchError: func(computer.Window) error {
+			return errors.New("attached window does not match the application profile")
 		},
 	})
 	if err != nil {
 		failure = err
 		return
 	}
-	defer bs.close(&failure, func() computer.Session {
+	defer as.close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
@@ -603,7 +626,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		return s
 	})
-	client, session := bs.client, bs.session
+	client, session := as.client, as.session
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err

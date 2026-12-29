@@ -79,8 +79,8 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if timeout == 0 {
 		timeout = defaultDiscoveryTimeout
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	if err := validTenantID(req.Tenant); err != nil {
+		return "", err
 	}
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
@@ -104,6 +104,9 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
 		return "", err
+	}
+	if req.PID == 0 && binding.Profile.Application != BankApplication {
+		return "", fmt.Errorf("target PID is required for non-bank application %q", binding.Profile.Application)
 	}
 	if _, err = sensitiveInputs(binding.Profile, req.Inputs); err != nil {
 		return "", err
@@ -179,19 +182,20 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
+		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
 		BankDirName:     e.view.RunID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
+		WindowMatcher:   binding.Profile.windowMatcher(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
 			e.mu.Unlock()
 		},
-		MismatchError: func(string) error {
+		MismatchError: func(computer.Window) error {
 			return errors.New("discovery attachment does not match the trusted tenant profile")
 		},
 	})
@@ -199,8 +203,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	defer bs.close(&failure, nil)
-	client, s := bs.client, bs.session
+	defer as.close(&failure, nil)
+	client, s := as.client, as.session
 	e.mu.Lock()
 	e.session = s
 	e.mu.Unlock()

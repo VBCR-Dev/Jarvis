@@ -11,35 +11,39 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
-type bankSessionOptions struct {
+type appSessionOptions struct {
 	RunID               string
+	Application         string
 	Tenant              string
 	PID                 uint32
 	BankDirName         string
 	ExtraArgs           []string
 	ReadOnlyTargets     []computer.Selector
-	ExpectedTitle       string
+	WindowMatcher       WindowMatcher
 	OnAdmission         func(computer.AttachmentReadiness)
-	MismatchError       func(actualTitle string) error
+	MismatchError       func(actual computer.Window) error
 	IgnoreCleanupErrors bool
 }
 
-type bankSession struct {
+type appSession struct {
 	client              *computer.Client
 	session             computer.Session
 	bank                *ownedBank
 	ignoreCleanupErrors bool
 }
 
-func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*bankSession, error) {
+func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	pid := opts.PID
+	if pid == 0 && opts.Application != BankApplication {
+		return nil, fmt.Errorf("target PID is required for non-bank application %q", opts.Application)
 	}
 	client, err := a.broker()
 	if err != nil {
 		return nil, err
 	}
-	pid := opts.PID
 	var bank *ownedBank
 	if pid == 0 {
 		dirName := opts.BankDirName
@@ -74,26 +78,26 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 		}
 		return nil, err
 	}
-	bs := &bankSession{
+	as := &appSession{
 		client:              client,
 		session:             session,
 		bank:                bank,
 		ignoreCleanupErrors: opts.IgnoreCleanupErrors,
 	}
-	if session.Window.Title != opts.ExpectedTitle {
+	if !opts.WindowMatcher.Matches(session.Window) {
 		var mismatchErr error
 		if opts.MismatchError != nil {
-			mismatchErr = opts.MismatchError(session.Window.Title)
+			mismatchErr = opts.MismatchError(session.Window)
 		} else {
-			mismatchErr = fmt.Errorf("attached window %q does not match expected title %q", session.Window.Title, opts.ExpectedTitle)
+			mismatchErr = fmt.Errorf("attached window %q (%s) does not match expected %s", session.Window.Title, session.Window.ProcessIdentity, opts.WindowMatcher.describe())
 		}
-		bs.close(&mismatchErr, nil)
+		as.close(&mismatchErr, nil)
 		return nil, mismatchErr
 	}
-	return bs, nil
+	return as, nil
 }
 
-func (s *bankSession) close(failure *error, resolve func() computer.Session) {
+func (s *appSession) close(failure *error, resolve func() computer.Session) {
 	if s == nil {
 		return
 	}

@@ -153,3 +153,75 @@ func TestPolicySelectorLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowMatcherMatchesAndPolicySubsumption(t *testing.T) {
+	win := computer.Window{Title: "Vani — Inbox (3)", ProcessIdentity: "/usr/bin/chromium"}
+
+	matchCases := []struct {
+		name    string
+		matcher WindowMatcher
+		want    bool
+	}{
+		{"empty never matches", WindowMatcher{}, false},
+		{"exact title match", WindowMatcher{Title: "Vani — Inbox (3)"}, true},
+		{"exact title mismatch", WindowMatcher{Title: "Vani — Inbox"}, false},
+		{"prefix match", WindowMatcher{TitlePrefix: "Vani — "}, true},
+		{"prefix mismatch", WindowMatcher{TitlePrefix: "Other — "}, false},
+		{"process basename match", WindowMatcher{ProcessName: "chromium"}, true},
+		{"process full path match", WindowMatcher{ProcessName: "/usr/bin/chromium"}, true},
+		{"process mismatch", WindowMatcher{ProcessName: "firefox"}, false},
+		{"process + prefix match", WindowMatcher{TitlePrefix: "Vani — ", ProcessName: "chromium"}, true},
+		{"process + prefix mismatch", WindowMatcher{TitlePrefix: "Vani — ", ProcessName: "firefox"}, false},
+	}
+	for _, tc := range matchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.matcher.Matches(win); got != tc.want {
+				t.Fatalf("Matches(%+v) = %v, want %v", tc.matcher, got, tc.want)
+			}
+		})
+	}
+	if (WindowMatcher{ProcessName: "."}).Matches(computer.Window{Title: "X", ProcessIdentity: ""}) {
+		t.Fatal("empty ProcessIdentity matched process_name")
+	}
+
+	policy := PolicyDocument{
+		SchemaVersion: 1,
+		Application:   "vani-browser",
+		Windows:       []string{"Static Title"},
+		WindowMatchers: []WindowMatcher{
+			{TitlePrefix: "Vani — ", ProcessName: "chromium"},
+			{ProcessName: "vani-desktop"},
+		},
+		PermittedStepKinds: []string{"extract"},
+		PermittedEffects:   []string{"read"},
+	}
+	if err := policy.validate(); err != nil {
+		t.Fatalf("policy.validate() failed: %v", err)
+	}
+
+	allowCases := []struct {
+		name string
+		want WindowMatcher
+		ok   bool
+	}{
+		{"exact static window", WindowMatcher{Title: "Static Title"}, true},
+		{"narrowed static window with process", WindowMatcher{Title: "Static Title", ProcessName: "chromium"}, true},
+		{"widened static window to prefix", WindowMatcher{TitlePrefix: "Static"}, false},
+		{"exact match of policy matcher", WindowMatcher{TitlePrefix: "Vani — ", ProcessName: "chromium"}, true},
+		{"narrower prefix + same process", WindowMatcher{TitlePrefix: "Vani — Inbox", ProcessName: "chromium"}, true},
+		{"exact title within prefix + same process", WindowMatcher{Title: "Vani — Contacts", ProcessName: "chromium"}, true},
+		{"wider prefix rejected", WindowMatcher{TitlePrefix: "Vani", ProcessName: "chromium"}, false},
+		{"dropping process constraint rejected", WindowMatcher{TitlePrefix: "Vani — "}, false},
+		{"dropping prefix constraint rejected", WindowMatcher{ProcessName: "chromium"}, false},
+		{"process-only policy allows process-only", WindowMatcher{ProcessName: "vani-desktop"}, true},
+		{"process-only policy allows narrowed prefix", WindowMatcher{ProcessName: "vani-desktop", TitlePrefix: "Vani"}, true},
+		{"conflicting title and title_prefix rejected", WindowMatcher{Title: "Vani — ", TitlePrefix: "Vani — ", ProcessName: "chromium"}, false},
+	}
+	for _, tc := range allowCases {
+		t.Run("subsumption_"+tc.name, func(t *testing.T) {
+			if got := policy.AllowsWindowMatcher(tc.want); got != tc.ok {
+				t.Fatalf("AllowsWindowMatcher(%+v) = %v, want %v", tc.want, got, tc.ok)
+			}
+		})
+	}
+}

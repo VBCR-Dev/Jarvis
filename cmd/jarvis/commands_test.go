@@ -106,6 +106,9 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 						t.Errorf("argv=%v: help output missing flag -%s:\n%s", argv, name, got)
 					}
 				}
+				if gotSet["tenant"] && strings.Contains(got, "north or south") {
+					t.Errorf("argv=%v: --tenant help still hardcodes north or south:\n%s", argv, got)
+				}
 				if i == 0 {
 					baseline = got
 				} else if got != baseline {

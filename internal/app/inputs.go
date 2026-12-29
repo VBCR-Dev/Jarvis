@@ -85,7 +85,7 @@ func (a *App) inputsProfile(application string) (inputsBinding, error) {
 	if p.Tenant == "north" || p.Tenant == "south" {
 		return out, errors.New("inputs profile is not a bank tenant")
 	}
-	if p.WindowTitle != "" || len(p.ReadOnlyTargets) != 0 || p.Overlay != "" || len(p.Overlays) != 0 {
+	if p.WindowTitle != "" || p.WindowMatcher != nil || p.InputsApplication != "" || len(p.ReadOnlyTargets) != 0 || p.Overlay != "" || len(p.Overlays) != 0 {
 		return out, errors.New("inputs profile has no window, broker target, or discovery overlay")
 	}
 	if p.Policy == "" {
