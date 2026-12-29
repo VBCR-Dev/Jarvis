@@ -28,6 +28,7 @@
     "set_value",
     "type_text",
     "scroll",
+    "key_chord",
     "extract",
     "assert",
     "branch",

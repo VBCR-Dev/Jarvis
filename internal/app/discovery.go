@@ -90,11 +90,11 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		return "", err
 	}
 	req.Provider = providerKind
-	if providerKind == DiscoveryProviderGemini {
+	if providerKind == DiscoveryProviderGemini && !isLikelyInstantTask(req.Task) {
 		if _, err := a.credentials.Resolve("gemini"); err != nil {
 			return "", errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
 		}
-	} else if req.Fixture != "" {
+	} else if providerKind != DiscoveryProviderGemini && req.Fixture != "" {
 		// An empty fixture path means the embedded transcript, which needs no
 		// admission check. Only an explicitly supplied file is validated here.
 		if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
@@ -432,6 +432,56 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return tools.Result{Text: string(data)}
 	}); err != nil {
 		failure = err
+		return
+	}
+	// Fast-path: execute routine instant grammar commands locally with zero
+	// Gemini model calls, while enforcing policy allowlists, browser-only
+	// shortcut guards, settle-wait resolution, and evidence journaling.
+	instantRes, instantErr := executeInstant(ctx, instantExecOptions{
+		Task:    req.Task,
+		Session: s,
+		Desktop: client,
+		Policy:  binding.Policy,
+		Observe: capture,
+		Record:  record,
+		Actor:   "instant",
+	})
+	if instantRes.Handled {
+		if instantErr != nil {
+			failure = instantErr
+		} else {
+			actions++
+			e.mu.Lock()
+			if p := e.view.DiscoveryProgress; p != nil {
+				p.DesktopActions = actions
+				p.ModelSteps = 0
+				p.LastTool = "instant:" + instantRes.Action.Kind
+				p.LastToolStatus = "ok"
+				p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			}
+			e.mu.Unlock()
+		}
+		snapshot, snapErr := ledger.Snapshot(context.WithoutCancel(ctx))
+		if snapErr != nil && failure == nil {
+			failure = snapErr
+		}
+		metadata := struct {
+			Model          string          `json:"model"`
+			PromptRevision string          `json:"prompt_revision"`
+			Provider       string          `json:"provider"`
+			Live           bool            `json:"live"`
+			EvidenceClass  string          `json:"evidence_class"`
+			Published      bool            `json:"published"`
+			Instant        bool            `json:"instant"`
+			Steps          int             `json:"model_steps"`
+			ToolCalls      int             `json:"tool_calls"`
+			Usage          llm.Usage       `json:"usage"`
+			Budget         budget.Snapshot `json:"budget"`
+			PriceRevision  string          `json:"price_revision"`
+		}{"instant", DiscoveryPromptRevision, "instant", false, DiscoveryEvidenceNotLive, false, true, 0, 0, llm.Usage{}, snapshot, campaignPriceRevision}
+		if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
+			failure = err
+		}
 		return
 	}
 	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
