@@ -147,15 +147,18 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 		Epoch:            opts.epoch,
 	}
 	var report evidence.Report
-	if opts.verifierSHA != "" || opts.policySHA != "" {
+	switch {
+	case opts.verifierSHA != "" || opts.policySHA != "":
 		report, err = evidence.VerifyAgainstHeldOutLock(ctx, req, evidence.HeldOutLock{
 			VerifierSHA256:   opts.verifierSHA,
 			ContractSHA256:   opts.contractSHA,
 			CapabilitySHA256: opts.capabilitySHA,
 			PolicySHA256:     opts.policySHA,
 		})
-	} else {
+	case opts.allowUnlocked:
 		report, err = evidence.Verify(ctx, req)
+	default:
+		return errors.New("held-out lock verification requires --verifier-sha256 (pass --allow-unlocked to allow unlocked verification)")
 	}
 	if err != nil {
 		return err

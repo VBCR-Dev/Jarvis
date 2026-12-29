@@ -49,7 +49,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},
-		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
+		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root", "allow-unlocked"},
 		"catalog":         {"root"},
 		"catalog sign":    {"root", "capability", "key", "key-id", "ttl", "out"},
 		"catalog promote": {"root", "id", "revision", "approval-token", "approvers"},

@@ -276,6 +276,30 @@ func TestHeldOutLockComparatorAcceptsValidAndRejectsEveryBypassClass(t *testing.
 			t.Fatal("accepted passed verdict that omitted required contract criterion")
 		}
 	})
+
+	// 10. Disproof 9: on-disk policy.json mutated after admission is rejected.
+	t.Run("mutated_policy_json_on_disk", func(t *testing.T) {
+		fx := buildCleanHeldOutFixture(t)
+		policyRaw := []byte(`{"schema_version":1,"application":"jarvis-bank"}`)
+		policyPath := filepath.Join(fx.dir, "policy.json")
+		if err := os.WriteFile(policyPath, policyRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fx.req.PolicyPath = policyPath
+		fx.lock.PolicySHA256 = sha256HexBytes(policyRaw)
+		fx.bundleBody.PolicySHA256 = fx.lock.PolicySHA256
+		rewriteBundleAndStub(t, &fx, fx.bundleBody, []CriterionResult{{ID: "crit-tests", Required: true, Verdict: "passed"}}, nil)
+
+		if rep, err := VerifyAgainstHeldOutLock(context.Background(), fx.req, fx.lock); err != nil || rep.Verdict != "passed" {
+			t.Fatalf("expected matching policy.json to pass, got rep=%+v err=%v", rep, err)
+		}
+		if err := os.WriteFile(policyPath, []byte(`{"schema_version":1,"application":"tampered"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyAgainstHeldOutLock(context.Background(), fx.req, fx.lock); err == nil {
+			t.Fatal("accepted mutated policy.json on disk")
+		}
+	})
 }
 
 // The lock hashes the verifier and must then run exactly those bytes. A path an

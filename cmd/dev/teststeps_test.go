@@ -140,9 +140,9 @@ func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) 
 		}
 	}
 
-	for _, id := range []string{"go-fmt", "go-vet", "cargo-desktop-fmt", "cargo-desktop-clippy", "check-specs"} {
+	for _, id := range []string{"go-fmt", "go-vet", "cargo-desktop-fmt", "cargo-desktop-clippy", "check-specs", "check-build-verification"} {
 		if _, ok := byID[id]; !ok {
-			t.Fatalf("testSteps missing lint step %q", id)
+			t.Fatalf("testSteps missing step %q", id)
 		}
 	}
 
