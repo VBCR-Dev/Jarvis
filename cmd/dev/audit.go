@@ -95,11 +95,10 @@ func auditLockfiles(root, manvi, dc string) ([]auditTarget, error) {
 	return targets, nil
 }
 
-// runAudit runs `cargo audit` against every shipped Rust lockfile. It fetches
-// the advisory database on the first lockfile and passes `--no-fetch` on
-// subsequent lockfiles to reuse it within one invocation. All lockfiles are
-// checked even if an earlier one fails, and every failure is summarized in the
-// returned error.
+// runAudit runs `cargo audit` against every shipped Rust lockfile, allowing
+// each invocation to fetch the advisory database and sparse crates.io index
+// for yanked-crate checks. All lockfiles are checked even if an earlier one
+// fails, and every failure is summarized in the returned error.
 func runAudit(ctx context.Context, root, manvi, dc string, run auditRunner) error {
 	targets, err := auditLockfiles(root, manvi, dc)
 	if err != nil {
@@ -107,16 +106,11 @@ func runAudit(ctx context.Context, root, manvi, dc string, run auditRunner) erro
 	}
 
 	var failures []error
-	for i, target := range targets {
+	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var args []string
-		if i == 0 {
-			args = []string{"audit", "--file", target.lockfile}
-		} else {
-			args = []string{"audit", "--no-fetch", "--file", target.lockfile}
-		}
+		args := []string{"audit", "--file", target.lockfile}
 		if err := run(root, "cargo", args...); err != nil {
 			failures = append(failures, fmt.Errorf("%s (%s): %w", target.name, target.lockfile, err))
 		}
