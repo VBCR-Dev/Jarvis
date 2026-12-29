@@ -1300,13 +1300,14 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string          `json:"platform"`
-	Architecture     string          `json:"architecture"`
-	Broker           json.RawMessage `json:"broker,omitempty"`
-	Error            string          `json:"error,omitempty"`
-	GeminiConfigured bool            `json:"gemini_configured"`
-	Binaries         map[string]bool `json:"binaries"`
-	Qualification    string          `json:"qualification"`
+	Platform            string          `json:"platform"`
+	Architecture        string          `json:"architecture"`
+	Broker              json.RawMessage `json:"broker,omitempty"`
+	Error               string          `json:"error,omitempty"`
+	GeminiConfigured    bool            `json:"gemini_configured"`
+	ProvidersConfigured map[string]bool `json:"providers_configured,omitempty"`
+	Binaries            map[string]bool `json:"binaries"`
+	Qualification       string          `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
@@ -1336,8 +1337,13 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
 	cancelGusset()
-	_, err := a.credentials.Resolve("gemini")
-	d.GeminiConfigured = err == nil
+	if gw, gwErr := a.llmGateway(); gwErr == nil {
+		d.ProvidersConfigured = gw.ProviderCredentialStatus()
+		d.GeminiConfigured = d.ProvidersConfigured["gemini"]
+	} else {
+		_, err := a.credentials.Resolve("gemini")
+		d.GeminiConfigured = err == nil
+	}
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()

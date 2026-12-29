@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -212,28 +213,55 @@ func (a *App) Configure(r *serve.Router) error {
 			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
-			Key string `json:"key"`
+			Provider string `json:"provider,omitempty"`
+			Key      string `json:"key"`
 		}) (struct {
-			Configured bool `json:"configured"`
+			Configured bool   `json:"configured"`
+			Provider   string `json:"provider,omitempty"`
 		}, error) {
+			slot, err := llmrouter.NormalizeCredentialProvider(p.Provider)
+			if err != nil {
+				return struct {
+					Configured bool   `json:"configured"`
+					Provider   string `json:"provider,omitempty"`
+				}{}, err
+			}
 			if len(p.Key) < 16 || len(p.Key) > 4096 {
 				return struct {
-					Configured bool `json:"configured"`
+					Configured bool   `json:"configured"`
+					Provider   string `json:"provider,omitempty"`
 				}{}, errors.New("credential length is invalid")
+			}
+			if slot == llmrouter.ProviderOpenAICompat {
+				a.credentials.Require(credentials.Requirement{
+					Provider: llmrouter.ProviderOpenAICompat,
+					EnvVars:  []string{"OPENAI_API_KEY", "OPENAICOMPAT_API_KEY"},
+					Doc:      "API key for OpenAI-compatible chat-completions endpoint",
+				})
 			}
 			// NewSecret has no error to return: a key it could not seal
 			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
 			// reports it. Asking here refuses the key now, rather than letting
 			// the next discovery or assist run call it unavailable.
-			a.credentials.Set("gemini", credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve("gemini"); err != nil {
+			a.credentials.Set(slot, credentials.NewSecret(p.Key, "workbench-memory"))
+			if _, err := a.credentials.Resolve(slot); err != nil {
+				label := slot
+				if slot == llmrouter.ProviderGemini {
+					label = "Gemini"
+				}
 				return struct {
-					Configured bool `json:"configured"`
-				}{}, fmt.Errorf("Gemini credential was not configured: %w", err)
+					Configured bool   `json:"configured"`
+					Provider   string `json:"provider,omitempty"`
+				}{}, fmt.Errorf("%s credential was not configured: %w", label, err)
+			}
+			respProvider := ""
+			if p.Provider != "" {
+				respProvider = slot
 			}
 			return struct {
-				Configured bool `json:"configured"`
-			}{true}, nil
+				Configured bool   `json:"configured"`
+				Provider   string `json:"provider,omitempty"`
+			}{Configured: true, Provider: respProvider}, nil
 		}),
 		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
 			e, err := a.entry(p.RunID)

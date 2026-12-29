@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -43,6 +43,7 @@ type DiscoveryRequest struct {
 	PID           uint32                    `json:"pid,omitempty"`
 	ResumeSession string                    `json:"resume_session,omitempty"`
 	Provider      string                    `json:"provider,omitempty"`
+	Model         string                    `json:"model,omitempty"`
 	Fixture       string                    `json:"fixture,omitempty"`
 	TimeoutMS     int64                     `json:"timeout_ms,omitempty"`
 }
@@ -85,14 +86,19 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
 	}
-	providerKind, err := normalizeDiscoveryProvider(req.Provider)
+	gw, err := a.llmGateway()
 	if err != nil {
 		return "", err
 	}
-	req.Provider = providerKind
-	if providerKind == DiscoveryProviderGemini {
-		if _, err := a.credentials.Resolve("gemini"); err != nil {
-			return "", errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
+	resolved, err := gw.ResolveRole(llmrouter.RoleDiscovery, req.Provider, req.Model)
+	if err != nil {
+		return "", err
+	}
+	req.Provider = resolved.Provider
+	req.Model = resolved.Model
+	if resolved.Live {
+		if err := gw.CheckCredential(resolved.Provider); err != nil {
+			return "", err
 		}
 	} else if req.Fixture != "" {
 		// An empty fixture path means the embedded transcript, which needs no
@@ -303,17 +309,38 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
-		var args discoveryStepArgs
-		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if published {
-			return tools.Result{Text: "capability already frozen", IsError: true}
-		}
-		if actions >= discoveryMaxActions {
-			return tools.Result{Text: "40 action limit reached", IsError: true}
-		}
+	gw, err := a.llmGateway()
+	if err != nil {
+		failure = err
+		return
+	}
+	resolvedRole, err := gw.ResolveRole(llmrouter.RoleDiscovery, req.Provider, req.Model)
+	if err != nil {
+		failure = err
+		return
+	}
+	provider, resolvedRole, fixtureUsed, err := gw.OpenProvider(llmrouter.RoleDiscovery, req.Provider, req.Model, req.Fixture, ledger)
+	if err != nil {
+		failure = err
+		return
+	}
+
+	// Deterministic pre-loop catalog router: inspect approved, human-promoted
+	// capabilities before agent.NewLoop starts.
+	routeRes, routeErr := a.routeDiscoveryCatalog(binding.Profile.Application, req.Task, req.Inputs)
+	if routeErr != nil {
+		failure = routeErr
+		return
+	}
+
+	var outcome agent.Outcome
+	catalogRouted := false
+	catalogCapabilityID := ""
+
+	if routeRes.Exact != nil {
+		exact := routeRes.Exact
+		catalogRouted = true
+		catalogCapabilityID = exact.Entry.ID
 		actions++
 		e.mu.Lock()
 		if e.view.DiscoveryProgress != nil {
@@ -321,137 +348,222 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
 		}
 		e.mu.Unlock()
-		ladder, err := discoveryTargetSelector(args)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		target := ""
-		if args.Kind != "conclude" {
-			target = fmt.Sprintf("target_%02d", actions)
-		}
-		step, err := discoveryStepFromArgs(fmt.Sprintf("step_%02d", actions), target, args, req.Inputs)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if args.Kind == "conclude" {
-			steps = append(steps, step)
-			return tools.Result{Text: "recorded conclude " + args.Outcome}
-		}
-		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}}
-		currentSteps := []workflow.Step{step}
-		if args.Kind != "extract" && args.Kind != "wait" && args.Kind != "branch" {
-			currentSteps = append(currentSteps, workflow.Step{ID: "checkpoint", Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
-		}
-		capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(actions), Application: binding.Profile.Application, Description: "Scoped discovery activity", Parameters: params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
-		raw, err := json.Marshal(capability)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		program, err := workflow.Compile(raw)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		run, err := computer.StartRun(ctx, computer.RunOptions{Program: program, Inputs: req.Inputs, Desktop: client, Session: s, Privacy: privacy, OnRecord: record})
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		e.mu.Lock()
-		e.run = run
-		e.program = program
-		e.view.ProgramGeneration = uint64(actions)
-		e.view.Capability = capability
-		e.mu.Unlock()
-		result, err := run.Wait(context.Background())
-		e.mu.Lock()
-		e.view.State = result.State
-		e.session.Epoch = result.State.Epoch
-		e.run = nil
-		e.mu.Unlock()
-		s.Epoch = result.State.Epoch
-		if result.State.Phase == workflow.Unknown {
-			if recErr := reconcileUnknownOutcome(ctx, reconciliationRequest{
-				observer: client,
-				session:  s,
-				privacy:  privacy,
-				state:    result.State,
-				actionID: writer.lastActionID(),
-				onRecord: record,
-				persist:  writer.reconciliation,
-				entry:    e,
-				failFast: false,
-			}); recErr != nil {
-				err = errors.Join(err, recErr)
+		_, _, execErr := executeDiscoveryProgram(ctx, planRunEnv{
+			Desktop:  client,
+			Session:  &s,
+			Privacy:  privacy,
+			Inputs:   req.Inputs,
+			OnRecord: record,
+			Writer:   writer,
+			Entry:    e,
+			Cancel:   e.cancel,
+			Gen:      uint64(actions),
+		}, exact.Program, exact.Program.Capability())
+		if execErr != nil {
+			failure = execErr
+		} else {
+			if err := writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), exact.Program.Bytes()); err != nil {
+				failure = err
+			} else {
+				published = true
+				e.mu.Lock()
+				e.view.Capability = exact.Program.Capability()
+				e.mu.Unlock()
 			}
 		}
-		if stopErr := stopDiscoveryAfterStep(e.cancel, result, err); stopErr != nil {
-			return tools.Result{Text: clean(stopErr.Error()), IsError: true}
+	} else {
+		runPlan := func(ctx context.Context, planSteps []discoveryStepArgs) tools.Result {
+			if published {
+				return tools.Result{Text: "capability already frozen", IsError: true}
+			}
+			compiled, err := compileDiscoveryPlan(binding.Profile.Application, params, planSteps, req.Inputs, actions)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			actions += compiled.ActionCount
+			e.mu.Lock()
+			if e.view.DiscoveryProgress != nil {
+				e.view.DiscoveryProgress.DesktopActions = actions
+				e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			}
+			e.mu.Unlock()
+			if compiled.ConcludeOnly {
+				steps = append(steps, compiled.Steps...)
+				return tools.Result{Text: "recorded conclude " + planSteps[len(planSteps)-1].Outcome}
+			}
+			obs, res, execErr := executeDiscoveryProgram(ctx, planRunEnv{
+				Desktop:  client,
+				Session:  &s,
+				Privacy:  privacy,
+				Inputs:   req.Inputs,
+				OnRecord: record,
+				Writer:   writer,
+				Entry:    e,
+				Cancel:   e.cancel,
+				Gen:      uint64(actions),
+			}, compiled.Program, compiled.Capability)
+			if execErr != nil {
+				return tools.Result{Text: clean(execErr.Error()), IsError: true}
+			}
+			for k, v := range compiled.Targets {
+				targets[k] = v
+			}
+			steps = append(steps, compiled.Steps...)
+			if obs != nil {
+				return observedResult(*obs)
+			}
+			rawOut, err := json.Marshal(res.State.Outputs)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return tools.Result{Text: string(rawOut)}
 		}
-		targets[target] = ladder
-		steps = append(steps, step)
-		o, err := capture(ctx)
+
+		if err = register("desktop_plan_execute", "Compile and execute a multi-step typed desktop plan in one workflow.Program pass. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Mutating actions (Effect: change) require a plan boundary and human approval. Returns the runner's final sanitized observation.", desktopPlanExecuteSchema, func(ctx context.Context, call tools.Call) tools.Result {
+			var args discoveryPlanArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return runPlan(ctx, args.Steps)
+		}); err != nil {
+			failure = err
+			return
+		}
+		if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
+			var args discoveryStepArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return runPlan(ctx, []discoveryStepArgs{args})
+		}); err != nil {
+			failure = err
+			return
+		}
+		if len(routeRes.Hints) > 0 {
+			if err = register("catalog_search", "Search approved, human-promoted catalog capabilities for the active application and return capability metadata and stable selector hints.", catalogSearchSchema, func(_ context.Context, call tools.Call) tools.Result {
+				var args catalogSearchArgs
+				if len(call.Arguments) > 0 {
+					if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+						return tools.Result{Text: err.Error(), IsError: true}
+					}
+				}
+				found := filterCatalogHints(routeRes.Hints, args.Query)
+				raw, err := json.Marshal(found)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				return tools.Result{Text: string(raw)}
+			}); err != nil {
+				failure = err
+				return
+			}
+			if err = register("capability_invoke", "Invoke an approved, human-promoted catalog capability by ID (and optional revision) after enforcing unattended and human-promotion gates.", capabilityInvokeSchema, func(ctx context.Context, call tools.Call) tools.Result {
+				if published {
+					return tools.Result{Text: "capability already frozen", IsError: true}
+				}
+				var args capabilityInvokeArgs
+				if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				matched, err := a.findApprovedCapability(binding.Profile.Application, args.ID, args.Revision)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				if err := matched.Program.ValidateInputs(req.Inputs); err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				actions++
+				e.mu.Lock()
+				if e.view.DiscoveryProgress != nil {
+					e.view.DiscoveryProgress.DesktopActions = actions
+					e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+				}
+				e.mu.Unlock()
+				obs, res, execErr := executeDiscoveryProgram(ctx, planRunEnv{
+					Desktop:  client,
+					Session:  &s,
+					Privacy:  privacy,
+					Inputs:   req.Inputs,
+					OnRecord: record,
+					Writer:   writer,
+					Entry:    e,
+					Cancel:   e.cancel,
+					Gen:      uint64(actions),
+				}, matched.Program, matched.Program.Capability())
+				if execErr != nil {
+					return tools.Result{Text: clean(execErr.Error()), IsError: true}
+				}
+				cap := matched.Program.Capability()
+				for k, v := range cap.Targets {
+					targets[k] = v.Clone()
+				}
+				steps = append(steps, cap.Steps...)
+				if obs != nil {
+					return observedResult(*obs)
+				}
+				rawOut, err := json.Marshal(res.State.Outputs)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				return tools.Result{Text: string(rawOut)}
+			}); err != nil {
+				failure = err
+				return
+			}
+		}
+		if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(_ context.Context, call tools.Call) tools.Result {
+			var args discoveryPublishArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			capability, err := assemblePublishedCapability(binding.Profile.Application, args, params, targets, steps)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			raw, err := json.MarshalIndent(capability, "", "  ")
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			p, err := workflow.Compile(raw)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			entry, err := a.Catalog().Put(p)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), p.Bytes()); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			published = true
+			e.mu.Lock()
+			e.view.Capability = capability
+			e.mu.Unlock()
+			data, err := json.Marshal(entry)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return tools.Result{Text: string(data)}
+		}); err != nil {
+			failure = err
+			return
+		}
+
+		system := discoverySystemPrompt(DiscoveryPromptRevision)
+		loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: resolvedRole.Model, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			failure = err
+			return
 		}
-		return observedResult(o)
-	}); err != nil {
-		failure = err
-		return
-	}
-	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(_ context.Context, call tools.Call) tools.Result {
-		var args discoveryPublishArgs
-		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+		names := []string{}
+		for _, p := range params {
+			names = append(names, p.Name)
 		}
-		capability, err := assemblePublishedCapability(binding.Profile.Application, args, params, targets, steps)
+		initialPrompt := discoveryInitialPrompt(clean(req.Task), names, routeRes.Hints)
+		outcome, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: initialPrompt}}})
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			failure = err
 		}
-		raw, err := json.MarshalIndent(capability, "", "  ")
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		p, err := workflow.Compile(raw)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		entry, err := a.Catalog().Put(p)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), p.Bytes()); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		published = true
-		e.mu.Lock()
-		e.view.Capability = capability
-		e.mu.Unlock()
-		data, err := json.Marshal(entry)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		return tools.Result{Text: string(data)}
-	}); err != nil {
-		failure = err
-		return
-	}
-	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
-	if err != nil {
-		failure = err
-		return
-	}
-	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
-	if err != nil {
-		failure = err
-		return
-	}
-	names := []string{}
-	for _, p := range params {
-		names = append(names, p.Name)
-	}
-	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
-	if err != nil {
-		failure = err
 	}
 	if !published && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
@@ -477,19 +589,36 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	e.mu.Unlock()
 	metadata := struct {
-		Model          string          `json:"model"`
-		PromptRevision string          `json:"prompt_revision"`
-		Provider       string          `json:"provider"`
-		Fixture        string          `json:"fixture,omitempty"`
-		Live           bool            `json:"live"`
-		EvidenceClass  string          `json:"evidence_class"`
-		Published      bool            `json:"published"`
-		Steps          int             `json:"model_steps"`
-		ToolCalls      int             `json:"tool_calls"`
-		Usage          llm.Usage       `json:"usage"`
-		Budget         budget.Snapshot `json:"budget"`
-		PriceRevision  string          `json:"price_revision"`
-	}{DiscoveryModel, DiscoveryPromptRevision, req.Provider, fixtureUsed, discoveryLive(req.Provider), discoveryEvidenceClass(req.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
+		Model               string          `json:"model"`
+		PromptRevision      string          `json:"prompt_revision"`
+		Provider            string          `json:"provider"`
+		Fixture             string          `json:"fixture,omitempty"`
+		Live                bool            `json:"live"`
+		EvidenceClass       string          `json:"evidence_class"`
+		Published           bool            `json:"published"`
+		CatalogRouted       bool            `json:"catalog_routed,omitempty"`
+		CatalogCapabilityID string          `json:"catalog_capability_id,omitempty"`
+		Steps               int             `json:"model_steps"`
+		ToolCalls           int             `json:"tool_calls"`
+		Usage               llm.Usage       `json:"usage"`
+		Budget              budget.Snapshot `json:"budget"`
+		PriceRevision       string          `json:"price_revision"`
+	}{
+		Model:               resolvedRole.Model,
+		PromptRevision:      DiscoveryPromptRevision,
+		Provider:            resolvedRole.Provider,
+		Fixture:             fixtureUsed,
+		Live:                discoveryLive(resolvedRole.Provider),
+		EvidenceClass:       discoveryEvidenceClass(resolvedRole.Provider),
+		Published:           published,
+		CatalogRouted:       catalogRouted,
+		CatalogCapabilityID: catalogCapabilityID,
+		Steps:               outcome.Steps,
+		ToolCalls:           outcome.ToolCalls,
+		Usage:               outcome.Usage,
+		Budget:              snapshot,
+		PriceRevision:       resolvedRole.PriceRevision,
+	}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
 		failure = err
 	}
@@ -498,7 +627,18 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = publicErr
 	}
 	if publicErr == nil {
-		if err := writeJSON(filepath.Join(e.view.EvidenceDir, "model-session.json"), public); err != nil && failure == nil {
+		sessionArtifact := struct {
+			Provider      string          `json:"provider"`
+			Model         string          `json:"model"`
+			PriceRevision string          `json:"price_revision"`
+			Events        []session.Event `json:"events"`
+		}{
+			Provider:      resolvedRole.Provider,
+			Model:         resolvedRole.Model,
+			PriceRevision: resolvedRole.PriceRevision,
+			Events:        public,
+		}
+		if err := writeJSON(filepath.Join(e.view.EvidenceDir, "model-session.json"), sessionArtifact); err != nil && failure == nil {
 			failure = err
 		}
 	}

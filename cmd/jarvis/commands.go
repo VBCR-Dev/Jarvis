@@ -146,6 +146,7 @@ type discoverFlags struct {
 	inputs        string
 	task          string
 	provider      string
+	model         string
 	fixture       string
 	resumeSession string
 }
@@ -289,7 +290,8 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
+			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM provider: gemini, anthropic, bedrock, local, openaicompat, xai, or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
+			fs.StringVar(&o.model, "model", "", "discovery LLM model override (defaults to role/provider configuration)")
 			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
 			addRunWatchFlags(fs, &o.runWatchFlags)

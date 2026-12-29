@@ -6,42 +6,34 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 )
 
-// campaignPriceRevision names the rate table below in the discovery record.
-const campaignPriceRevision = "google-standard-2027-conservative-2026-09-09"
+// campaignPriceRevision names the default conservative rate table in discovery records.
+const campaignPriceRevision = llmrouter.DefaultPriceRevision
 
 // campaignLedgerPrices are the conservative Gemini standard rates used for
 // assisted recovery and discovery campaign accounting, in nano-USD per token.
-// Cached input is charged at the full input rate and reasoning is added on top
-// of output, so a charge can only be over-stated.
-var campaignLedgerPrices = budget.Prices{Rates: budget.Rates{
-	Input:      1500,
-	Output:     7500,
-	CacheWrite: 1500,
-	CacheRead:  1500,
-}}
+var campaignLedgerPrices = llmrouter.GeminiCampaignPrices
 
-const campaignLedgerSoftCap = 25_000_000_000
+const campaignLedgerSoftCap = llmrouter.CampaignLedgerSoftCap
 
-// campaignGemini is the Gemini adapter with the campaign's price table. Manvi's
-// budget.Provider takes prices from the provider it meters, and the adapter
-// publishes none.
+// campaignGemini is the Gemini adapter with the campaign's price table.
 type campaignGemini struct{ *gemini.Adapter }
 
 // PriceOf answers budget.Pricer for every model the campaign may use.
 func (*campaignGemini) PriceOf(string) (budget.Prices, bool) { return campaignLedgerPrices, true }
 
 func campaignLedgerPath(root string) string {
-	return filepath.Join(root, ".local", "gemini-campaign.json")
+	return llmrouter.CampaignLedgerPath(root)
 }
 
 // openCampaignLedger opens the campaign ledger, waiting for its file lock no
 // longer than ctx allows.
 func openCampaignLedger(ctx context.Context, root string) (*budget.Ledger, error) {
-	return budget.Open(ctx, campaignLedgerPath(root), campaignLedgerSoftCap)
+	return llmrouter.OpenCampaignLedger(ctx, root, campaignLedgerSoftCap)
 }
 
 func discoveryBudgetSummary(snap budget.Snapshot) DiscoveryBudgetSummary {

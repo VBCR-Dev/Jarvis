@@ -2,23 +2,24 @@ package app
 
 import (
 	_ "embed"
-	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 )
 
 const (
-	DiscoveryProviderGemini  = "gemini"
-	DiscoveryProviderFixture = "fixture"
-	DiscoveryEvidenceLive    = "live"
-	DiscoveryEvidenceNotLive = "not live"
+	DiscoveryProviderAnthropic    = llmrouter.ProviderAnthropic
+	DiscoveryProviderBedrock      = llmrouter.ProviderBedrock
+	DiscoveryProviderGemini       = llmrouter.ProviderGemini
+	DiscoveryProviderLocal        = llmrouter.ProviderLocal
+	DiscoveryProviderOpenAICompat = llmrouter.ProviderOpenAICompat
+	DiscoveryProviderXAI          = llmrouter.ProviderXAI
+	DiscoveryProviderFixture      = llmrouter.ProviderFixture
+	DiscoveryEvidenceLive         = "live"
+	DiscoveryEvidenceNotLive      = "not live"
 )
 
 // defaultDiscoveryFixture is the recorded tool transcript used by --provider
@@ -37,14 +38,7 @@ var defaultDiscoveryFixture []byte
 const defaultDiscoveryFixtureName = "embedded:balance-tool-transcript.json"
 
 func normalizeDiscoveryProvider(name string) (string, error) {
-	switch name {
-	case "", DiscoveryProviderGemini:
-		return DiscoveryProviderGemini, nil
-	case DiscoveryProviderFixture:
-		return DiscoveryProviderFixture, nil
-	default:
-		return "", fmt.Errorf("provider must be %s or %s", DiscoveryProviderGemini, DiscoveryProviderFixture)
-	}
+	return llmrouter.NormalizeProvider(name)
 }
 
 func discoveryEvidenceClass(provider string) string {
@@ -55,23 +49,22 @@ func discoveryEvidenceClass(provider string) string {
 }
 
 func discoveryLive(provider string) bool {
-	return provider == DiscoveryProviderGemini
+	return llmrouter.IsLive(provider)
 }
 
 // resolveDiscoveryFixture validates an explicitly supplied fixture path. An
 // empty path means the embedded transcript, which needs no resolution.
 func resolveDiscoveryFixture(path string) (string, error) {
-	if path == "" {
-		return "", errors.New("fixture path unavailable")
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if _, err := os.Stat(abs); err != nil {
-		return "", fmt.Errorf("discovery fixture: %w", err)
-	}
-	return abs, nil
+	return llmrouter.ResolveFixturePath(path)
+}
+
+func (a *App) llmGateway() (*llmrouter.Gateway, error) {
+	return llmrouter.New(llmrouter.Options{
+		Root:               a.cfg.Root,
+		Credentials:        a.credentials,
+		DefaultFixture:     defaultDiscoveryFixture,
+		DefaultFixtureName: defaultDiscoveryFixtureName,
+	})
 }
 
 func newDiscoveryLLMProvider(provider, fixturePath string, resolveGemini func() (credentials.Secret, error), ledger *budget.Ledger) (llm.Provider, string, error) {
@@ -79,26 +72,16 @@ func newDiscoveryLLMProvider(provider, fixturePath string, resolveGemini func() 
 	if err != nil {
 		return nil, "", err
 	}
-	switch kind {
-	case DiscoveryProviderFixture:
-		if fixturePath == "" {
-			inner, err := replay.Decode(defaultDiscoveryFixture, defaultDiscoveryFixtureName)
-			if err != nil {
-				return nil, "", err
-			}
-			// Replay fixtures are not AttemptGated; budget wrapping belongs only to live Gemini HTTP.
-			return inner, defaultDiscoveryFixtureName, nil
-		}
-		path, err := resolveDiscoveryFixture(fixturePath)
-		if err != nil {
-			return nil, "", err
-		}
-		inner, err := replay.Load(path)
-		if err != nil {
-			return nil, "", err
-		}
-		return inner, path, nil
-	default:
+	if kind == DiscoveryProviderGemini && resolveGemini != nil {
 		return &budget.Provider{Inner: &campaignGemini{Adapter: gemini.New("", resolveGemini)}, Ledger: ledger}, "", nil
 	}
+	gw, err := llmrouter.New(llmrouter.Options{
+		DefaultFixture:     defaultDiscoveryFixture,
+		DefaultFixtureName: defaultDiscoveryFixtureName,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	p, _, source, err := gw.OpenProvider(llmrouter.RoleDiscovery, kind, "", fixturePath, ledger)
+	return p, source, err
 }
