@@ -3,8 +3,10 @@ package app
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -86,13 +88,23 @@ func (b tenantBinding) overlayFor(id, revision string) (tenantOverlay, bool) {
 	return tenantOverlay{}, false
 }
 
+func validDesktopTenant(tenant string) error {
+	if tenant == "" || strings.Contains(tenant, "/") || strings.Contains(tenant, `\`) || strings.Contains(tenant, "..") || !parameterName.MatchString(tenant) {
+		return errors.New("unknown tenant binding")
+	}
+	return nil
+}
+
 func (a *App) profile(tenant string) (tenantBinding, error) {
 	var out tenantBinding
-	if tenant != "north" && tenant != "south" {
-		return out, errors.New("unknown tenant binding")
+	if err := validDesktopTenant(tenant); err != nil {
+		return out, err
 	}
 	raw, err := readBounded(filepath.Join(a.cfg.Root, "profiles", tenant+".json"), 1<<20)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, fmt.Errorf("unknown tenant binding %q: %w", tenant, err)
+		}
 		return out, err
 	}
 	var p Profile

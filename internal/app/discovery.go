@@ -79,8 +79,8 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if timeout == 0 {
 		timeout = defaultDiscoveryTimeout
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	if err := validDesktopTenant(req.Tenant); err != nil {
+		return "", err
 	}
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
@@ -119,6 +119,8 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	req.Inputs = inputs
 	id := e.view.RunID
 	e.mu.Lock()
+	e.application = binding.Profile.Application
+	e.tenant = binding.Profile.Tenant
 	e.view.DiscoveryProgress = &DiscoveryProgress{
 		MaxModelSteps: discoveryMaxModelSteps,
 		MaxActions:    discoveryMaxActions,
@@ -449,7 +451,11 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	for _, p := range params {
 		names = append(names, p.Name)
 	}
-	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
+	userPrompt := clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")
+	if memBlock := a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean); memBlock != "" {
+		userPrompt += "\n\n" + memBlock
+	}
+	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}})
 	if err != nil {
 		failure = err
 	}
@@ -510,6 +516,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	if _, err := session.RestoreLog(log.Events()); err != nil && failure == nil {
 		failure = err
 	}
+	a.ingestFinishedRun(e, binding, "discovery", nil)
 }
 
 func finishDiscoveryView(view *RunView, failure error) {

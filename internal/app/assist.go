@@ -147,8 +147,10 @@ func (a *App) CancelAssist(id string) error {
 func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.CancelFunc) {
 	var failure error
 	admitted := false
+	admittedTarget := ""
 	ctx, cancel := context.WithTimeout(childCtx, 65*time.Second)
 	defer func() {
+		wasCanceled := childCtx.Err() != nil
 		cancel()
 		childCancel()
 		e.mu.Lock()
@@ -157,7 +159,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		switch {
 		case admitted:
 			e.view.Assistance = "safe recovery admitted; inspect the new frame and resume through the canonical checkpoint"
-		case childCtx.Err() != nil:
+		case wasCanceled:
 			e.view.Assistance = "canceled"
 		case failure != nil:
 			e.view.Assistance = "failed: " + failure.Error()
@@ -165,6 +167,9 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 			e.view.Assistance = "failed: model did not admit a safe recovery action"
 		}
 		e.mu.Unlock()
+		if !wasCanceled {
+			a.recordAssistOutcomeQuirk(e, admittedTarget, admitted, failure)
+		}
 	}()
 	if e.done != nil {
 		go func() {
@@ -178,6 +183,12 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	e.mu.Lock()
 	run := e.assistRun()
 	evidenceDir := e.view.EvidenceDir
+	appName := e.application
+	if appName == "" {
+		appName = e.view.Capability.Application
+	}
+	tenant := e.tenant
+	privacy := e.privacy
 	e.mu.Unlock()
 	if run == nil {
 		failure = errors.New("assistance requires a paused live run")
@@ -255,6 +266,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		}
 		e.mu.Lock()
 		admitted = true
+		admittedTarget = args.Name
 		e.assistanceUsed = true
 		e.mu.Unlock()
 		return tools.Result{Text: "Safe recovery command admitted. It does not establish a successful checkpoint; a fresh observation and canonical resume are required."}
@@ -278,7 +290,14 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = err
 		return
 	}
-	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: string(text)}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
+	cleanAssist := func(s string) string {
+		return redactWatched(scrubber.Clean(s), privacy.Watched)
+	}
+	promptText := string(text)
+	if memBlock := a.memoryPromptContext(ctx, appName, tenant, "recovery Back Dismiss", cleanAssist); memBlock != "" {
+		promptText = memBlock + "\n\n" + promptText
+	}
+	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: promptText}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
 	if err != nil {
 		failure = err
 	}

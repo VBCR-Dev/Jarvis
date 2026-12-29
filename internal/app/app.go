@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -39,6 +40,8 @@ type App struct {
 	cancel         context.CancelFunc
 	mu             sync.Mutex
 	inputsMu       sync.Mutex
+	memoryMu       sync.Mutex
+	memory         *memory.Store
 	active         string
 	runs           map[string]*runEntry
 	client         *computer.Client
@@ -217,13 +220,15 @@ type DiscoveryProgress struct {
 	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
 type runEntry struct {
-	mu        sync.Mutex
-	startedAt time.Time
-	timeout   time.Duration
-	program   *workflow.Program
-	privacy   computer.PrivacyPolicy
-	view      RunView
-	run       *computer.Run
+	mu          sync.Mutex
+	startedAt   time.Time
+	timeout     time.Duration
+	application string
+	tenant      string
+	program     *workflow.Program
+	privacy     computer.PrivacyPolicy
+	view        RunView
+	run         *computer.Run
 	// liveSource replaces run as the source of the live part of the view. It is
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
@@ -323,6 +328,7 @@ func (a *App) Close() error {
 	if c != nil {
 		err = errors.Join(err, c.Close())
 	}
+	err = errors.Join(err, a.closeMemoryStore())
 	return err
 }
 func (a *App) Root() string { return a.cfg.Root }
@@ -502,8 +508,8 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	if err := validDesktopTenant(req.Tenant); err != nil {
+		return "", err
 	}
 	switch req.Fault {
 	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
@@ -549,6 +555,10 @@ func (a *App) Start(req StartRequest) (string, error) {
 	}
 	req.Inputs = inputs
 	id := entry.view.RunID
+	entry.mu.Lock()
+	entry.application = binding.Profile.Application
+	entry.tenant = binding.Profile.Tenant
+	entry.mu.Unlock()
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
 }
@@ -700,6 +710,11 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	var bundleCopy evidence.Bundle
+	recorder.mu.Lock()
+	bundleCopy = recorder.bundle
+	recorder.mu.Unlock()
+	a.ingestFinishedRun(e, binding, "replay", &bundleCopy)
 }
 
 // An interrupted admission may have created a session whose identity never
