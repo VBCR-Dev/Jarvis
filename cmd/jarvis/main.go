@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/mcp"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -180,7 +181,13 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return err
 	}
 	defer a.Close()
+	ctrl, err := mcp.StartControlServer(ctx, absRoot, a)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ctrl.Close() }()
 	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+	err = errors.Join(err, ctrl.Close())
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.
 	err = errors.Join(err, shutdownGusset(2*time.Second))
