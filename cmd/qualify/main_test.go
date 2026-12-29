@@ -182,3 +182,46 @@ func TestOracleDetectsSuccessfulUIWithChangedState(t *testing.T) {
 		t.Fatal("changed backing state accepted independently of UI acknowledgment")
 	}
 }
+
+func TestValidateLinuxSessionAcceptsX11AndWaylandOnly(t *testing.T) {
+	for _, valid := range []string{"x11", "wayland", "Wayland", " X11 "} {
+		if err := validateLinuxSession("linux", valid); err != nil {
+			t.Fatalf("expected %q to be accepted on linux, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "tty", "mir", "headless"} {
+		if err := validateLinuxSession("linux", invalid); err == nil {
+			t.Fatalf("expected %q to be rejected on linux", invalid)
+		}
+	}
+	if err := validateLinuxSession("windows", ""); err != nil {
+		t.Fatalf("non-linux host should not require XDG_SESSION_TYPE: %v", err)
+	}
+	if err := validateLinuxSession("darwin", ""); err != nil {
+		t.Fatalf("darwin host should not require XDG_SESSION_TYPE: %v", err)
+	}
+}
+
+func TestDetectQualificationBackendFromProbeAndFallback(t *testing.T) {
+	waylandProbe := app.Diagnostic{
+		Broker: json.RawMessage(`{"screen_capture":{"backend":"xdg_portal_pipewire"}}`),
+	}
+	if got := detectQualificationBackend("linux", "wayland", waylandProbe); got != "xdg_portal_pipewire" {
+		t.Fatalf("got %q, want xdg_portal_pipewire", got)
+	}
+	winProbe := app.Diagnostic{
+		Broker: json.RawMessage(`{"screen_capture":{"backend":"wgc_d3d11"}}`),
+	}
+	if got := detectQualificationBackend("windows", "", winProbe); got != "wgc_d3d11" {
+		t.Fatalf("got %q, want wgc_d3d11", got)
+	}
+	if got := detectQualificationBackend("linux", "wayland", app.Diagnostic{}); got != "xdg_portal_pipewire" {
+		t.Fatalf("fallback wayland backend = %q, want xdg_portal_pipewire", got)
+	}
+	if got := detectQualificationBackend("linux", "x11", app.Diagnostic{}); got != "x11_get_image" {
+		t.Fatalf("fallback x11 backend = %q, want x11_get_image", got)
+	}
+	if got := detectQualificationBackend("windows", "", app.Diagnostic{}); got != "wgc_d3d11" {
+		t.Fatalf("fallback windows backend = %q, want wgc_d3d11", got)
+	}
+}

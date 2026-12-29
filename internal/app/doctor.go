@@ -176,9 +176,9 @@ func brokerProbeRemediation(d Diagnostic) string {
 	case "darwin":
 		return "Ensure the native broker binary is executable and signed/permitted to run on macOS, then click Re-check."
 	case "linux":
-		return "Ensure an X11 desktop session is running with DISPLAY set and the native broker binary is executable."
+		return "Ensure an X11 (DISPLAY) or Wayland (WAYLAND_DISPLAY with xdg-desktop-portal) desktop session is running and the native broker binary is executable."
 	case "windows":
-		return "Ensure the native broker executable is present and runnable in an interactive Windows desktop session."
+		return "Ensure the native broker executable is present and runnable in an interactive Windows desktop session with WGC and UI Automation available."
 	default:
 		return "Ensure the native broker binary is built and executable on this host."
 	}
@@ -346,15 +346,47 @@ func accessibilityRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app (or your terminal for CLI runs), then click Re-check."
 	case "linux":
-		return "Enable AT-SPI accessibility in your X11 session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
+		return "Enable AT-SPI accessibility in your X11 or Wayland desktop session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
 	case "windows":
-		return "Run Jarvis in an interactive Windows desktop session with UI Automation enabled."
+		return "Run Jarvis in an interactive Windows desktop session with Windows UI Automation (UIA) enabled."
 	default:
 		return "Enable host accessibility support for Jarvis and re-run doctor."
 	}
 }
 
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
+	plat := normalizedPlatform(platform)
+	if probeOK {
+		session := strings.ToLower(strings.TrimSpace(probe.Session))
+		backend := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.Backend))
+		if plat == "linux" && (session == "wayland" || backend == "xdg_portal_pipewire") {
+			waylandSpec := screenCaptureCheckSpec
+			waylandSpec.platforms = map[string]permissionPlatformRule{
+				"linux": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Wayland portal/PipeWire window capture is available.",
+					failDefault: "Wayland portal/PipeWire window capture is unavailable.",
+					failFormat:  "Wayland portal/PipeWire window capture state is %s.",
+				},
+			}
+			waylandSpec.remediation = func(string) string {
+				return "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
+			}
+			return evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+		if plat == "windows" && backend == "wgc_d3d11" {
+			wgcSpec := screenCaptureCheckSpec
+			wgcSpec.platforms = map[string]permissionPlatformRule{
+				"windows": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Windows Graphics Capture (WGC/D3D11) is available.",
+					failDefault: "Windows Graphics Capture (WGC/D3D11) is unavailable.",
+					failFormat:  "Windows Graphics Capture (WGC/D3D11) state is %s.",
+				},
+			}
+			return evaluatePermissionCheck(wgcSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+	}
 	return evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
 }
 
@@ -363,9 +395,9 @@ func screenCaptureRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Screen & System Audio Recording and enable JarvisWorkbench.app (or your terminal for CLI runs), restart the app if prompted, then click Re-check."
 	case "linux":
-		return "Run Jarvis inside an X11 desktop session with DISPLAY set (Wayland sessions are not supported for native window capture)."
+		return "Run Jarvis inside an X11 desktop session with DISPLAY set, or a Wayland session with xdg-desktop-portal (ScreenCast/RemoteDesktop) and PipeWire running."
 	case "windows":
-		return "Run Jarvis in an interactive Windows desktop session where window capture is permitted."
+		return "Run Jarvis in an interactive Windows desktop session where Windows Graphics Capture (WGC/D3D11) is permitted."
 	default:
 		return "Grant screen capture permissions for Jarvis and re-run doctor."
 	}

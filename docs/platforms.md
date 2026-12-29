@@ -22,7 +22,8 @@ remain bound to their original binary hashes.
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
 | Linux ARM64 X11 | ARM cross-check and real guest native/bank/verifier builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input in Ubuntu/Xfce | Retained campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior |
-| Windows ARM64 | Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Not executed | User explicitly deferred Windows qualification |
+| Linux Wayland | `eframe` Wayland+X11 desktop build, `manvi-desktop` portal/PipeWire backend, and unit tests pass | Native `xdg-desktop-portal` (`ScreenCast`, `RemoteDesktop`, `GlobalShortcuts`), PipeWire `MemFd` `pread` / DMA-BUF negotiation, fail-closed `validate_private_source`, and AT-SPI implemented | Live Wayland desktop 20/20 campaign pending interactive Wayland session execution |
+| Windows ARM64 | Rust `cargo check --target aarch64-pc-windows-msvc`, portable unit tests, and `GOOS=windows GOARCH=arm64 CGO_ENABLED=0` Go cross-build pass | Native WGC/D3D11 staging readback, cached UIA (11 core + 3 dialog properties, uncached `ValuePattern.Value`, password exclusion), DWM extended bounds/PerMonitorV2 DPI, and `ApplicationFrameHost.exe` `CoreWindow` PID resolution implemented | Live Windows ARM64 desktop 20/20 campaign pending interactive Windows execution |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
@@ -71,7 +72,7 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   libegl1-mesa-dev
 ```
 
-These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
+These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, Wayland, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, `wayland`, and `x11`) and cgo builds.
 
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
@@ -108,9 +109,13 @@ After provisioning, build the Rust workspaces and Go host inside the guest, then
 
 The provisioned local guest is UUID `41990217-EBE5-483F-9821-056DF0FD571A`, in the ignored `tests/native-platform/local/Jarvis Linux X11 Network.utm` bundle. Its desktop user is UID 1000, with `DISPLAY=:0` and `XAUTHORITY=/home/jarvis/.Xauthority`. Transfer files through the guest agent using `utmctl file push VM-UUID /guest/path < /host/file` and `utmctl file pull VM-UUID /guest/path > /host/file`. An exit-zero guest command with empty output is insufficient evidence that a graphics or accessibility check passed.
 
-## Windows ARM64 execution, deferred
+## Windows ARM64 execution and Wayland desktop qualification
 
-The user will run Windows qualification later. No Windows media was acquired and no license terms were accepted. Use the user's licensed ARM64 Windows installation, an interactive standard-user desktop, the built asInvoker/PerMonitorV2 native broker and software-compatible egui rendering. Build on Windows ARM64 with its supported Rust MSVC toolchain and Go, then use the same `cmd/dev` and `cmd/qualify` commands. VM graphics, UI Automation, HWND capture, foreground admission, UIPI and mixed-DPI behavior remain execution gates.
+The native Windows broker (`desktop-windows`) now uses Windows Graphics Capture (WGC) with D3D11 staging readback (`Bgra::from_rows`, empty-frame skip, resize detection), cached UI Automation (single `IUIAutomationCacheRequest` for 11 core and 3 dialog properties with `ValuePattern.Value` uncached and password fields/descendants excluded), DWM extended frame bounds with cloaked-window filtering and PerMonitorV2 DPI awareness, and `ApplicationFrameHost.exe` to child `CoreWindow` PID resolution for Store/UWP apps. Windows builds remain `CGO_ENABLED=0` with out-of-process `manvi-desktop.exe` while `gusset` stays Unix-only.
+
+On Linux Wayland, `cmd/qualify` accepts both `XDG_SESSION_TYPE=x11` and `XDG_SESSION_TYPE=wayland` and records the active capture backend in the report. The native broker (`desktop-linux`) drives `xdg-desktop-portal` (`ScreenCast`, `RemoteDesktop`, `GlobalShortcuts`), enforces fail-closed Private window source validation (`validate_private_source`), and reads PipeWire `MemFd` buffers via bounds-checked `pread` without `MAP_BUFFERS` with linear/tiled DMA-BUF fallback negotiation. Hardware-versus-synthetic input classification remains explicitly unimplemented (`external_input.implementation: "unavailable"`) on both Wayland and Windows until separately qualified.
+
+Use a licensed ARM64 Windows installation or a logged-in Linux Wayland desktop session to execute the 20/20 per-tenant `balance` and fault campaigns with `cmd/dev` and `cmd/qualify`.
 
 Cross-check commands from the Manvi native workspace:
 

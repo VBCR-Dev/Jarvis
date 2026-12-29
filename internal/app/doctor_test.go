@@ -356,3 +356,79 @@ func TestFinalizeDiagnosticWindowsNotTestedScreenCaptureStaysReady(t *testing.T)
 		t.Fatalf("screen_capture = %+v, want warn with Windows GDI detail", sc)
 	}
 }
+
+func TestFinalizeDiagnosticLinuxWaylandReadyAndFailure(t *testing.T) {
+	passing := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !passing.Ready {
+		t.Fatalf("expected wayland passing diagnostic to be ready: %+v", passing.Checks)
+	}
+	sc := checkByID(t, passing.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusPass || !strings.Contains(sc.Detail, "Wayland portal/PipeWire") {
+		t.Fatalf("unexpected wayland screen_capture check: %+v", sc)
+	}
+
+	failing := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"unavailable"}}`),
+		Qualification:    "not_tested",
+	})
+	if failing.Ready {
+		t.Fatal("expected failing wayland diagnostic to have Ready=false")
+	}
+	scFail := checkByID(t, failing.Checks, "screen_capture")
+	if scFail.Status != DiagnosticStatusFail || !strings.Contains(scFail.Remediation, "xdg-desktop-portal") || !strings.Contains(scFail.Remediation, "PipeWire") {
+		t.Fatalf("unexpected wayland screen_capture failure check: %+v", scFail)
+	}
+}
+
+func TestFinalizeDiagnosticWindowsWGCAndUIAReadyAndFailure(t *testing.T) {
+	passing := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"wgc_d3d11","scope":"window","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !passing.Ready {
+		t.Fatalf("expected windows WGC/UIA passing diagnostic to be ready: %+v", passing.Checks)
+	}
+	ax := checkByID(t, passing.Checks, "accessibility")
+	if ax.Status != DiagnosticStatusPass {
+		t.Fatalf("accessibility = %+v, want pass", ax)
+	}
+	sc := checkByID(t, passing.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusPass || !strings.Contains(sc.Detail, "WGC/D3D11") {
+		t.Fatalf("unexpected windows WGC screen_capture check: %+v", sc)
+	}
+
+	failing := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"wgc_d3d11","scope":"window","state":"unavailable"}}`),
+		Qualification:    "not_tested",
+	})
+	if failing.Ready {
+		t.Fatal("expected failing windows WGC diagnostic to have Ready=false")
+	}
+	scFail := checkByID(t, failing.Checks, "screen_capture")
+	if scFail.Status != DiagnosticStatusFail || !strings.Contains(scFail.Detail, "WGC/D3D11") || !strings.Contains(scFail.Remediation, "WGC/D3D11") {
+		t.Fatalf("unexpected windows WGC screen_capture failure check: %+v", scFail)
+	}
+}

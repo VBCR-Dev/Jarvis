@@ -56,6 +56,7 @@ type report struct {
 	Platform               string                   `json:"platform"`
 	Architecture           string                   `json:"architecture"`
 	DesktopSession         string                   `json:"desktop_session"`
+	Backend                string                   `json:"backend,omitempty"`
 	StartedAt              string                   `json:"started_at"`
 	Mode                   string                   `json:"mode"`
 	Scenario               string                   `json:"scenario"`
@@ -113,8 +114,8 @@ func run() (returnErr error) {
 	if err := refuseAgentEnvironment(os.Getenv); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" && os.Getenv("XDG_SESSION_TYPE") != "x11" {
-		return errors.New("qualification requires the logged-in X11 desktop session")
+	if err := validateLinuxSession(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE")); err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -139,7 +140,9 @@ func run() (returnErr error) {
 			return err
 		}
 	}
-	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
+	diag := a.Doctor(ctx)
+	backend := detectQualificationBackend(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE"), diag)
+	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), Backend: backend, StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
 	if *pid != 0 {
 		r.Mode = "same_process"
 	}
@@ -500,6 +503,48 @@ func lowerBound(successes, total int) float64 {
 		}
 	}
 	return (lo + hi) / 2
+}
+
+// validateLinuxSession accepts logged-in X11 and Wayland desktop sessions on
+// Linux and refuses headless or unidentified session types.
+func validateLinuxSession(goos, sessionType string) error {
+	if goos != "linux" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(sessionType)) {
+	case "x11", "wayland":
+		return nil
+	default:
+		return errors.New("qualification requires a logged-in X11 or Wayland desktop session")
+	}
+}
+
+// detectQualificationBackend resolves the active native capture backend from
+// the broker probe payload, falling back to the platform/session default.
+func detectQualificationBackend(goos, sessionType string, diag app.Diagnostic) string {
+	if len(diag.Broker) > 0 {
+		var probe struct {
+			ScreenCapture struct {
+				Backend string `json:"backend"`
+			} `json:"screen_capture"`
+		}
+		if err := json.Unmarshal(diag.Broker, &probe); err == nil && strings.TrimSpace(probe.ScreenCapture.Backend) != "" {
+			return strings.TrimSpace(probe.ScreenCapture.Backend)
+		}
+	}
+	switch goos {
+	case "darwin":
+		return "screencapturekit"
+	case "windows":
+		return "wgc_d3d11"
+	case "linux":
+		if strings.EqualFold(strings.TrimSpace(sessionType), "wayland") {
+			return "xdg_portal_pipewire"
+		}
+		return "x11_get_image"
+	default:
+		return ""
+	}
 }
 
 // refuseAgentEnvironment keeps qualification out of an agent's hands. Every run
