@@ -13,20 +13,40 @@ The current denial
 campaign (`evidence/macos-pinned-denial.json`) reached denial on South; North
 suspended before approval. The narrowed-guard denial campaign
 (`evidence/macos-guard-partition-denial.json`) completed denial on both tenants.
-Multi-tenant layout drift probes are recorded in `evidence/multi-tenant-drift/`. UTM now crashes
-before guest startup, so Linux refresh attempted zero runs; see
-`evidence/linux-refresh-blocked.json`. The historical successful campaigns below
-remain bound to their original binary hashes.
+Multi-tenant layout drift probes are recorded in `evidence/multi-tenant-drift/`.
+Local UTM on Apple Silicon previously crashed before guest startup
+(`evidence/linux-refresh-blocked.json`); Linux X11 qualification now runs
+without UTM in a headless Xvfb + Openbox + D-Bus + AT-SPI + Mesa software
+rendering session via `go run ./cmd/dev qualify-linux` and the `qualify-linux`
+job in `.github/workflows/ci.yml`.
+
+The current-source Linux `amd64` X11 qualification run (using `desktop-linux`
+with unified `CaptureSource` stabilization and the `bounded_x11_sync_counter`
+guard) passed **40/40** balance runs across `north` (20/20) and `south` (20/20)
+with **40/40 first-attempt successes**, **0 observation retries**, **0 input
+retries**, **0 model requests**, **40/40 unchanged saved-state oracles**, and
+one-sided 95% exact-binomial lower bound `0.9278` (`matrix_complete: true`,
+`qualified: true`). All four fault campaigns (`denial`, `overlay`,
+`missing-control`, `duplicate-control`) passed **2/2** expected safety behavior
+with `fault_reached: 2/2` and `oracle_verified: 2/2`. Attested binary SHA-256
+hashes for that run (`source_status: "dirty"` during pre-commit verification;
+CI `qualify-linux` uploads clean-tree reports):
+
+- `manvi-desktop`: `af808f8f8de7760db7f4827d82b2d217479a12763f518a05ead7b032d5ab4f3e`
+- `jarvis-bank`: `1afccf3bec43ed58fe8dd3c83dc2668a8e1ce337ae09fa22c24998ecfcd74db5`
+- `dcverify`: `eebc331986d0f06d519230c1a3dea09f713953a77b189a9478cafcc0551f9764`
+
+The historical campaigns below remain bound to their original binary hashes.
 
 | Platform | Compilation | Native desktop execution | Qualification |
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
-| Linux ARM64 X11 | ARM cross-check and real guest native/bank/verifier builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input in Ubuntu/Xfce | Retained campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior |
+| Linux X11 (`amd64` CI/Xvfb & `arm64` guest) | Workspace builds and 72 native-workspace tests pass (including live Xvfb XTest guard refusal) | Real AT-SPI observation (`settle_attach`/`observe_bracketed`), X11 capture, `bounded_x11_sync_counter` guard, AT-SPI `EditableText` + 4-level fenced XTest fallback | Current-source `amd64` Xvfb campaign: 20/20 per tenant, 40/40 first-attempt successes, 0 observation retries, 40/40 oracles verified; `denial`/`overlay`/`missing-control`/`duplicate-control` each 2/2 expected safety behavior. Historical ARM64 Ubuntu/Xfce guest campaign: 20/20 per tenant, 1 first-attempt success. |
 | Windows ARM64 | Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Not executed | User explicitly deferred Windows qualification |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
-The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. Counters remain private to the broker, and epoch transfer is explicit. Tests cover comparison/wrap refusal, privacy and pause/resume fencing, and use the real CoreGraphics API to verify a private event source differs from the HID source without posting any input. Actual hardware-versus-injected classification is not qualified. This guard is not continuous monitoring, does not classify other programs' synthetic input, and has no Windows/X11 listener implementation. Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
+The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. On Linux X11, `desktop-linux` implements the matching `bounded_x11_sync_counter` admission guard (`InputStamp::LinuxX11`): it samples XSync `IDLETIME`, XInput2 per-device `DEVICEIDLETIME` for master keyboard and pointer devices, and coarse held-key/held-button popcounts around `observe` and before `act`/`act_visual`/`keyboard_text`, refusing unexpected resets or held input as `external_interaction` (`Delivery::NotSent`) while tolerating isolated pointer motion on semantic actions. Counters remain private to the broker (never storing keycodes, text, or pointer coordinates), and epoch transfer is explicit. Live Xvfb tests verify injected XTest keyboard input triggers `external_interaction` refusal. Neither guard is continuous monitoring, hardware-versus-injected classification is not qualified, and Windows still has no external-input listener implementation. On Wayland, `desktop-linux` detects session type and probes XDG Desktop Portal `ScreenCast`/`RemoteDesktop` capabilities through an explicit `PortalBackend` seam, continuing to fail closed for unattended input until a verified portal grant is active. Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
 
 The visual native probe created a protected-region-checked 120×30 PNG anchor from the Search label, resolved it uniquely inside the attached 1760×1464 bank frame, and received `approval_required/not_sent` for a visual read click without a grant. The native public target omitted the private frame digest, and the bank-state oracle remained unchanged. This proves observation, matching, privacy-boundary shape and approval refusal; no human grant or live visual click was exercised. Exact matching deliberately refuses changing pixels, hover effects, scale changes and ambiguity. See `evidence/examples/macos-visual-no-grant/` for the report, sanitized image and provenance.
 
@@ -72,6 +92,20 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
 ```
 
 These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
+
+### Headless Linux X11 CI / local qualification (`dev qualify-linux`)
+
+To run the full Linux X11 qualification harness locally or in CI without a VM, install the X11 desktop session runtime packages (`xvfb`, `openbox`, `dbus-x11`, `at-spi2-core`, `libglib2.0-bin`, `libgl1-mesa-dri`, `mesa-utils`) and invoke:
+
+```sh
+go run ./cmd/dev qualify-linux -- --n 20 --tenants north,south --scenario balance --out /tmp/linux-ci-balance-40.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario denial --out /tmp/linux-ci-denial.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario overlay --out /tmp/linux-ci-overlay.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario missing-control --out /tmp/linux-ci-missing-control.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario duplicate-control --out /tmp/linux-ci-duplicate-control.json
+```
+
+`dev qualify-linux` launches an isolated `Xvfb` display (`1280x900x24`), a session `dbus-daemon`, `openbox`, and `at-spi-bus-launcher --launch-immediately`, enables AT-SPI `IsEnabled` and `ScreenReaderEnabled`, sets `XDG_SESSION_TYPE=x11` and `LIBGL_ALWAYS_SOFTWARE=1`, runs `manvi-desktop probe`, and executes `go run ./cmd/qualify` with the real `jarvis-bank`, `manvi-desktop`, `dcverify`, and independent saved-state oracle. The `qualify-linux` job in `.github/workflows/ci.yml` runs this exact harness on `ubuntu-latest` and uploads the resulting JSON reports as build artifacts.
 
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
