@@ -95,6 +95,69 @@ func TestConfirmCreationAdmissionRunsOnlyForTheBank(t *testing.T) {
 	}
 }
 
+func TestMakeApprovalPromptAcceptsCompiledLadderConfirmAndRejectsOthers(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "create-subaccount.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cap := compiled.Capability()
+	confirmIndex := -1
+	reviewIndex := -1
+	for i, step := range cap.Steps {
+		if step.ID == "confirm" {
+			confirmIndex = i
+		}
+		if step.ID == "review" {
+			reviewIndex = i
+		}
+	}
+	if confirmIndex < 0 || reviewIndex < 0 {
+		t.Fatalf("expected confirm and review steps in create-subaccount.json: confirm=%d review=%d", confirmIndex, reviewIndex)
+	}
+
+	view := reviewedView()
+	view.Capability = cap
+	view.State.StepIndex = confirmIndex
+	if _, err := makeApprovalPrompt(view, "run-1", expectedForm{"north", "M-1001", "Qualification"}); err != nil {
+		t.Fatalf("compiled ladder confirm target was rejected: %v", err)
+	}
+
+	// Non-confirm ladder target must be rejected even if step.Effect is mutated to "change".
+	nonConfirm := reviewedView()
+	nonConfirm.Capability = compiled.Capability()
+	nonConfirm.State.StepIndex = reviewIndex
+	nonConfirm.Capability.Steps[reviewIndex].Effect = "change"
+	if _, err := makeApprovalPrompt(nonConfirm, "run-1", expectedForm{}); err == nil {
+		t.Fatal("non-confirm ladder target was admitted for approval")
+	}
+
+	// Missing target entry must fail closed.
+	missingTarget := reviewedView()
+	missingTarget.Capability = compiled.Capability()
+	missingTarget.State.StepIndex = confirmIndex
+	delete(missingTarget.Capability.Targets, "confirm")
+	if _, err := makeApprovalPrompt(missingTarget, "run-1", expectedForm{}); err == nil {
+		t.Fatal("missing target entry was admitted for approval")
+	}
+
+	// Ladder target with empty primary name must fail closed.
+	emptyPrimary := reviewedView()
+	emptyPrimary.Capability = compiled.Capability()
+	emptyPrimary.State.StepIndex = confirmIndex
+	emptyPrimary.Capability.Targets["confirm"] = workflow.Selector{
+		Strategies: []workflow.Selector{{Identifier: "confirm.button"}},
+		Rationale:  "Identifier-only rung",
+		Stability:  "identifier",
+	}
+	if _, err := makeApprovalPrompt(emptyPrimary, "run-1", expectedForm{}); err == nil {
+		t.Fatal("ladder target with empty primary name was admitted for approval")
+	}
+}
+
 func TestQualifyRefusesInputsProfile(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "profiles"), 0700); err != nil {

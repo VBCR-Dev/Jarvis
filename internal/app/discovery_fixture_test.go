@@ -315,3 +315,68 @@ func TestDefaultDiscoveryFixtureNeedsNoSourceTree(t *testing.T) {
 		t.Fatal("missing explicit fixture accepted")
 	}
 }
+
+func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *testing.T) {
+	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
+
+	primaryConfirm, err := discoveryStepFromArgs("confirm", "confirm", discoveryStepArgs{
+		Kind:      "press",
+		Rationale: "Confirm subaccount creation",
+		Stability: "semantic",
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Confirm creation"},
+			{Identifier: "confirm.button"},
+		},
+	}, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primaryConfirm.Effect != "change" {
+		t.Fatalf("primary strategies Confirm creation effect = %q, want %q", primaryConfirm.Effect, "change")
+	}
+
+	secondaryConfirm, err := discoveryStepFromArgs("confirm_secondary", "confirm", discoveryStepArgs{
+		Kind:      "press",
+		Rationale: "Confirm subaccount creation with identifier first",
+		Stability: "identifier",
+		Strategies: []workflow.Selector{
+			{Identifier: "confirm.button"},
+			{Role: "button", Name: "Confirm creation"},
+		},
+	}, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondaryConfirm.Effect != "change" {
+		t.Fatalf("secondary strategies Confirm creation effect = %q, want %q", secondaryConfirm.Effect, "change")
+	}
+
+	readStep, err := discoveryStepFromArgs("review", "review", discoveryStepArgs{
+		Kind:      "press",
+		Rationale: "Review draft",
+		Stability: "semantic",
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Review"},
+		},
+	}, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readStep.Effect != "read" {
+		t.Fatalf("non-confirm strategies effect = %q, want %q", readStep.Effect, "read")
+	}
+
+	concludeStep, err := discoveryStepFromArgs("done", "", discoveryStepArgs{
+		Kind:    "conclude",
+		Outcome: "success",
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Confirm creation"},
+		},
+	}, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if concludeStep.Effect != "" {
+		t.Fatalf("conclude step effect = %q, want empty", concludeStep.Effect)
+	}
+}

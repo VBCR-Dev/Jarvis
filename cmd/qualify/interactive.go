@@ -57,7 +57,8 @@ func makeApprovalPrompt(view app.RunView, id string, expected expectedForm) (app
 	// refused here for failing that bank rule. An inputs profile never reaches
 	// a run: qualify loads tenants through the desktop loader first.
 	if view.Capability.Application == app.BankApplication {
-		if step.Effect != "change" || step.Kind != "press" || view.Capability.Targets[step.Target].Name != "Confirm creation" {
+		target, ok := view.Capability.Targets[step.Target]
+		if step.Effect != "change" || step.Kind != "press" || !ok || target.Primary().Name != "Confirm creation" {
 			return approvalPrompt{}, errors.New("qualification only admits explicit approval of the synthetic bank's Confirm creation action")
 		}
 	}

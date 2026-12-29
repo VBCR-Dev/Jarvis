@@ -101,9 +101,21 @@ func discoveryMicroTarget(ladder workflow.Selector) workflow.Selector {
 	return ladder.Primary()
 }
 
+func discoveryArgsConfirmCreation(args discoveryStepArgs) bool {
+	if args.Name == "Confirm creation" {
+		return true
+	}
+	for _, rung := range args.Strategies {
+		if rung.Name == "Confirm creation" {
+			return true
+		}
+	}
+	return false
+}
+
 func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map[string]workflow.Value) (workflow.Step, error) {
 	step := workflow.Step{ID: id, Kind: args.Kind, Target: target, Effect: "read", Next: args.Next, Otherwise: args.Otherwise, Outcome: args.Outcome, Predicate: args.Predicate}
-	if args.Name == "Confirm creation" {
+	if discoveryArgsConfirmCreation(args) {
 		step.Effect = "change"
 	}
 	switch args.Kind {
