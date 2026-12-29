@@ -6108,7 +6108,7 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
     let Some(payload) = payload else {
         ui.group(|ui| {
             ui.strong("Permissions & Environment");
-            ui.label("Click Run doctor to verify OS permissions, local binaries, policy engine, and Gemini credential readiness.");
+            ui.label("Click Run doctor to verify OS permissions, local binaries, FFI runtime, and Gemini credential readiness.");
         });
         return;
     };
@@ -6209,35 +6209,29 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
             };
             checklist_row(ui, "Local Binaries", &bin_detail, bin_badge, bin_tone);
 
-            let (policy_badge, policy_tone, policy_detail) = match report.gusset.as_str() {
+            let (ffi_badge, ffi_tone, ffi_detail) = match report.gusset.as_str() {
                 "ok" => (
                     "Ready",
                     BadgeTone::Ready,
-                    "Embedded Rust policy engine (gusset) passed self-test.".into(),
+                    "Go-Rust FFI runtime (gusset) passed self-test.".into(),
                 ),
                 "not_linked" => (
                     "Not Linked",
                     BadgeTone::Neutral,
-                    "Standard build without embedded Rust policy engine.".into(),
+                    "Standard cgo-off build without linked Go-Rust FFI runtime.".into(),
                 ),
                 "" => (
                     "Unknown",
                     BadgeTone::Neutral,
-                    "Policy engine status was not reported.".into(),
+                    "FFI runtime status was not reported.".into(),
                 ),
                 other => (
                     "Blocked",
                     BadgeTone::Error,
-                    format!("Policy engine self-test failed ({other})."),
+                    format!("FFI runtime self-test failed ({other})."),
                 ),
             };
-            checklist_row(
-                ui,
-                "Policy Engine",
-                &policy_detail,
-                policy_badge,
-                policy_tone,
-            );
+            checklist_row(ui, "FFI Runtime (gusset)", &ffi_detail, ffi_badge, ffi_tone);
 
             let (gemini_badge, gemini_tone, gemini_detail) = if report.gemini_configured {
                 (
@@ -8313,10 +8307,10 @@ mod tests {
                 },
                 {
                     "id": "gusset",
-                    "label": "Policy engine (gusset)",
+                    "label": "FFI runtime (gusset)",
                     "scope": "core",
                     "status": "warn",
-                    "detail": "In-process policy engine is not linked in this cgo-off build.",
+                    "detail": "Go-Rust FFI runtime is not linked in this cgo-off build.",
                     "remediation": "This is expected for standard cgo-off builds."
                 },
                 {
@@ -9433,7 +9427,7 @@ mod tests {
         assert!(harness.query_by_label("Screen Recording").is_some());
         assert!(harness.query_by_label("Accessibility").is_some());
         assert!(harness.query_by_label("Local Binaries").is_some());
-        assert!(harness.query_by_label("Policy Engine").is_some());
+        assert!(harness.query_by_label("FFI Runtime (gusset)").is_some());
         assert!(harness.query_by_label("Gemini Credential").is_some());
         assert!(harness.query_by_label("Qualification").is_some());
         assert!(harness.query_by_label("macOS arm64").is_some());
