@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -26,15 +27,18 @@ type PolicySelector struct {
 // may only narrow it — never widen windows, targets, kinds, effects, or the
 // unattended_change flag.
 type PolicyDocument struct {
-	SchemaVersion      int              `json:"schema_version"`
-	Application        string           `json:"application"`
-	Windows            []string         `json:"windows"`
-	EditableFields     []PolicySelector `json:"editable_fields"`
-	ReadOnlyTargets    []PolicySelector `json:"read_only_targets"`
-	PermittedStepKinds []string         `json:"permitted_step_kinds"`
-	PermittedEffects   []string         `json:"permitted_effects"`
-	SensitiveTargets   []PolicySelector `json:"sensitive_targets"`
-	UnattendedChange   bool             `json:"unattended_change"`
+	SchemaVersion        int              `json:"schema_version"`
+	Application          string           `json:"application"`
+	Windows              []string         `json:"windows"`
+	EditableFields       []PolicySelector `json:"editable_fields"`
+	ReadOnlyTargets      []PolicySelector `json:"read_only_targets"`
+	PermittedStepKinds   []string         `json:"permitted_step_kinds"`
+	PermittedEffects     []string         `json:"permitted_effects"`
+	SensitiveTargets     []PolicySelector `json:"sensitive_targets"`
+	AllowedHosts         []string         `json:"allowed_hosts,omitempty"`
+	AllowedBinaries      []string         `json:"allowed_binaries,omitempty"`
+	AllowedScriptDigests []string         `json:"allowed_script_digests,omitempty"`
+	UnattendedChange     bool             `json:"unattended_change"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -102,6 +106,33 @@ func (p PolicyDocument) validate() error {
 				return fmt.Errorf("policy %s: %w", field.name, err)
 			}
 		}
+	}
+	seenHost := map[string]bool{}
+	for _, h := range p.AllowedHosts {
+		trimmed := strings.ToLower(strings.TrimSpace(h))
+		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n/") || seenHost[trimmed] {
+			return errors.New("policy allowed_hosts entries must be non-empty, unique hostnames")
+		}
+		seenHost[trimmed] = true
+	}
+	seenBin := map[string]bool{}
+	for _, b := range p.AllowedBinaries {
+		trimmed := strings.TrimSpace(b)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") || seenBin[trimmed] {
+			return errors.New("policy allowed_binaries entries must be non-empty and unique")
+		}
+		seenBin[trimmed] = true
+	}
+	seenDigest := map[string]bool{}
+	for _, d := range p.AllowedScriptDigests {
+		trimmed := strings.ToLower(strings.TrimSpace(d))
+		if len(trimmed) != 64 || seenDigest[trimmed] {
+			return errors.New("policy allowed_script_digests entries must be unique 64-char SHA-256 hex strings")
+		}
+		if _, err := hex.DecodeString(trimmed); err != nil {
+			return errors.New("policy allowed_script_digests entries must be valid hex")
+		}
+		seenDigest[trimmed] = true
 	}
 	return nil
 }
@@ -188,6 +219,62 @@ func (p PolicyDocument) AllowsStepKind(kind string) bool {
 
 func (p PolicyDocument) AllowsEffect(effect string) bool {
 	return slices.Contains(p.PermittedEffects, effect)
+}
+
+func (p PolicyDocument) AllowsHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	for _, allowed := range p.AllowedHosts {
+		a := strings.ToLower(strings.TrimSpace(allowed))
+		if a == host {
+			return true
+		}
+		if !strings.Contains(a, ":") {
+			if h, _, ok := strings.Cut(host, ":"); ok && h == a {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p PolicyDocument) AllowsBinary(binary string) bool {
+	binary = strings.TrimSpace(binary)
+	if binary == "" {
+		return false
+	}
+	for _, allowed := range p.AllowedBinaries {
+		if strings.TrimSpace(allowed) == binary {
+			return true
+		}
+	}
+	return false
+}
+
+func (p PolicyDocument) AllowsScriptDigest(sum string) bool {
+	if len(p.AllowedScriptDigests) == 0 {
+		return true
+	}
+	sum = strings.ToLower(strings.TrimSpace(sum))
+	if sum == "" {
+		return false
+	}
+	for _, allowed := range p.AllowedScriptDigests {
+		if strings.EqualFold(strings.TrimSpace(allowed), sum) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p PolicyDocument) OffDesktopPolicy() *computer.OffDesktopPolicy {
+	return &computer.OffDesktopPolicy{
+		AllowedHosts:         append([]string(nil), p.AllowedHosts...),
+		AllowedBinaries:      append([]string(nil), p.AllowedBinaries...),
+		AllowedScriptDigests: append([]string(nil), p.AllowedScriptDigests...),
+	}
 }
 
 func (p PolicyDocument) SensitiveComputerSelectors() []computer.Selector {

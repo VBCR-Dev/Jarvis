@@ -207,7 +207,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		}
 		o := *stored.Observation
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
-		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || isRead {
+		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || isRead || workflow.IsOffDesktopStepKind(record.StepKind) {
 			r.sequence++
 			facts := factsFromObservation(o)
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
@@ -245,7 +245,7 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 			continue
 		}
 		facts["ui."+n.Name] = data
-		if n.Name == "Balance" {
+		if strings.EqualFold(n.Name, "Balance") {
 			v, err := computer.ParseValue(text, "money", "USD")
 			if err == nil {
 				number, err := json.Marshal(v.Integer)
@@ -253,6 +253,15 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 					facts["balance_minor"] = number
 				}
 				facts["currency"] = json.RawMessage(`"USD"`)
+			} else if strings.HasSuffix(text, " USD") {
+				if rawMinor := strings.TrimSpace(strings.TrimSuffix(text, " USD")); rawMinor != "" {
+					if minor, parseErr := computer.ParseValue(rawMinor, "integer", ""); parseErr == nil {
+						if number, err := json.Marshal(minor.Integer); err == nil {
+							facts["balance_minor"] = number
+							facts["currency"] = json.RawMessage(`"USD"`)
+						}
+					}
+				}
 			}
 		}
 	}

@@ -120,6 +120,7 @@ var agentOps = map[string]opPolicy{
 	// inputs through --inputs. It stays refused in every mode.
 	"jarvis.inputs.get":        {class: OpHumanOnly},
 	"jarvis.run.start":         {class: OpProcessScoped},
+	"jarvis.run.execute":       {class: OpProcessScoped},
 	"jarvis.run.list":          {class: OpProcessScoped},
 	"jarvis.run.get":           {class: OpProcessScoped},
 	"jarvis.run.control":       {class: OpProcessScoped},

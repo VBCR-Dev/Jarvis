@@ -174,6 +174,25 @@ type replayFlags struct {
 	unattended bool
 }
 
+type runFlags struct {
+	rootFlags
+	hostBinaryFlags
+	targetFlags
+	runWatchFlags
+	capability        string
+	contract          string
+	inputs            string
+	fault             string
+	variant           string
+	assisted          bool
+	unattended        bool
+	tier              string
+	allowDiscovery    bool
+	discoveryTask     string
+	discoveryProvider string
+	discoveryFixture  string
+}
+
 type driftFlags struct {
 	rootFlags
 	hostBinaryFlags
@@ -324,6 +343,34 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runCompile,
+	},
+	{
+		name:    "run",
+		tokens:  []string{"run"},
+		group:   groupWorkflow,
+		summary: "Execute a capability via the adaptive execution router",
+		usage:   "jarvis run [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &runFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
+			fs.StringVar(&o.contract, "contract", "scenarios/balance-m1001.contract.json", "independent acceptance contract")
+			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+			addTargetFlags(fs, &o.targetFlags)
+			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
+			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
+			fs.StringVar(&o.tier, "tier", "", "pin a specific execution tier by name (default: telemetry-ranked)")
+			fs.BoolVar(&o.allowDiscovery, "allow-discovery", false, "allow bounded discovery fallback if compiled tiers fail")
+			fs.StringVar(&o.discoveryTask, "discovery-task", "", "discovery objective when --allow-discovery is set")
+			fs.StringVar(&o.discoveryProvider, "discovery-provider", "gemini", "discovery LLM provider for fallback (gemini or fixture)")
+			fs.StringVar(&o.discoveryFixture, "discovery-fixture", "", "recorded discovery transcript path for --discovery-provider fixture")
+			addRunWatchFlags(fs, &o.runWatchFlags)
+			return o
+		},
+		run: runExecute,
 	},
 	{
 		name:    "replay",

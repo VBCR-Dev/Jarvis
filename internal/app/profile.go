@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"runtime"
 
@@ -192,7 +193,27 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 }
 
 func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocument) error {
-	for _, step := range p.Capability().Steps {
+	cap := p.Capability()
+	if err := validateBankSteps(cap.Steps, cap.Targets, profile, policy); err != nil {
+		return err
+	}
+	for _, tier := range cap.Tiers {
+		mergedTargets := make(map[string]workflow.Selector, len(cap.Targets)+len(tier.Targets))
+		for k, v := range cap.Targets {
+			mergedTargets[k] = v
+		}
+		for k, v := range tier.Targets {
+			mergedTargets[k] = v
+		}
+		if err := validateBankSteps(tier.Steps, mergedTargets, profile, policy); err != nil {
+			return fmt.Errorf("tier %s: %w", tier.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateBankSteps(steps []workflow.Step, targets map[string]workflow.Selector, profile Profile, policy PolicyDocument) error {
+	for _, step := range steps {
 		if step.Kind == "conclude" {
 			if !policy.AllowsStepKind(step.Kind) {
 				return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
@@ -210,7 +231,13 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 			// the host must not treat them as silently auto-approved. Admission of
 			// assisted/human control is enforced by the runner, not by deleting the kind.
 		}
-		selector := p.Capability().Targets[step.Target]
+		if workflow.IsOffDesktopStepKind(step.Kind) {
+			if err := validateOffDesktopStep(step, policy); err != nil {
+				return err
+			}
+			continue
+		}
+		selector := targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue
 		}
@@ -224,6 +251,66 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		}
 		if !profileAllowsReadLadder(profile, selector) {
 			return fmt.Errorf("read-effect step %s lacks a trusted profile binding", step.ID)
+		}
+	}
+	return nil
+}
+
+func validateOffDesktopProgram(p *workflow.Program, policy PolicyDocument) error {
+	cap := p.Capability()
+	for _, step := range cap.Steps {
+		if workflow.IsOffDesktopStepKind(step.Kind) {
+			if !policy.AllowsStepKind(step.Kind) {
+				return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
+			}
+			if !policy.AllowsEffect(step.Effect) {
+				return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
+			}
+			if err := validateOffDesktopStep(step, policy); err != nil {
+				return err
+			}
+		}
+	}
+	for _, tier := range cap.Tiers {
+		for _, step := range tier.Steps {
+			if workflow.IsOffDesktopStepKind(step.Kind) {
+				if !policy.AllowsStepKind(step.Kind) {
+					return fmt.Errorf("tier %s step %s uses kind %q outside reviewed policy", tier.Name, step.ID, step.Kind)
+				}
+				if !policy.AllowsEffect(step.Effect) {
+					return fmt.Errorf("tier %s step %s uses effect %q outside reviewed policy", tier.Name, step.ID, step.Effect)
+				}
+				if err := validateOffDesktopStep(step, policy); err != nil {
+					return fmt.Errorf("tier %s: %w", tier.Name, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateOffDesktopStep(step workflow.Step, policy PolicyDocument) error {
+	switch step.Kind {
+	case "http_request":
+		if step.HTTP == nil {
+			return fmt.Errorf("step %s missing http spec", step.ID)
+		}
+		u, err := url.Parse(step.HTTP.URL)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("step %s has invalid http URL", step.ID)
+		}
+		if !policy.AllowsHost(u.Host) {
+			return fmt.Errorf("step %s targets host %q outside reviewed policy", step.ID, u.Host)
+		}
+	case "exec_script":
+		if step.Script == nil {
+			return fmt.Errorf("step %s missing script spec", step.ID)
+		}
+		if !policy.AllowsBinary(step.Script.Binary) {
+			return fmt.Errorf("step %s executes binary %q outside reviewed policy", step.ID, step.Script.Binary)
+		}
+		if !policy.AllowsScriptDigest(step.Script.SHA256) {
+			return fmt.Errorf("step %s script digest %q is outside reviewed policy", step.ID, step.Script.SHA256)
 		}
 	}
 	return nil

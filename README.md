@@ -35,6 +35,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.inputs.profiles` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
 | `jarvis.run.start` | process-scoped | - |
+| `jarvis.run.execute` | process-scoped | - |
 | `jarvis.run.list` | process-scoped | - |
 | `jarvis.run.get` | process-scoped | - |
 | `jarvis.run.control` | process-scoped | - |

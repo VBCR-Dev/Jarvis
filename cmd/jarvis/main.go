@@ -333,6 +333,60 @@ func durationToTimeoutMS(d time.Duration) int64 {
 	return int64(ms)
 }
 
+func runExecute(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	opts := rawOpts.(*runFlags)
+	if err := validatePID(opts.pid); err != nil {
+		return err
+	}
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absRoot, resolve, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	inputs, err := readWorkflowInputs(resolve(opts.inputs))
+	if err != nil {
+		return err
+	}
+	if opts.unattended {
+		if err = a.RequireApprovedForUnattended(opts.capability); err != nil {
+			return err
+		}
+	}
+	id, err := a.Execute(app.ExecuteRequest{
+		CapabilityPath:    opts.capability,
+		ContractPath:      opts.contract,
+		Tenant:            opts.tenant,
+		Inputs:            inputs,
+		PID:               uint32(opts.pid),
+		Fault:             opts.fault,
+		Variant:           opts.variant,
+		Assisted:          opts.assisted,
+		TimeoutMS:         durationToTimeoutMS(opts.timeout),
+		Tier:              opts.tier,
+		AllowDiscovery:    opts.allowDiscovery,
+		DiscoveryTask:     opts.discoveryTask,
+		DiscoveryProvider: opts.discoveryProvider,
+		DiscoveryFixture:  opts.discoveryFixture,
+	})
+	if err != nil {
+		return err
+	}
+	return watchAndExport(ctx, a, id, mode, opts.runWatchFlags, stdin, stdout, stderr)
+}
+
 func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*replayFlags)
 	if err := validatePID(opts.pid); err != nil {

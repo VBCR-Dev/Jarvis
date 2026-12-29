@@ -12,7 +12,7 @@ import (
 
 func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
-		"doctor", "discover", "budget", "compile", "replay", "drift",
+		"doctor", "discover", "budget", "compile", "run", "replay", "drift",
 		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
 		"serve", "gusset-check", "ops", "call", "logs",
 	}
@@ -46,6 +46,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"budget":          {"root"},
 		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "fixture", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
+		"run":             {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "tier", "allow-discovery", "discovery-task", "discovery-provider", "discovery-fixture", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},

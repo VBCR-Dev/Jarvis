@@ -58,6 +58,10 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 		if err = validateBankProgram(p, binding.Profile, binding.Policy); err != nil {
 			return nil, binding, err
 		}
+	} else {
+		if err = validateOffDesktopProgram(p, binding.Policy); err != nil {
+			return nil, binding, err
+		}
 	}
 	return p, binding, nil
 }

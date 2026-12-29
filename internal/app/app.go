@@ -2,6 +2,7 @@ package app
 
 import (
 	"cmp"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -32,6 +33,9 @@ type Config struct {
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
 }
+
+const maxRetainedRuns = 512
+
 type App struct {
 	jobs           jobRegistry
 	cfg            Config
@@ -39,11 +43,16 @@ type App struct {
 	cancel         context.CancelFunc
 	mu             sync.Mutex
 	inputsMu       sync.Mutex
+	telemetryMu    sync.Mutex
 	active         string
 	runs           map[string]*runEntry
+	runOrder       *list.List
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	// uiReplayHook overrides UI replay execution in tests so router fallback
+	// can be verified without a live native desktop session. Nil in production.
+	uiReplayHook func(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) error
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -118,6 +127,9 @@ type RunView struct {
 	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+	LatencyMillis     int64                      `json:"latency_millis"`
+	ExecutionTier     string                     `json:"execution_tier,omitempty"`
+	FallbackReason    string                     `json:"fallback_reason,omitempty"`
 }
 
 type runRecordJSON struct {
@@ -238,6 +250,8 @@ type runEntry struct {
 	assistCancel      context.CancelFunc
 	frameIndex        map[string]string
 	frameIndexScanned bool
+	lruElem           *list.Element
+	headless          bool
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -263,7 +277,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, runOrder: list.New(), credentials: credentials.NewResolver()}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -379,6 +393,9 @@ type runAdmission struct {
 	assisted          bool
 	programGeneration uint64
 	inputs            map[string]workflow.Value
+	headless          bool
+	executionTier     string
+	fallbackReason    string
 }
 
 func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
@@ -402,6 +419,8 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
 		Records:           []computer.Record{},
 		Operator:          a.cfg.Operator,
+		ExecutionTier:     spec.executionTier,
+		FallbackReason:    spec.fallbackReason,
 	}
 	if spec.program != nil {
 		view.Capability = spec.program.Capability()
@@ -413,6 +432,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		assisted:  spec.assisted,
+		headless:  spec.headless,
 		view:      view,
 	}
 	inputs := make(map[string]workflow.Value, len(spec.inputs))
@@ -428,21 +448,70 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		cancel()
 		return nil, nil, nil, err
 	}
-	if a.active != "" {
+	if !spec.headless && a.active != "" {
 		owner := a.active
 		a.mu.Unlock()
 		cancel()
 		return nil, nil, nil, errors.New("interactive desktop already owned by run " + owner)
 	}
-	if len(a.runs) >= 512 {
-		a.mu.Unlock()
-		cancel()
-		return nil, nil, nil, errors.New("512-run session limit reached; restart host after exporting evidence")
+	if a.runOrder == nil {
+		a.runOrder = list.New()
 	}
-	a.active = id
+	if len(a.runs) >= maxRetainedRuns {
+		if !a.evictOldestFinishedLocked() {
+			a.mu.Unlock()
+			cancel()
+			return nil, nil, nil, errors.New("512 active runs in flight; wait for a run to finish before admitting another")
+		}
+	}
+	if !spec.headless {
+		a.active = id
+	}
+	entry.lruElem = a.runOrder.PushFront(entry)
 	a.runs[id] = entry
 	a.mu.Unlock()
 	return ctx, entry, inputs, nil
+}
+
+// evictOldestFinishedLocked removes the least-recently-used finished run from
+// a.runs and a.runOrder. Caller must hold a.mu.
+func (a *App) evictOldestFinishedLocked() bool {
+	if a.runOrder == nil {
+		return false
+	}
+	for elem := a.runOrder.Back(); elem != nil; elem = elem.Prev() {
+		cand, ok := elem.Value.(*runEntry)
+		if !ok || cand == nil {
+			continue
+		}
+		if cand.done != nil {
+			select {
+			case <-cand.done:
+			default:
+				continue
+			}
+		}
+		if a.active == cand.view.RunID {
+			continue
+		}
+		a.runOrder.Remove(elem)
+		cand.lruElem = nil
+		delete(a.runs, cand.view.RunID)
+		return true
+	}
+	return false
+}
+
+// acquireDesktopLock claims exclusive ownership of the interactive desktop for
+// runID (used when a headless tier falls back to UI replay).
+func (a *App) acquireDesktopLock(runID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active != "" && a.active != runID {
+		return errors.New("interactive desktop already owned by run " + a.active)
+	}
+	a.active = runID
+	return nil
 }
 
 func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
@@ -455,6 +524,9 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 	}
 	a.mu.Unlock()
 	e.mu.Lock()
+	if !e.startedAt.IsZero() {
+		e.view.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
+	}
 	if finalize != nil {
 		finalize(e)
 	}
@@ -536,6 +608,11 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	headless := !p.HasUISteps()
+	tierLabel := "ui"
+	if headless {
+		tierLabel = "off_desktop"
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
@@ -543,6 +620,8 @@ func (a *App) Start(req StartRequest) (string, error) {
 		assisted:          req.Assisted,
 		programGeneration: 1,
 		inputs:            req.Inputs,
+		headless:          headless,
+		executionTier:     tierLabel,
 	})
 	if err != nil {
 		return "", err
@@ -566,6 +645,17 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			}
 		})
 	}()
+	if !p.HasUISteps() {
+		failure = a.executeOffDesktopTier(ctx, e, p, binding, contract, req, e.view.ExecutionTier)
+		return
+	}
+	failure = a.executeUIRun(ctx, e, p, binding, contract, req)
+}
+
+func (a *App) executeUIRun(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) (failure error) {
+	if a.uiReplayHook != nil {
+		return a.uiReplayHook(ctx, e, p, binding, contract, req)
+	}
 	var extraArgs []string
 	if req.Fault != "" && req.Fault != "none" {
 		extraArgs = append(extraArgs, "--fault", req.Fault)
@@ -591,8 +681,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		},
 	})
 	if err != nil {
-		failure = err
-		return
+		return err
 	}
 	defer bs.close(&failure, func() computer.Session {
 		e.mu.Lock()
@@ -606,35 +695,29 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	client, session := bs.client, bs.session
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
-		failure = err
-		return
+		return err
 	}
 	// Before StartRun, so no control can reach an unmarked run.
 	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if len(binding.OverlayBytes) > 0 {
 		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
 			recorder.file.Close()
-			failure = err
-			return
+			return err
 		}
 	}
 	e.mu.Lock()
@@ -648,11 +731,10 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OffDesktop: binding.Policy.OffDesktopPolicy(), OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
-		failure = err
 		recorder.file.Close()
-		return
+		return err
 	}
 	e.mu.Lock()
 	e.run = run
@@ -672,14 +754,12 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			entry:    e,
 			failFast: true,
 		}); err != nil {
-			failure = err
 			recorder.file.Close()
-			return
+			return err
 		}
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
-		failure = err
-		return
+		return err
 	}
 	e.mu.Lock()
 	e.view.State = result.State
@@ -700,6 +780,8 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	a.recordRunTelemetry(e, p, req.Tenant, "ui", failure, report)
+	return failure
 }
 
 // An interrupted admission may have created a session whose identity never
@@ -720,6 +802,9 @@ func (a *App) entry(id string) (*runEntry, error) {
 	e := a.runs[id]
 	if e == nil {
 		return nil, errors.New("unknown run")
+	}
+	if e.lruElem != nil && a.runOrder != nil {
+		a.runOrder.MoveToFront(e.lruElem)
 	}
 	return e, nil
 }
@@ -820,6 +905,9 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	}
 	v.Assisted = e.assisted
 	v.TotalRecords = total
+	if !v.Finished && !e.startedAt.IsZero() {
+		v.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
+	}
 	if v.DiscoveryProgress != nil && !v.Finished && !e.startedAt.IsZero() {
 		p := *v.DiscoveryProgress
 		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)

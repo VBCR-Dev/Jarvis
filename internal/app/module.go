@@ -146,7 +146,11 @@ func (a *App) Configure(r *serve.Router) error {
 				History []Promotion `json:"history"`
 			}{h}, err
 		}),
-		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
+		"jarvis.run.start": handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
+		"jarvis.run.execute": handler(func(_ context.Context, p ExecuteRequest) (runID, error) {
+			id, err := a.Execute(p)
+			return runID{id}, err
+		}),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
 		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
