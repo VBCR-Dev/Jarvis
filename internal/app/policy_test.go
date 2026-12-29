@@ -153,3 +153,58 @@ func TestPolicySelectorLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicySandboxValidationAndManifestCompilation(t *testing.T) {
+	base := PolicyDocument{
+		SchemaVersion:      1,
+		Application:        "jarvis-bank",
+		Windows:            []string{"Jarvis Bank"},
+		PermittedStepKinds: []string{"click"},
+		PermittedEffects:   []string{"read", "change"},
+		Sandbox: &SandboxPolicy{
+			ReadPaths:       []string{"/tmp/allowed-read"},
+			WritePaths:      []string{"/tmp/allowed-write"},
+			AllowedBinaries: []string{"/bin/sh", "cat"},
+			NetworkMode:     "deny_all",
+			MaxTimeoutMS:    5000,
+			MaxOutputBytes:  4096,
+		},
+	}
+	if err := base.validate(); err != nil {
+		t.Fatalf("valid sandbox policy rejected: %v", err)
+	}
+	manifest := base.CompileSandboxManifest()
+	if manifest == nil {
+		t.Fatal("CompileSandboxManifest returned nil")
+	}
+	if manifest.NetworkMode != "deny_all" || manifest.MaxTimeoutMS != 5000 || manifest.MaxOutputBytes != 4096 {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+
+	// Default-denied paths and path traversal must be rejected.
+	badCases := []struct {
+		name string
+		edit func(*SandboxPolicy)
+	}{
+		{"read .local", func(s *SandboxPolicy) { s.ReadPaths = []string{"/home/user/.local/share"} }},
+		{"read .devcouncil", func(s *SandboxPolicy) { s.ReadPaths = []string{"/repo/.devcouncil/state"} }},
+		{"write .ssh", func(s *SandboxPolicy) { s.WritePaths = []string{"/home/user/.ssh"} }},
+		{"traversal", func(s *SandboxPolicy) { s.ReadPaths = []string{"/tmp/../etc"} }},
+		{"relative path", func(s *SandboxPolicy) { s.ReadPaths = []string{"relative/path"} }},
+		{"invalid egress mode", func(s *SandboxPolicy) { s.NetworkMode = "open" }},
+		{"allowlist without rules", func(s *SandboxPolicy) { s.NetworkMode = "allowlist" }},
+		{"timeout exceeds cap", func(s *SandboxPolicy) { s.MaxTimeoutMS = 999999 }},
+		{"output exceeds cap", func(s *SandboxPolicy) { s.MaxOutputBytes = 999999 }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := base
+			sp := *base.Sandbox
+			tc.edit(&sp)
+			doc.Sandbox = &sp
+			if err := doc.validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

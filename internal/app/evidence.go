@@ -258,6 +258,84 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	}
 	return facts
 }
+
+// RecordScriptExecution records a sandboxed broker script execution into the
+// evidence bundle as a durable JSON artifact, updates the action disposition,
+// emits typed script.* observation facts for dcverify, and flags any sandbox
+// violations in bundle.Degraded.
+func (r *Recorder) RecordScriptExecution(actionID string, epoch uint64, delivery string, exec evidence.ScriptExecution) (evidence.Artifact, error) {
+	if strings.TrimSpace(actionID) == "" {
+		return evidence.Artifact{}, errors.New("script execution requires non-empty action_id")
+	}
+	facts, err := evidence.ScriptExecutionFacts(exec)
+	if err != nil {
+		return evidence.Artifact{}, err
+	}
+	payload, err := json.MarshalIndent(exec, "", "  ")
+	if err != nil {
+		return evidence.Artifact{}, err
+	}
+	payload = append(payload, '\n')
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	disposition := "unknown"
+	switch delivery {
+	case "sent":
+		disposition = "succeeded"
+	case "not_sent":
+		disposition = "not_dispatched"
+	}
+	if idx := r.actionIndex(actionID); idx < 0 {
+		r.appendAction(actionID, disposition)
+	} else {
+		r.bundle.Actions[idx].Disposition = disposition
+	}
+
+	r.sequence++
+	prefix := fmt.Sprintf("script-%06d", r.sequence)
+	path := prefix + ".json"
+	if err := writeAtomicSync(filepath.Join(r.dir, path), payload, r.sync); err != nil {
+		return evidence.Artifact{}, err
+	}
+	artifact := evidence.Artifact{
+		ID:        prefix,
+		Path:      path,
+		SHA256:    digest(payload),
+		SizeBytes: uint64(len(payload)),
+	}
+	r.bundle.Artifacts = append(r.bundle.Artifacts, artifact)
+
+	obsEpoch := epoch
+	if obsEpoch == 0 {
+		obsEpoch = r.bundle.Epoch
+	}
+	r.sequence++
+	r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{
+		Sequence:      r.sequence,
+		RunID:         r.bundle.RunID,
+		SessionID:     r.bundle.SessionID,
+		Epoch:         obsEpoch,
+		AfterActionID: actionID,
+		Facts:         facts,
+		ArtifactIDs:   []string{artifact.ID},
+	})
+
+	if len(exec.Violations) > 0 {
+		hasViolation := false
+		for _, d := range r.bundle.Degraded {
+			if d == "sandbox_violation" {
+				hasViolation = true
+				break
+			}
+		}
+		if !hasViolation {
+			r.bundle.Degraded = append(r.bundle.Degraded, "sandbox_violation")
+		}
+	}
+	return artifact, nil
+}
 func (r *Recorder) Finish(result computer.RunResult, interventions []computer.InterventionRequest) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

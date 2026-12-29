@@ -22,6 +22,64 @@ type PolicySelector struct {
 	Ancestor   string                 `json:"ancestor,omitempty"`
 }
 
+// NetworkEgressRule describes one allowed outbound network endpoint for a
+// sandboxed script when network_mode is "allowlist".
+type NetworkEgressRule struct {
+	Host   string `json:"host"`
+	Port   uint16 `json:"port,omitempty"`
+	Scheme string `json:"scheme,omitempty"`
+}
+
+// SandboxPolicy declares reviewed OS sandbox capabilities for native broker
+// script actions (run_command, run_script, eval_browser_script).
+type SandboxPolicy struct {
+	ReadPaths       []string            `json:"read_paths,omitempty"`
+	WritePaths      []string            `json:"write_paths,omitempty"`
+	AllowedBinaries []string            `json:"allowed_binaries,omitempty"`
+	AllowedCommands []string            `json:"allowed_commands,omitempty"`
+	NetworkMode     string              `json:"network_mode,omitempty"`
+	NetworkEgress   []NetworkEgressRule `json:"network_egress,omitempty"`
+	DeniedPaths     []string            `json:"denied_paths,omitempty"`
+	AllowedOrigins  []string            `json:"allowed_origins,omitempty"`
+	MaxTimeoutMS    uint64              `json:"max_timeout_ms,omitempty"`
+	MaxOutputBytes  int                 `json:"max_output_bytes,omitempty"`
+}
+
+// SandboxManifest is the wire shape serialized into desktop-core's Attach
+// payload. Field names match native/crates/desktop-core/src/lib.rs with
+// deny_unknown_fields intact.
+type SandboxManifest struct {
+	ReadPaths       []string            `json:"read_paths,omitempty"`
+	WritePaths      []string            `json:"write_paths,omitempty"`
+	AllowedBinaries []string            `json:"allowed_binaries,omitempty"`
+	NetworkMode     string              `json:"network_mode,omitempty"`
+	NetworkEgress   []NetworkEgressRule `json:"network_egress,omitempty"`
+	DeniedPaths     []string            `json:"denied_paths,omitempty"`
+	MaxTimeoutMS    uint64              `json:"max_timeout_ms,omitempty"`
+	MaxOutputBytes  int                 `json:"max_output_bytes,omitempty"`
+}
+
+const (
+	maxSandboxEntries     = 128
+	maxSandboxTimeoutMS   = 60_000
+	defaultSandboxTimeout = 5_000
+	maxSandboxOutputBytes = 8_192
+)
+
+var defaultDeniedSandboxSegments = []string{
+	".local",
+	".devcouncil",
+	".ssh",
+	".aws",
+	".gnupg",
+	".kube",
+	".netrc",
+	".npmrc",
+	".pypirc",
+	".git-credentials",
+	".env",
+}
+
 // PolicyDocument is the reviewed application allowlist. Profiles and overlays
 // may only narrow it — never widen windows, targets, kinds, effects, or the
 // unattended_change flag.
@@ -35,6 +93,7 @@ type PolicyDocument struct {
 	PermittedEffects   []string         `json:"permitted_effects"`
 	SensitiveTargets   []PolicySelector `json:"sensitive_targets"`
 	UnattendedChange   bool             `json:"unattended_change"`
+	Sandbox            *SandboxPolicy   `json:"sandbox,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -103,7 +162,142 @@ func (p PolicyDocument) validate() error {
 			}
 		}
 	}
+	if p.Sandbox != nil {
+		if err := p.Sandbox.validate(); err != nil {
+			return fmt.Errorf("policy sandbox: %w", err)
+		}
+	}
 	return nil
+}
+
+func pathHasTraversal(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func pathHitsDefaultDenied(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		for _, denied := range defaultDeniedSandboxSegments {
+			if strings.EqualFold(seg, denied) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateSandboxPathEntry(p, label string, rejectDefaultDenied, requireAbs bool) error {
+	if strings.TrimSpace(p) == "" || len(p) > maxSandboxOutputBytes || strings.ContainsRune(p, '\x00') {
+		return fmt.Errorf("%s must be nonempty, bounded, and contain no NUL", label)
+	}
+	if requireAbs && !filepath.IsAbs(p) {
+		return fmt.Errorf("%s must be an absolute path", label)
+	}
+	if pathHasTraversal(p) {
+		return fmt.Errorf("%s must not contain path traversal segments", label)
+	}
+	if rejectDefaultDenied && pathHitsDefaultDenied(p) {
+		return fmt.Errorf("%s targets a default-denied state or credential path", label)
+	}
+	return nil
+}
+
+func (s SandboxPolicy) validate() error {
+	if len(s.ReadPaths) > maxSandboxEntries ||
+		len(s.WritePaths) > maxSandboxEntries ||
+		len(s.AllowedBinaries) > maxSandboxEntries ||
+		len(s.AllowedCommands) > maxSandboxEntries ||
+		len(s.NetworkEgress) > maxSandboxEntries ||
+		len(s.DeniedPaths) > maxSandboxEntries ||
+		len(s.AllowedOrigins) > maxSandboxEntries {
+		return errors.New("sandbox policy exceeds entry limit")
+	}
+	for _, p := range s.ReadPaths {
+		if err := validateSandboxPathEntry(p, "read_paths", true, true); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.WritePaths {
+		if err := validateSandboxPathEntry(p, "write_paths", true, true); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.DeniedPaths {
+		if err := validateSandboxPathEntry(p, "denied_paths", false, true); err != nil {
+			return err
+		}
+	}
+	for _, b := range s.AllowedBinaries {
+		if err := validateSandboxPathEntry(b, "allowed_binaries", true, false); err != nil {
+			return err
+		}
+	}
+	mode := s.NetworkMode
+	if mode == "" {
+		mode = "deny_all"
+	}
+	switch mode {
+	case "deny_all":
+		if len(s.NetworkEgress) > 0 {
+			return errors.New("network_egress requires network_mode=allowlist")
+		}
+	case "allowlist":
+		if len(s.NetworkEgress) == 0 {
+			return errors.New("network_mode=allowlist requires at least one network_egress rule")
+		}
+		for _, rule := range s.NetworkEgress {
+			if strings.TrimSpace(rule.Host) == "" || strings.ContainsAny(rule.Host, " \t\r\n\x00") {
+				return errors.New("network_egress host must be nonempty without whitespace or NUL")
+			}
+			if rule.Scheme != "" && rule.Scheme != "http" && rule.Scheme != "https" {
+				return fmt.Errorf("unsupported network_egress scheme %q", rule.Scheme)
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported network_mode %q", s.NetworkMode)
+	}
+	if s.MaxTimeoutMS > maxSandboxTimeoutMS {
+		return errors.New("max_timeout_ms exceeds 60000")
+	}
+	if s.MaxOutputBytes < 0 || s.MaxOutputBytes > maxSandboxOutputBytes {
+		return errors.New("max_output_bytes exceeds 8192")
+	}
+	return nil
+}
+
+// CompileSandboxManifest translates the reviewed PolicyDocument sandbox rules
+// into the wire SandboxManifest sent to desktop-core on broker Attach.
+func (p PolicyDocument) CompileSandboxManifest() *SandboxManifest {
+	if p.Sandbox == nil {
+		return nil
+	}
+	mode := p.Sandbox.NetworkMode
+	if mode == "" {
+		mode = "deny_all"
+	}
+	timeout := p.Sandbox.MaxTimeoutMS
+	if timeout == 0 {
+		timeout = defaultSandboxTimeout
+	}
+	outputLimit := p.Sandbox.MaxOutputBytes
+	if outputLimit == 0 {
+		outputLimit = maxSandboxOutputBytes
+	}
+	m := &SandboxManifest{
+		ReadPaths:       append([]string(nil), p.Sandbox.ReadPaths...),
+		WritePaths:      append([]string(nil), p.Sandbox.WritePaths...),
+		AllowedBinaries: append([]string(nil), p.Sandbox.AllowedBinaries...),
+		NetworkMode:     mode,
+		NetworkEgress:   append([]NetworkEgressRule(nil), p.Sandbox.NetworkEgress...),
+		DeniedPaths:     append([]string(nil), p.Sandbox.DeniedPaths...),
+		MaxTimeoutMS:    timeout,
+		MaxOutputBytes:  outputLimit,
+	}
+	return m
 }
 
 func (s PolicySelector) validate() error {

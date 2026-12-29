@@ -580,6 +580,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		BankDirName:     e.view.RunID,
 		ExtraArgs:       extraArgs,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
 		ExpectedTitle:   binding.Profile.WindowTitle,
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()

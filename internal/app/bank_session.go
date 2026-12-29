@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,7 @@ type bankSessionOptions struct {
 	BankDirName         string
 	ExtraArgs           []string
 	ReadOnlyTargets     []computer.Selector
+	Sandbox             *SandboxManifest
 	ExpectedTitle       string
 	OnAdmission         func(computer.AttachmentReadiness)
 	MismatchError       func(actualTitle string) error
@@ -61,7 +63,15 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
 	// lets an attempt in flight finish, where a shorter deadline here would cut
 	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	var (
+		session   computer.Session
+		admission computer.AttachmentReadiness
+	)
+	if opts.Sandbox != nil {
+		session, admission, err = attachFocusedWithSandbox(ctx, client, opts.RunID, pid, opts.ReadOnlyTargets, opts.Sandbox)
+	} else {
+		session, admission, err = client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	}
 	if opts.OnAdmission != nil {
 		opts.OnAdmission(admission)
 	}
@@ -115,4 +125,55 @@ func (s *bankSession) close(failure *error, resolve func() computer.Session) {
 	if !s.ignoreCleanupErrors && failure != nil && stopErr != nil {
 		*failure = errors.Join(*failure, stopErr)
 	}
+}
+
+// attachFocusedWithSandbox sends the reviewed SandboxManifest on the broker
+// attach payload using the exact desktop-core Attach schema.
+func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runID string, pid uint32, readOnly []computer.Selector, sandbox *SandboxManifest) (computer.Session, computer.AttachmentReadiness, error) {
+	if runID == "" || pid == 0 {
+		return computer.Session{}, computer.AttachmentReadiness{}, errors.New("run identity and target PID required")
+	}
+	if readOnly == nil {
+		readOnly = []computer.Selector{}
+	}
+	payload, err := json.Marshal(struct {
+		PID      uint32              `json:"pid"`
+		ReadOnly []computer.Selector `json:"read_only_targets"`
+		Focus    bool                `json:"focus"`
+		Sandbox  *SandboxManifest    `json:"sandbox,omitempty"`
+	}{pid, readOnly, true, sandbox})
+	if err != nil {
+		return computer.Session{}, computer.AttachmentReadiness{}, err
+	}
+	var diag computer.AttachmentReadiness
+	for attempt := 1; attempt <= 32; attempt++ {
+		diag.Attempts = attempt
+		s := computer.Session{RunID: runID}
+		raw, callErr := client.Call(ctx, "attach", &s, payload)
+		if callErr == nil {
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return s, diag, err
+			}
+			s.RunID = runID
+			if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
+				return s, diag, errors.New("invalid native attachment identity")
+			}
+			return s, diag, nil
+		}
+		var native *computer.BrokerError
+		if !errors.As(callErr, &native) || native.Delivery != "not_sent" ||
+			(native.Code != "window_missing" && native.Code != "window_ambiguous" && native.Code != "accessibility_pending") {
+			return computer.Session{}, diag, callErr
+		}
+		diag.LastTransientCode = native.Code
+		if attempt == 32 {
+			return computer.Session{}, diag, fmt.Errorf("native attachment readiness exhausted after %d attempts: %w", diag.Attempts, callErr)
+		}
+		select {
+		case <-ctx.Done():
+			return computer.Session{}, diag, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return computer.Session{}, diag, errors.New("native attachment readiness exhausted")
 }
