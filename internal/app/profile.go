@@ -191,7 +191,7 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 	return nil
 }
 
-func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocument) error {
+func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument, unattended bool) error {
 	for _, step := range p.Capability().Steps {
 		if step.Kind == "conclude" {
 			if !policy.AllowsStepKind(step.Kind) {
@@ -205,10 +205,8 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		if !policy.AllowsEffect(step.Effect) {
 			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
 		}
-		if step.Effect == "change" && !policy.UnattendedChange {
-			// Change-effect steps remain expressible; unattended_change=false means
-			// the host must not treat them as silently auto-approved. Admission of
-			// assisted/human control is enforced by the runner, not by deleting the kind.
+		if step.Effect == "change" && !policy.UnattendedChange && unattended {
+			return fmt.Errorf("step %s requires unattended_change=true for unattended execution", step.ID)
 		}
 		selector := p.Capability().Targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
@@ -227,6 +225,15 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		}
 	}
 	return nil
+}
+
+func policyAllowsReadOnlyLadder(policy PolicyDocument, selector workflow.Selector) bool {
+	for _, rung := range selector.Ladder() {
+		if !policy.containsSelector(policy.ReadOnlyTargets, policySelectorFromWorkflow(rung)) {
+			return false
+		}
+	}
+	return len(selector.Ladder()) > 0
 }
 
 func policyAllowsEditableLadder(policy PolicyDocument, selector workflow.Selector) bool {

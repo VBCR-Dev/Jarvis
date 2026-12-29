@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -151,5 +152,172 @@ func TestPolicySelectorLabel(t *testing.T) {
 		if got := tc.selector.label(); got != tc.want {
 			t.Errorf("label() = %q; want %q", got, tc.want)
 		}
+	}
+}
+
+func TestCompileForTenantValidatesNonBankProfiles(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"profiles", "policies"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := PolicyDocument{
+		SchemaVersion:      1,
+		Application:        "erp-desk",
+		Windows:            []string{"ERP Desk"},
+		EditableFields:     []PolicySelector{{Role: "text_field", Name: "Invoice ID"}},
+		ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Invoice ID"}, {Role: "button", Name: "Lookup"}},
+		PermittedStepKinds: []string{"set_value", "press", "extract", "conclude"},
+		PermittedEffects:   []string{"read"},
+		UnattendedChange:   false,
+	}
+	policyRaw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "policies", "erp-desk.json"), policyRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	profile := Profile{
+		SchemaVersion:   1,
+		Tenant:          "north",
+		Application:     "erp-desk",
+		Policy:          "erp-desk",
+		Platforms:       []string{runtime.GOOS},
+		WindowTitle:     "ERP Desk",
+		ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Invoice ID"}, {Role: "button", Name: "Lookup"}},
+		Parameters:      []workflow.Parameter{{Name: "invoice_id", Type: "string", Sensitive: true}},
+	}
+	profileRaw, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "profiles", "north.json"), profileRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeCap := func(name string, cap workflow.Capability) string {
+		t.Helper()
+		raw, err := json.Marshal(cap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, name+".json")
+		if err = os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	a, err := New(context.Background(), Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Disallowed read-only target on a non-bank app must be rejected.
+	badTarget := writeCap("bad-target", workflow.Capability{
+		SchemaVersion: 1,
+		ID:            "erp.delete",
+		Revision:      "1",
+		Application:   "erp-desk",
+		Description:   "Disallowed target",
+		Targets:       map[string]workflow.Selector{"del": {Role: "button", Name: "Delete Invoice"}},
+		Outputs:       []workflow.OutputDecl{},
+		Outcomes:      []workflow.OutcomeDef{{ID: "success", Kind: "success", Description: "Done", Outputs: []string{}}},
+		Steps: []workflow.Step{
+			{ID: "s1", Kind: "press", Target: "del", Effect: "read", Next: "ok"},
+			{ID: "ok", Kind: "conclude", Outcome: "success"},
+		},
+		Limits: workflow.DefaultLimits(),
+	})
+	if _, _, err = a.CompileForTenant(badTarget, "north"); err == nil || !strings.Contains(err.Error(), "lacks a trusted profile binding") {
+		t.Fatalf("non-bank disallowed target err = %v", err)
+	}
+
+	// Disallowed effect on a non-bank app must be rejected.
+	badEffect := writeCap("bad-effect", workflow.Capability{
+		SchemaVersion: 1,
+		ID:            "erp.mutate",
+		Revision:      "1",
+		Application:   "erp-desk",
+		Description:   "Disallowed effect",
+		Targets:       map[string]workflow.Selector{"del": {Role: "button", Name: "Delete Invoice"}},
+		Outputs:       []workflow.OutputDecl{},
+		Outcomes:      []workflow.OutcomeDef{{ID: "success", Kind: "success", Description: "Done", Outputs: []string{}}},
+		Steps: []workflow.Step{
+			{ID: "s1", Kind: "press", Target: "del", Effect: "change", Next: "ok"},
+			{ID: "ok", Kind: "conclude", Outcome: "success"},
+		},
+		Limits: workflow.DefaultLimits(),
+	})
+	if _, _, err = a.CompileForTenant(badEffect, "north"); err == nil || !strings.Contains(err.Error(), "outside reviewed policy") {
+		t.Fatalf("non-bank disallowed effect err = %v", err)
+	}
+
+	// Disallowed editable field on a non-bank app must be rejected.
+	badEditable := writeCap("bad-editable", workflow.Capability{
+		SchemaVersion: 1,
+		ID:            "erp.edit",
+		Revision:      "1",
+		Application:   "erp-desk",
+		Description:   "Disallowed editable field",
+		Parameters:    []workflow.Parameter{{Name: "invoice_id", Type: "string", Sensitive: true}},
+		Targets:       map[string]workflow.Selector{"amount": {Role: "text_field", Name: "Total Amount"}},
+		Outputs:       []workflow.OutputDecl{},
+		Outcomes:      []workflow.OutcomeDef{{ID: "success", Kind: "success", Description: "Done", Outputs: []string{}}},
+		Steps: []workflow.Step{
+			{ID: "s1", Kind: "set_value", Target: "amount", Effect: "read", Input: workflow.Ref{Source: "input", Key: "invoice_id"}, Next: "ok"},
+			{ID: "ok", Kind: "conclude", Outcome: "success"},
+		},
+		Limits: workflow.DefaultLimits(),
+	})
+	if _, _, err = a.CompileForTenant(badEditable, "north"); err == nil || !strings.Contains(err.Error(), "reviewed editable fields") {
+		t.Fatalf("non-bank disallowed editable field err = %v", err)
+	}
+}
+
+func TestValidateProgramEnforcesUnattendedChangePolicy(t *testing.T) {
+	aInteractive, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aInteractive.Close()
+
+	// Interactive (human) operator may compile change-effect capabilities when unattended_change=false
+	// so Manvi can pause in AwaitingApproval for human confirmation.
+	p, binding, err := aInteractive.CompileForTenant("examples/create-subaccount.json", "north")
+	if err != nil {
+		t.Fatalf("interactive compile of create-subaccount failed: %v", err)
+	}
+	if binding.Policy.UnattendedChange {
+		t.Fatal("expected jarvis-bank policy to set unattended_change=false")
+	}
+
+	// Unattended validation must reject change-effect steps when unattended_change=false.
+	if err = validateProgram(p, binding.Profile, binding.Policy, true); err == nil || !strings.Contains(err.Error(), "unattended_change=true") {
+		t.Fatalf("unattended validateProgram err = %v, want unattended_change=true error", err)
+	}
+
+	// An App operated by OperatorAgent must fail closed in CompileForTenant.
+	aAgent, err := New(context.Background(), Config{Root: "../..", Operator: OperatorAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aAgent.Close()
+	if _, _, err = aAgent.CompileForTenant("examples/create-subaccount.json", "north"); err == nil || !strings.Contains(err.Error(), "unattended_change=true") {
+		t.Fatalf("agent CompileForTenant(create-subaccount) err = %v, want unattended_change=true error", err)
+	}
+	// Read-only capabilities remain compilable for OperatorAgent.
+	if _, _, err = aAgent.CompileForTenant("examples/balance.json", "north"); err != nil {
+		t.Fatalf("agent CompileForTenant(balance) failed: %v", err)
+	}
+
+	// When unattended_change=true, unattended validation accepts change-effect steps.
+	allowedPolicy := binding.Policy
+	allowedPolicy.UnattendedChange = true
+	if err = validateProgram(p, binding.Profile, allowedPolicy, true); err != nil {
+		t.Fatalf("validateProgram with unattended_change=true failed: %v", err)
 	}
 }

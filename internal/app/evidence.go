@@ -23,6 +23,7 @@ type Recorder struct {
 	program      *workflow.Program
 	pendingHuman []pendingHumanAction
 	seenRecovery map[string]bool
+	closed       bool
 }
 
 type pendingHumanAction struct {
@@ -99,6 +100,33 @@ func (r *Recorder) lastActionID() string {
 		return ""
 	}
 	return r.bundle.Actions[len(r.bundle.Actions)-1].ID
+}
+func (r *Recorder) SetProgram(p *workflow.Program, writeCapability bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p == nil {
+		return errors.New("program is required")
+	}
+	r.program = p
+	if writeCapability {
+		r.bundle.CapabilitySHA256 = p.Digest()
+		return writeAtomic(filepath.Join(r.dir, "capability.json"), p.Bytes())
+	}
+	return nil
+}
+func (r *Recorder) SetSession(s computer.Session) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.RunID != "" {
+		r.bundle.RunID = s.RunID
+	}
+	r.bundle.SessionID = s.ID
+	r.bundle.Epoch = s.Epoch
+}
+func (r *Recorder) SetPolicySHA256(policySHA256 string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bundle.PolicySHA256 = policySHA256
 }
 func (r *Recorder) Record(record computer.Record) error {
 	_, err := r.record(record)
@@ -207,7 +235,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		}
 		o := *stored.Observation
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
-		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || isRead {
+		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || record.Stage == "discovery_capture" || isRead {
 			r.sequence++
 			facts := factsFromObservation(o)
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
@@ -258,16 +286,26 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	}
 	return facts
 }
-func (r *Recorder) Finish(result computer.RunResult, interventions []computer.InterventionRequest) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	terminalOK := result.Error == "" && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded)
-	r.bundle.JournalComplete = terminalOK
+func (r *Recorder) finalizeBundleLocked(result computer.RunResult, interventions []computer.InterventionRequest) evidence.Bundle {
+	bundle := r.bundle
+	bundle.Degraded = append([]string(nil), r.bundle.Degraded...)
+	bundle.Actions = append([]evidence.Action(nil), r.bundle.Actions...)
+	bundle.Observations = append([]evidence.Observation(nil), r.bundle.Observations...)
+	bundle.Artifacts = append([]evidence.Artifact(nil), r.bundle.Artifacts...)
 	if r.bundle.EpochTransitions == nil {
-		r.bundle.EpochTransitions = []evidence.EpochTransition{}
+		bundle.EpochTransitions = []evidence.EpochTransition{}
+	} else {
+		bundle.EpochTransitions = append([]evidence.EpochTransition(nil), r.bundle.EpochTransitions...)
 	}
-	if !r.bundle.JournalComplete {
-		r.bundle.Degraded = append(r.bundle.Degraded, string(result.State.Phase))
+	bundle.Interventions = append([]evidence.Intervention(nil), r.bundle.Interventions...)
+	bundle.HumanActions = append([]evidence.HumanAction(nil), r.bundle.HumanActions...)
+	bundle.Recoveries = append([]evidence.RecoveryApplied(nil), r.bundle.Recoveries...)
+	bundle.LocatorHits = append([]evidence.LocatorHit(nil), r.bundle.LocatorHits...)
+
+	terminalOK := result.Error == "" && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded)
+	bundle.JournalComplete = terminalOK
+	if !bundle.JournalComplete {
+		bundle.Degraded = append(bundle.Degraded, string(result.State.Phase))
 	}
 	if outcomeID := result.State.Outcome; outcomeID != "" {
 		kind := "success"
@@ -280,22 +318,23 @@ func (r *Recorder) Finish(result computer.RunResult, interventions []computer.In
 		if kind != "success" && kind != "business" {
 			kind = "success"
 		}
-		r.bundle.Outcome = &evidence.Outcome{ID: outcomeID, Kind: kind}
+		bundle.Outcome = &evidence.Outcome{ID: outcomeID, Kind: kind}
 	}
+	sideSeq := r.sideSequence
 	returnedID := ""
 	for _, iv := range interventions {
-		r.sideSequence++
+		sideSeq++
 		status := iv.Status
 		if status == "" {
 			status = computer.InterventionRequested
 		}
 		id := iv.ID
 		if id == "" {
-			id = fmt.Sprintf("%s:intervention:%d", r.bundle.RunID, r.sideSequence)
+			id = fmt.Sprintf("%s:intervention:%d", bundle.RunID, sideSeq)
 		}
-		r.bundle.Interventions = append(r.bundle.Interventions, evidence.Intervention{
+		bundle.Interventions = append(bundle.Interventions, evidence.Intervention{
 			ID:         id,
-			Sequence:   r.sideSequence,
+			Sequence:   sideSeq,
 			ReasonCode: iv.ReasonCode,
 			Status:     status,
 		})
@@ -305,17 +344,46 @@ func (r *Recorder) Finish(result computer.RunResult, interventions []computer.In
 	}
 	if returnedID != "" {
 		for _, h := range r.pendingHuman {
-			r.sideSequence++
-			r.bundle.HumanActions = append(r.bundle.HumanActions, evidence.HumanAction{
+			sideSeq++
+			bundle.HumanActions = append(bundle.HumanActions, evidence.HumanAction{
 				ID:             h.ID,
-				Sequence:       r.sideSequence,
+				Sequence:       sideSeq,
 				Kind:           h.Kind,
 				InterventionID: returnedID,
 			})
 		}
 	}
-	if err := r.file.Close(); err != nil {
+	return bundle
+}
+
+func (r *Recorder) Flush(result computer.RunResult, interventions []computer.InterventionRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed {
+		if err := r.sync(r.file); err != nil {
+			return err
+		}
+	}
+	bundle := r.finalizeBundleLocked(result, interventions)
+	if err := writeJSON(filepath.Join(r.dir, "trace.json"), result); err != nil {
 		return err
+	}
+	if err := writeJSON(filepath.Join(r.dir, "bundle.json"), bundle); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(r.dir, "perfetto.json"), traceEvents(result))
+}
+
+func (r *Recorder) Finish(result computer.RunResult, interventions []computer.InterventionRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	bundle := r.finalizeBundleLocked(result, interventions)
+	r.bundle = bundle
+	if !r.closed {
+		r.closed = true
+		if err := r.file.Close(); err != nil {
+			return err
+		}
 	}
 	if err := writeJSON(filepath.Join(r.dir, "trace.json"), result); err != nil {
 		return err

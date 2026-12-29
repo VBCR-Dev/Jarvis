@@ -52,12 +52,8 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if p.Capability().Application != binding.Profile.Application {
 		return nil, binding, fmt.Errorf("capability application %q is not admitted by profile %q", p.Capability().Application, binding.Profile.Application)
 	}
-	// Window, editable-field, and confirm-creation rules belong to the bank.
-	// Another application's profile does not inherit them.
-	if binding.Profile.Application == BankApplication {
-		if err = validateBankProgram(p, binding.Profile, binding.Policy); err != nil {
-			return nil, binding, err
-		}
+	if err = validateProgram(p, binding.Profile, binding.Policy, a.cfg.Operator == OperatorAgent); err != nil {
+		return nil, binding, err
 	}
 	return p, binding, nil
 }
