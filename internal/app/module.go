@@ -409,6 +409,9 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err := ctx.Err(); err != nil {
 		return o, true, err
 	}
+	if o.Screenshot == nil {
+		o.Screenshot = &computer.Screenshot{MIMEType: "image/png"}
+	}
 	o.Screenshot.Base64 = encodeImage(png)
 	return o, true, nil
 }
@@ -509,6 +512,9 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	}
 	if err := ctx.Err(); err != nil {
 		return matched, err
+	}
+	if matched.Screenshot == nil {
+		matched.Screenshot = &computer.Screenshot{MIMEType: "image/png"}
 	}
 	matched.Screenshot.Base64 = encodeImage(png)
 	return matched, nil

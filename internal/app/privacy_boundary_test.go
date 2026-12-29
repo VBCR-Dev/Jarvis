@@ -113,7 +113,7 @@ func TestMain(m *testing.M) {
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
 			}
-			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Window: window, Nodes: nodes, Complete: true, Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
+			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Surface: computer.OSWindowSurface(window), Nodes: nodes, Complete: true, Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
 		case "resolve":
 			result, encodeErr = json.Marshal(struct {
 				TargetID string        `json:"target_id"`

@@ -59,20 +59,24 @@ func (j *desktopJournal) append(record computer.Record, frameSequence uint64) (c
 	artifacts := []evidence.Artifact{}
 	if record.Kind == "observation" && record.Observation != nil {
 		o := *record.Observation
-		imageBytes, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
-		if err != nil {
-			return record, nil, err
-		}
-		j.imageBytes += int64(len(imageBytes))
-		if j.imageBytes > 256<<20 {
-			return record, nil, errors.New("run evidence exceeds 256 MiB")
-		}
 		prefix := fmt.Sprintf("frame-%06d", frameSequence)
-		if err = writeAtomicSync(filepath.Join(j.dir, prefix+".png"), imageBytes, j.sync); err != nil {
-			return record, nil, err
+		if o.Screenshot != nil {
+			imageBytes, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
+			if err != nil {
+				return record, nil, err
+			}
+			j.imageBytes += int64(len(imageBytes))
+			if j.imageBytes > 256<<20 {
+				return record, nil, errors.New("run evidence exceeds 256 MiB")
+			}
+			if err = writeAtomicSync(filepath.Join(j.dir, prefix+".png"), imageBytes, j.sync); err != nil {
+				return record, nil, err
+			}
+			artifacts = append(artifacts, evidence.Artifact{ID: prefix, Path: prefix + ".png", SHA256: digest(imageBytes), SizeBytes: uint64(len(imageBytes))})
+			shot := *o.Screenshot
+			shot.Base64 = ""
+			o.Screenshot = &shot
 		}
-		artifacts = append(artifacts, evidence.Artifact{ID: prefix, Path: prefix + ".png", SHA256: digest(imageBytes), SizeBytes: uint64(len(imageBytes))})
-		o.Screenshot.Base64 = ""
 		treeBytes, err := encodeTree(o)
 		if err != nil {
 			return record, nil, err

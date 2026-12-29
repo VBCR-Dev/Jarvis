@@ -189,10 +189,14 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = errors.New("fresh paused observation required; refresh first")
 		return
 	}
-	imageBytes, err := base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
-	if err != nil {
-		failure = err
-		return
+	var imageBytes []byte
+	var err error
+	if observation.Screenshot != nil {
+		imageBytes, err = base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
+		if err != nil {
+			failure = err
+			return
+		}
 	}
 	var provider llm.Provider
 	if a.assistProvider != nil {
@@ -272,13 +276,22 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = err
 		return
 	}
-	observation.Screenshot.Base64 = ""
-	text, err := json.Marshal(observation)
+	withoutFrame := *observation
+	if withoutFrame.Screenshot != nil {
+		shot := *withoutFrame.Screenshot
+		shot.Base64 = ""
+		withoutFrame.Screenshot = &shot
+	}
+	text, err := json.Marshal(&withoutFrame)
 	if err != nil {
 		failure = err
 		return
 	}
-	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: string(text)}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
+	content := []llm.ContentBlock{llm.TextBlock{Text: string(text)}}
+	if len(imageBytes) > 0 {
+		content = append(content, llm.ImageBlock{MediaType: "image/png", Data: imageBytes})
+	}
+	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: content})
 	if err != nil {
 		failure = err
 	}

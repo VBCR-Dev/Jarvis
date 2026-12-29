@@ -13,7 +13,8 @@ import (
 
 func TestAnchorUsesTrustedCurrentFrameAndRejectsPrivateOrStaleRequests(t *testing.T) {
 	s, policy, state, o := reconciliationFixture(t)
-	o.Window.Scale = 1
+	scale := 1.0
+	o.Surface.Scale = &scale
 	img := image.NewRGBA(image.Rect(0, 0, 100, 80))
 	for y := 0; y < 80; y++ {
 		for x := 0; x < 100; x++ {

@@ -46,7 +46,12 @@ type approver interface {
 
 func makeApprovalPrompt(view app.RunView, id string, expected expectedForm) (approvalPrompt, error) {
 	s, o := view.State, view.Observation
-	if view.Finished || view.RunID != id || s.RunID != id || s.SessionID == "" || s.Epoch == 0 || s.Phase != workflow.AwaitingApproval || view.PendingActionID == "" || s.Observation.ID == "" || s.Observation.TargetID == "" || !s.Observation.Complete || !s.Observation.Actionable || s.Observation.Matches != 1 || o == nil || !o.Complete || o.Window.PID == 0 || o.ID != s.Observation.ID || o.Epoch != s.Epoch || o.TruncatedReason != "" || len(o.Nodes) > 2000 {
+	var window computer.Window
+	var hasWindow bool
+	if o != nil {
+		window, hasWindow = o.Surface.OSWindow()
+	}
+	if view.Finished || view.RunID != id || s.RunID != id || s.SessionID == "" || s.Epoch == 0 || s.Phase != workflow.AwaitingApproval || view.PendingActionID == "" || s.Observation.ID == "" || s.Observation.TargetID == "" || !s.Observation.Complete || !s.Observation.Actionable || s.Observation.Matches != 1 || o == nil || !o.Complete || !hasWindow || window.PID == 0 || o.ID != s.Observation.ID || o.Epoch != s.Epoch || o.TruncatedReason != "" || len(o.Nodes) > 2000 {
 		return approvalPrompt{}, errors.New("approval requires a complete, current, uniquely bound native observation")
 	}
 	if s.StepIndex < 0 || s.StepIndex >= len(view.Capability.Steps) {
@@ -61,7 +66,7 @@ func makeApprovalPrompt(view app.RunView, id string, expected expectedForm) (app
 			return approvalPrompt{}, errors.New("qualification only admits explicit approval of the synthetic bank's Confirm creation action")
 		}
 	}
-	form := approvalForm{RunID: id, SessionID: s.SessionID, ActionID: view.PendingActionID, ObservationID: o.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch, Window: o.Window, Expected: expected, Captured: []formField{}}
+	form := approvalForm{RunID: id, SessionID: s.SessionID, ActionID: view.PendingActionID, ObservationID: o.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch, Window: window, Expected: expected, Captured: []formField{}}
 	targets := 0
 	for _, n := range o.Nodes {
 		if n.ID == form.TargetID && n.Role == "button" && n.Name == "Confirm creation" && n.Enabled {

@@ -643,6 +643,8 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Unlock()
 	onRecord := a.replaySink(recorder, e)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
+	surface := session.EffectiveSurface()
+	privacy.Surface = &surface
 	privacy.PID = session.Window.PID
 	privacy.WindowID = session.Window.ID
 	e.mu.Lock()
@@ -747,7 +749,11 @@ func (e *runEntry) recordFrame(observationID, prefix string) {
 func (e *runEntry) appendRecord(record computer.Record) error {
 	if record.Observation != nil {
 		withoutFrame := *record.Observation
-		withoutFrame.Screenshot.Base64 = ""
+		if withoutFrame.Screenshot != nil {
+			shot := *withoutFrame.Screenshot
+			shot.Base64 = ""
+			withoutFrame.Screenshot = &shot
+		}
 		record.Observation = &withoutFrame
 	}
 	owned := ownedCopy(record)
@@ -780,14 +786,16 @@ type viewOptions struct {
 }
 
 func omitObservationScreenshot(obs *computer.Observation, opts viewOptions) *computer.Observation {
-	if obs == nil || obs.Screenshot.Base64 == "" {
+	if obs == nil || obs.Screenshot == nil || obs.Screenshot.Base64 == "" {
 		return obs
 	}
 	if !opts.OmitScreenshot && (opts.KnownObservationID == "" || obs.ID != opts.KnownObservationID) {
 		return obs
 	}
 	withoutFrame := *obs
-	withoutFrame.Screenshot.Base64 = ""
+	shot := *withoutFrame.Screenshot
+	shot.Base64 = ""
+	withoutFrame.Screenshot = &shot
 	return &withoutFrame
 }
 
@@ -1182,7 +1190,7 @@ func recordMatches(r computer.Record, q RunQuery) bool {
 			strings.Contains(strings.ToLower(r.RecoveryID), query)
 		if !matched && r.Observation != nil {
 			matched = strings.Contains(strings.ToLower(r.Observation.ID), query) ||
-				strings.Contains(strings.ToLower(r.Observation.Window.Title), query)
+				strings.Contains(strings.ToLower(r.Observation.Surface.Title), query)
 		}
 		if !matched {
 			return false

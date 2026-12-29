@@ -207,6 +207,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
+	surface := s.EffectiveSurface()
+	privacy.Surface = &surface
 	privacy.PID = s.Window.PID
 	privacy.WindowID = s.Window.ID
 	e.mu.Lock()
@@ -279,16 +281,26 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return computer.Observation{}, last
 	}
 	observedResult := func(o computer.Observation) tools.Result {
-		png, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+		var png []byte
+		if o.Screenshot != nil {
+			var err error
+			png, err = base64.StdEncoding.DecodeString(o.Screenshot.Base64)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			shot := *o.Screenshot
+			shot.Base64 = ""
+			o.Screenshot = &shot
 		}
-		o.Screenshot.Base64 = ""
 		raw, err := json.Marshal(o)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: png}}}
+		content := llm.Content{llm.TextBlock{Text: string(raw)}}
+		if len(png) > 0 {
+			content = append(content, llm.ImageBlock{MediaType: "image/png", Data: png})
+		}
+		return tools.Result{Content: content}
 	}
 	register := func(name, description, schema string, fn tools.Handler) error {
 		return registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: name, Description: description, InputSchema: json.RawMessage(schema)}, Handler: fn, Group: tools.GroupCore})

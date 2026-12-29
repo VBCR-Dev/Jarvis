@@ -19,8 +19,8 @@ func testFrameObservation(id, title string, pngBytes []byte) *computer.Observati
 		CapturedAtMillis: 1000,
 		TreeAtMillis:     900,
 		Complete:         true,
-		Window:           computer.Window{PID: 42, ID: 7, Title: title, ProcessIdentity: "bank", Foreground: true, Scale: 1},
-		Screenshot:       computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(pngBytes), Width: 100, Height: 80},
+		Surface:          computer.OSWindowSurface(computer.Window{PID: 42, ID: 7, Title: title, ProcessIdentity: "bank", Foreground: true, Scale: 1}),
+		Screenshot:       &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(pngBytes), Width: 100, Height: 80},
 	}
 }
 
@@ -239,8 +239,8 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Window.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
-			t.Fatalf("expected first duplicate frame, got title=%q", got.Window.Title)
+		if got.Surface.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
+			t.Fatalf("expected first duplicate frame, got title=%q", got.Surface.Title)
 		}
 	})
 
@@ -269,8 +269,8 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Window.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
-			t.Fatalf("expected first duplicate frame on cold scan, got title=%q", got.Window.Title)
+		if got.Surface.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
+			t.Fatalf("expected first duplicate frame on cold scan, got title=%q", got.Surface.Title)
 		}
 	})
 }
@@ -302,8 +302,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from missing file, got: %v", err)
 		}
-		if got.Window.Title != "recovered" {
-			t.Fatalf("got title %q, want recovered", got.Window.Title)
+		if got.Surface.Title != "recovered" {
+			t.Fatalf("got title %q, want recovered", got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-1"]
@@ -342,8 +342,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from corrupt file, got: %v", err)
 		}
-		if got.Window.Title != "good" {
-			t.Fatalf("got title %q, want good", got.Window.Title)
+		if got.Surface.Title != "good" {
+			t.Fatalf("got title %q, want good", got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-1"]
@@ -383,8 +383,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from mismatched observation ID, got: %v", err)
 		}
-		if got.ID != "obs-2" || got.Window.Title != "two" {
-			t.Fatalf("got (%q, %q), want (obs-2, two)", got.ID, got.Window.Title)
+		if got.ID != "obs-2" || got.Surface.Title != "two" {
+			t.Fatalf("got (%q, %q), want (obs-2, two)", got.ID, got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-2"]
