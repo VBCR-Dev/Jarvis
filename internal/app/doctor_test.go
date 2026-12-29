@@ -45,8 +45,8 @@ func TestFinalizeDiagnosticMacOSPermissionsAndOrder(t *testing.T) {
 	if got := checkByID(t, d.Checks, "binaries"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("binaries = %+v", got)
 	}
-	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn || got.Scope != DiagnosticScopeCore {
-		t.Fatalf("gusset not_linked must be warn/core, got %+v", got)
+	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusFail || got.Scope != DiagnosticScopeCore {
+		t.Fatalf("gusset not_linked on darwin must be fail/core, got %+v", got)
 	}
 	if got := checkByID(t, d.Checks, "broker_probe"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("broker_probe = %+v", got)
@@ -65,8 +65,8 @@ func TestFinalizeDiagnosticMacOSPermissionsAndOrder(t *testing.T) {
 	}
 }
 
-func TestFinalizeDiagnosticMacOSReadyWithNotLinkedGussetAndNoGemini(t *testing.T) {
-	d := finalizeDiagnostic(Diagnostic{
+func TestFinalizeDiagnosticNotLinkedGussetByPlatform(t *testing.T) {
+	darwinNotLinked := finalizeDiagnostic(Diagnostic{
 		Platform:         "darwin",
 		Architecture:     "arm64",
 		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
@@ -75,14 +75,61 @@ func TestFinalizeDiagnosticMacOSReadyWithNotLinkedGussetAndNoGemini(t *testing.T
 		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"macos","accessibility":{"state":"granted"},"screen_capture":{"state":"granted"}}`),
 		Qualification:    "not_tested",
 	})
+	if darwinNotLinked.Ready {
+		t.Fatalf("expected Ready=false on darwin when gusset is not_linked, got checks=%+v", darwinNotLinked.Checks)
+	}
+	if got := checkByID(t, darwinNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusFail {
+		t.Fatalf("darwin gusset = %+v, want fail", got)
+	}
 
-	if !d.Ready {
-		t.Fatalf("expected Ready=true when all core checks pass or warn, got checks=%+v", d.Checks)
+	linuxNotLinked := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: true,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if linuxNotLinked.Ready {
+		t.Fatalf("expected Ready=false on linux when gusset is not_linked, got checks=%+v", linuxNotLinked.Checks)
 	}
-	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn {
-		t.Fatalf("gusset = %+v, want warn", got)
+	if got := checkByID(t, linuxNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusFail {
+		t.Fatalf("linux gusset = %+v, want fail", got)
 	}
-	if got := checkByID(t, d.Checks, "gemini_credential"); got.Status != DiagnosticStatusWarn {
+
+	windowsNotLinked := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"state":"available"},"screen_capture":{"state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !windowsNotLinked.Ready {
+		t.Fatalf("expected Ready=true on windows when gusset is not_linked, got checks=%+v", windowsNotLinked.Checks)
+	}
+	if got := checkByID(t, windowsNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusWarn {
+		t.Fatalf("windows gusset = %+v, want warn", got)
+	}
+
+	darwinReadyNoGemini := finalizeDiagnostic(Diagnostic{
+		Platform:         "darwin",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"macos","accessibility":{"state":"granted"},"screen_capture":{"state":"granted"}}`),
+		Qualification:    "not_tested",
+	})
+	if !darwinReadyNoGemini.Ready {
+		t.Fatalf("expected Ready=true on darwin when gusset is ok and only discovery check warns, got checks=%+v", darwinReadyNoGemini.Checks)
+	}
+	if got := checkByID(t, darwinReadyNoGemini.Checks, "gusset"); got.Status != DiagnosticStatusPass {
+		t.Fatalf("darwin gusset = %+v, want pass", got)
+	}
+	if got := checkByID(t, darwinReadyNoGemini.Checks, "gemini_credential"); got.Status != DiagnosticStatusWarn {
 		t.Fatalf("gemini_credential = %+v, want warn", got)
 	}
 }

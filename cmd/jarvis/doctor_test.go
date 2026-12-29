@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 )
 
 func writeExecutableStub(t *testing.T, path, content string) {
@@ -71,6 +73,7 @@ func TestRunDoctorPassesWhenCoreChecksPassAndHonorsRequireGemini(t *testing.T) {
 	t.Cleanup(func() { os.Args = originalArgs })
 
 	// 1. Without --require-gemini, missing Gemini credential still exits 0 when core checks pass.
+	// On unlinked Unix builds (CGO_ENABLED=0), the core gusset check must fail readiness.
 	os.Args = []string{
 		"jarvis", "doctor",
 		"--root", dir,
@@ -79,6 +82,20 @@ func TestRunDoctorPassesWhenCoreChecksPassAndHonorsRequireGemini(t *testing.T) {
 		"--verifier", verifierPath,
 	}
 	raw, err := captureStdout(t, run)
+	if gussetcheck.Matcher() == nil && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		var exitErr *exitError
+		if !errors.As(err, &exitErr) || exitErr.code != exitFailed {
+			t.Fatalf("expected exitError(code=%d) on unlinked %s build, got err=%v out=%s", exitFailed, runtime.GOOS, err, string(raw))
+		}
+		var report doctorReport
+		if unmarshalErr := json.Unmarshal(raw, &report); unmarshalErr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", unmarshalErr, string(raw))
+		}
+		if report.Ready {
+			t.Fatalf("expected Ready=false on unlinked %s build, got checks=%+v", runtime.GOOS, report.Checks)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("expected doctor to succeed without --require-gemini, got err=%v out=%s", err, string(raw))
 	}

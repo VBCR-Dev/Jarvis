@@ -56,11 +56,18 @@ jobs:
           # The platform the project's native qualification was recorded on.
           - os: macos-latest
             advisory: false
+            engine_args: ""
           # Blocking gate alongside macOS: Linux desktop development libraries
           # are installed before `dev test` so Go, cgo, and desktop Rust builds
           # fail pull requests before merge.
           - os: ubuntu-latest
             advisory: false
+            engine_args: ""
+          # Windows remains cgo-off with the Go fnmatch fallback until upstream
+          # Gusset adds native Windows support.
+          - os: windows-latest
+            advisory: false
+            engine_args: " --engine=false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,10 +81,10 @@ jobs:
       # duration here is the first timing of this gate that is not mostly queue
       # wait. Use it to replace the job timeout above.
       - name: Test plan
-        run: go run ./cmd/dev test
+        run: go run ./cmd/dev test${{ matrix.engine_args }}
 
       - name: Build and bundle
-        run: go run ./cmd/dev build
+        run: go run ./cmd/dev build${{ matrix.engine_args }}
 
       - name: Prune and measure Rust cache
         if: success() && steps.build-env.outputs.rust-cache-hit != 'true'

@@ -103,13 +103,25 @@ func checkGusset(d Diagnostic) DiagnosticCheck {
 			Detail: "In-process policy engine self-test passed.",
 		}
 	case "not_linked":
-		return DiagnosticCheck{
-			ID:          "gusset",
-			Label:       "Policy engine (gusset)",
-			Scope:       DiagnosticScopeCore,
-			Status:      DiagnosticStatusWarn,
-			Detail:      "In-process policy engine is not linked in this cgo-off build.",
-			Remediation: "This is expected for standard cgo-off builds. Build with CGO_ENABLED=1 and libgusset to enable the in-process engine.",
+		switch normalizedPlatform(d.Platform) {
+		case "linux", "darwin":
+			return DiagnosticCheck{
+				ID:          "gusset",
+				Label:       "Policy engine (gusset)",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusFail,
+				Detail:      "In-process policy engine is not linked in this Unix build.",
+				Remediation: "Rebuild with CGO_ENABLED=1 and libgusset (`go run ./cmd/dev build`) so Unix policy gates execute on the linked Gusset engine.",
+			}
+		default:
+			return DiagnosticCheck{
+				ID:          "gusset",
+				Label:       "Policy engine (gusset)",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusWarn,
+				Detail:      "In-process policy engine is not linked in this cgo-off build.",
+				Remediation: "This is expected on Windows where Gusset is not yet supported; policy gates use the Go fnmatch fallback.",
+			}
 		}
 	default:
 		detail := d.Gusset
