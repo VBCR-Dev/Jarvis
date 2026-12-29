@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,36 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
+
+// trialTimings records monotonic millisecond phase durations for one trial.
+// All fields are additive so schema v3 qualification parsers decode unchanged.
+type trialTimings struct {
+	StartupMillis                int64 `json:"startup_ms"`
+	WorkflowMillis               int64 `json:"workflow_ms"`
+	ObservationMillis            int64 `json:"observation_ms"`
+	ResolutionMillis             int64 `json:"resolution_ms"`
+	DispatchMillis               int64 `json:"dispatch_ms"`
+	DevCouncilVerificationMillis int64 `json:"devcouncil_verification_ms"`
+	OracleMillis                 int64 `json:"oracle_ms"`
+	VerificationMillis           int64 `json:"verification_ms"`
+	TeardownMillis               int64 `json:"teardown_ms"`
+}
+
+type latencyPercentiles struct {
+	P50Millis int64 `json:"p50_ms"`
+	P95Millis int64 `json:"p95_ms"`
+	P99Millis int64 `json:"p99_ms"`
+}
+
+type phasePercentiles struct {
+	Total        latencyPercentiles `json:"total"`
+	Startup      latencyPercentiles `json:"startup"`
+	Observation  latencyPercentiles `json:"observation"`
+	Resolution   latencyPercentiles `json:"resolution"`
+	Dispatch     latencyPercentiles `json:"dispatch"`
+	Verification latencyPercentiles `json:"verification"`
+	Teardown     latencyPercentiles `json:"teardown"`
+}
 
 type result struct {
 	RunID                    string         `json:"run_id"`
@@ -30,6 +61,7 @@ type result struct {
 	Verdict                  string         `json:"verdict"`
 	Outcome                  string         `json:"outcome"`
 	LatencyMillis            int64          `json:"latency_millis"`
+	Timings                  *trialTimings  `json:"timings,omitempty"`
 	ObservationRetries       int            `json:"observation_retries"`
 	InputRetries             int            `json:"input_retries"`
 	Error                    string         `json:"error,omitempty"`
@@ -76,6 +108,7 @@ type report struct {
 	Interactive            bool                     `json:"interactive"`
 	ExpectedBehaviorPasses int                      `json:"expected_behavior_passes"`
 	CampaignPassed         bool                     `json:"campaign_passed"`
+	LatencyPercentiles     *phasePercentiles        `json:"latency_percentiles,omitempty"`
 	Provenance             provenance               `json:"provenance"`
 }
 
@@ -139,7 +172,10 @@ func run() (returnErr error) {
 			return err
 		}
 	}
-	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
+	// SchemaVersion 4 is strictly additive over SchemaVersion 3: per-trial
+	// timings and report-level latency_percentiles are optional (omitempty) so
+	// existing v3 qualification parsers continue to read reports unchanged.
+	r := report{SchemaVersion: 4, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
 	if *pid != 0 {
 		r.Mode = "same_process"
 	}
@@ -179,6 +215,7 @@ func run() (returnErr error) {
 			var view app.RunView
 			if err != nil {
 				item.Error = err.Error()
+				item.Timings = &trialTimings{StartupMillis: time.Since(start).Milliseconds()}
 			} else {
 				runCtx, cancel := context.WithTimeout(ctx, *timeout)
 				var waitErr error
@@ -209,7 +246,9 @@ func run() (returnErr error) {
 					statePath = filepath.Join(a.Root(), ".local", "bank", item.RunID, "state.json")
 				}
 				expected := expectation(*scenario, len(approvals.Granted) > 0 && !approvals.Denied)
+				oracleStart := time.Now()
 				oracleErr, taskOracleErr := scenarioOracles(statePath, tenant, *scenario, len(approvals.Granted) > 0 && !approvals.Denied)
+				oracleMS := time.Since(oracleStart).Milliseconds()
 				if oracleErr == nil {
 					item.Oracle = expected.description()
 					item.OracleVerified = true
@@ -221,6 +260,21 @@ func run() (returnErr error) {
 				}
 				item.Outcome = classify(view, item.Verdict, item.Error, taskOracleErr)
 				item.ExpectedBehaviorVerified = expectedBehavior(*scenario, view, &item, oracleErr, taskOracleErr)
+				t := &trialTimings{
+					OracleMillis:       oracleMS,
+					VerificationMillis: oracleMS,
+				}
+				if view.Timings != nil {
+					t.StartupMillis = view.Timings.StartupMillis
+					t.WorkflowMillis = view.Timings.WorkflowMillis
+					t.ObservationMillis = view.Timings.ObservationMillis
+					t.ResolutionMillis = view.Timings.ResolutionMillis
+					t.DispatchMillis = view.Timings.DispatchMillis
+					t.DevCouncilVerificationMillis = view.Timings.VerificationMillis
+					t.VerificationMillis = view.Timings.VerificationMillis + oracleMS
+					t.TeardownMillis = view.Timings.TeardownMillis
+				}
+				item.Timings = t
 			}
 			item.LatencyMillis = time.Since(start).Milliseconds()
 			r.Results = append(r.Results, item)
@@ -415,6 +469,60 @@ func summarize(r *report) {
 	r.Qualified = r.MatrixComplete && r.RequestedPerTenant >= 20 && len(r.Tenants) == 2 && r.Mode == "fresh_process" && r.Scenario == "balance" && r.Failed == 0 && r.Blocked == 0
 	r.OneSided95LowerBound = lowerBound(r.Passed, len(r.Results))
 	r.CampaignPassed = valid && len(r.Results) == len(r.Tenants)*r.RequestedPerTenant && r.ExpectedBehaviorPasses == len(r.Results)
+	r.LatencyPercentiles = summarizeLatencyPercentiles(r.Results)
+}
+
+func summarizeLatencyPercentiles(results []result) *phasePercentiles {
+	var total, startup, observation, resolution, dispatch, verification, teardown []int64
+	for _, item := range results {
+		if !item.Attempted {
+			continue
+		}
+		total = append(total, item.LatencyMillis)
+		if item.Timings != nil {
+			startup = append(startup, item.Timings.StartupMillis)
+			observation = append(observation, item.Timings.ObservationMillis)
+			resolution = append(resolution, item.Timings.ResolutionMillis)
+			dispatch = append(dispatch, item.Timings.DispatchMillis)
+			verification = append(verification, item.Timings.VerificationMillis)
+			teardown = append(teardown, item.Timings.TeardownMillis)
+		}
+	}
+	if len(total) == 0 {
+		return nil
+	}
+	return &phasePercentiles{
+		Total:        computePercentiles(total),
+		Startup:      computePercentiles(startup),
+		Observation:  computePercentiles(observation),
+		Resolution:   computePercentiles(resolution),
+		Dispatch:     computePercentiles(dispatch),
+		Verification: computePercentiles(verification),
+		Teardown:     computePercentiles(teardown),
+	}
+}
+
+func computePercentiles(values []int64) latencyPercentiles {
+	if len(values) == 0 {
+		return latencyPercentiles{}
+	}
+	sorted := append([]int64(nil), values...)
+	slices.Sort(sorted)
+	rank := func(p int) int64 {
+		idx := int(math.Ceil(float64(p)/100.0*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return sorted[idx]
+	}
+	return latencyPercentiles{
+		P50Millis: rank(50),
+		P95Millis: rank(95),
+		P99Millis: rank(99),
+	}
 }
 func reserveReport(path string, r report) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

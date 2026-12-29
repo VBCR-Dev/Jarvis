@@ -331,15 +331,151 @@ type traceEvent struct {
 	Category  string `json:"cat"`
 	Phase     string `json:"ph"`
 	Timestamp int64  `json:"ts"`
+	Duration  int64  `json:"dur,omitempty"`
 	PID       int    `json:"pid"`
 	TID       int    `json:"tid"`
-	Scope     string `json:"s"`
+	Scope     string `json:"s,omitempty"`
 }
 
 func traceEvents(result computer.RunResult) []traceEvent {
-	out := make([]traceEvent, 0, len(result.Events))
+	return traceEventsWithOffset(result, 0)
+}
+
+func traceEventsWithRunTimings(result computer.RunResult, timings *RunTimings) []traceEvent {
+	if timings == nil {
+		return traceEvents(result)
+	}
+	out := make([]traceEvent, 0, len(result.Events)*4+4)
+	var cursor int64
+	appendHarness := func(name string, ms int64) {
+		if ms <= 0 {
+			return
+		}
+		dur := ms * 1000
+		out = append(out, traceEvent{
+			Name:      name,
+			Category:  "harness",
+			Phase:     "X",
+			Timestamp: cursor,
+			Duration:  dur,
+			PID:       1,
+			TID:       0,
+		})
+		cursor += dur
+	}
+	appendHarness("startup", timings.StartupMillis)
+	workflowOffset := cursor
+	appendHarness("workflow", timings.WorkflowMillis)
+	appendHarness("verification", timings.VerificationMillis)
+	appendHarness("teardown", timings.TeardownMillis)
+	out = append(out, traceEventsWithOffset(result, workflowOffset)...)
+	return out
+}
+
+func traceEventsWithOffset(result computer.RunResult, offsetUS int64) []traceEvent {
+	out := make([]traceEvent, 0, len(result.Events)*4)
 	for _, e := range result.Events {
-		out = append(out, traceEvent{Name: e.Kind, Category: "workflow", Phase: "i", Timestamp: e.ElapsedMillis * 1000, PID: 1, TID: 1, Scope: "t"})
+		endUS := offsetUS + e.ElapsedMillis*1000
+		out = append(out, traceEvent{
+			Name:      e.Kind,
+			Category:  "workflow",
+			Phase:     "i",
+			Timestamp: endUS,
+			PID:       1,
+			TID:       1,
+			Scope:     "t",
+		})
+		if e.Timings == nil {
+			continue
+		}
+		t := e.Timings
+		appendSpan := func(name, category string, tid int, startUS, durUS int64) {
+			if durUS <= 0 {
+				return
+			}
+			if startUS < 0 {
+				startUS = 0
+			}
+			out = append(out, traceEvent{
+				Name:      name,
+				Category:  category,
+				Phase:     "X",
+				Timestamp: startUS,
+				Duration:  durUS,
+				PID:       1,
+				TID:       tid,
+			})
+		}
+		switch e.Kind {
+		case "observed", "observe_failed":
+			var resolveUS, sanitizeUS, observeUS int64
+			if t.ResolveMillis != nil {
+				resolveUS = int64(*t.ResolveMillis) * 1000
+			}
+			if t.SanitizeFrameMillis != nil {
+				sanitizeUS = int64(*t.SanitizeFrameMillis) * 1000
+			}
+			if t.ObserveMillis != nil {
+				observeUS = int64(*t.ObserveMillis) * 1000
+			} else {
+				for _, sub := range []*uint64{t.WorkerSpawnMillis, t.TreeWalk1Millis, t.SettlePauseMillis, t.ScreenshotCaptureMillis, t.TreeWalk2Millis} {
+					if sub != nil {
+						observeUS += int64(*sub) * 1000
+					}
+				}
+			}
+			cursor := endUS - resolveUS - sanitizeUS - observeUS
+			if cursor < 0 {
+				cursor = 0
+			}
+			obsStart := cursor
+			appendSpan("observation", "phase", 1, obsStart, observeUS)
+			cursor += observeUS
+			appendSpan("sanitize_frame", "phase", 1, cursor, sanitizeUS)
+			cursor += sanitizeUS
+			appendSpan("resolution", "phase", 1, cursor, resolveUS)
+
+			subCursor := obsStart
+			for _, sub := range []struct {
+				name string
+				ms   *uint64
+			}{
+				{"worker_spawn", t.WorkerSpawnMillis},
+				{"tree_walk_1", t.TreeWalk1Millis},
+				{"settle_pause", t.SettlePauseMillis},
+				{"screenshot_capture", t.ScreenshotCaptureMillis},
+				{"tree_walk_2", t.TreeWalk2Millis},
+			} {
+				if sub.ms == nil || *sub.ms == 0 {
+					continue
+				}
+				dur := int64(*sub.ms) * 1000
+				appendSpan(sub.name, "native", 2, subCursor, dur)
+				subCursor += dur
+			}
+		case "receipt":
+			var spawnUS, dispatchUS int64
+			if t.WorkerSpawnMillis != nil {
+				spawnUS = int64(*t.WorkerSpawnMillis) * 1000
+			}
+			if t.DispatchMillis != nil {
+				dispatchUS = int64(*t.DispatchMillis) * 1000
+			}
+			totalUS := spawnUS + dispatchUS
+			startUS := endUS - totalUS
+			if startUS < 0 {
+				startUS = 0
+			}
+			appendSpan("dispatch", "phase", 1, startUS, totalUS)
+			subCursor := startUS
+			if spawnUS > 0 {
+				appendSpan("worker_spawn", "native", 2, subCursor, spawnUS)
+				subCursor += spawnUS
+			}
+			if dispatchUS > 0 {
+				appendSpan("native_dispatch", "native", 2, subCursor, dispatchUS)
+			}
+		}
 	}
 	return out
 }

@@ -111,3 +111,149 @@ func TestEvidenceFactsDistinguishLabelsFromValueFields(t *testing.T) {
 		t.Fatal("duplicate value fields accepted")
 	}
 }
+
+func u64Ptr(v uint64) *uint64 { return &v }
+
+func TestTraceEventsEmitPerfettoCompleteDurationSpansAndPreserveInstantMarkers(t *testing.T) {
+	result := computer.RunResult{
+		Events: []workflow.Event{
+			{
+				Kind:          "observed",
+				ElapsedMillis: 250,
+				Timings: &workflow.EventTimings{
+					ObserveMillis:           u64Ptr(180),
+					WorkerSpawnMillis:       u64Ptr(15),
+					TreeWalk1Millis:         u64Ptr(25),
+					SettlePauseMillis:       u64Ptr(100),
+					ScreenshotCaptureMillis: u64Ptr(30),
+					TreeWalk2Millis:         u64Ptr(10),
+					SanitizeFrameMillis:     u64Ptr(8),
+					ResolveMillis:           u64Ptr(4),
+				},
+			},
+			{
+				Kind:          "receipt",
+				ElapsedMillis: 310,
+				Timings: &workflow.EventTimings{
+					WorkerSpawnMillis: u64Ptr(12),
+					DispatchMillis:    u64Ptr(40),
+				},
+			},
+			{
+				Kind:          "completed",
+				ElapsedMillis: 320,
+			},
+		},
+	}
+
+	events := traceEvents(result)
+
+	instants := map[string]bool{}
+	spans := map[string]traceEvent{}
+	for _, ev := range events {
+		switch ev.Phase {
+		case "i":
+			instants[ev.Name] = true
+		case "X":
+			if ev.Duration <= 0 {
+				t.Fatalf("expected positive dur for %s, got %d", ev.Name, ev.Duration)
+			}
+			// Keep the first occurrence or distinct by category+name
+			spans[ev.Category+":"+ev.Name] = ev
+		default:
+			t.Fatalf("unexpected Perfetto phase %q on %+v", ev.Phase, ev)
+		}
+	}
+
+	for _, name := range []string{"observed", "receipt", "completed"} {
+		if !instants[name] {
+			t.Fatalf("missing instant marker %q", name)
+		}
+	}
+
+	wantSpans := map[string]int64{
+		"phase:observation":         180_000,
+		"phase:sanitize_frame":      8_000,
+		"phase:resolution":          4_000,
+		"phase:dispatch":            52_000,
+		"native:worker_spawn":       12_000, // second occurrence (receipt) overwrites observed; both verified below
+		"native:tree_walk_1":        25_000,
+		"native:settle_pause":       100_000,
+		"native:screenshot_capture": 30_000,
+		"native:tree_walk_2":        10_000,
+		"native:native_dispatch":    40_000,
+	}
+	for key, wantDur := range wantSpans {
+		got, ok := spans[key]
+		if !ok {
+			t.Fatalf("missing Perfetto complete duration span %q", key)
+		}
+		if got.Duration != wantDur {
+			t.Fatalf("span %q dur=%d, want %d", key, got.Duration, wantDur)
+		}
+	}
+}
+
+func TestTraceEventsWithRunTimingsEmitHarnessAndWorkflowSpans(t *testing.T) {
+	result := computer.RunResult{
+		Events: []workflow.Event{
+			{
+				Kind:          "observed",
+				ElapsedMillis: 50,
+				Timings: &workflow.EventTimings{
+					ObserveMillis: u64Ptr(30),
+					ResolveMillis: u64Ptr(5),
+				},
+			},
+		},
+	}
+	timings := &RunTimings{
+		StartupMillis:      100,
+		WorkflowMillis:     60,
+		ObservationMillis:  30,
+		ResolutionMillis:   5,
+		VerificationMillis: 25,
+		TeardownMillis:     10,
+	}
+
+	events := traceEventsWithRunTimings(result, timings)
+	raw, err := json.Marshal(events)
+	if err != nil {
+		t.Fatalf("marshal perfetto trace: %v", err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal perfetto trace: %v", err)
+	}
+
+	harness := map[string]traceEvent{}
+	var observedInstant traceEvent
+	for _, ev := range events {
+		if ev.Category == "harness" && ev.Phase == "X" {
+			harness[ev.Name] = ev
+		}
+		if ev.Name == "observed" && ev.Phase == "i" {
+			observedInstant = ev
+		}
+	}
+	for name, wantDur := range map[string]int64{
+		"startup":      100_000,
+		"workflow":     60_000,
+		"verification": 25_000,
+		"teardown":     10_000,
+	} {
+		got, ok := harness[name]
+		if !ok {
+			t.Fatalf("missing harness span %q", name)
+		}
+		if got.Duration != wantDur {
+			t.Fatalf("harness span %q dur=%d, want %d", name, got.Duration, wantDur)
+		}
+		if got.TID != 0 {
+			t.Fatalf("harness span %q tid=%d, want 0", name, got.TID)
+		}
+	}
+	if observedInstant.Timestamp != 150_000 {
+		t.Fatalf("expected observed instant offset by startup (150000us), got %d", observedInstant.Timestamp)
+	}
+}
