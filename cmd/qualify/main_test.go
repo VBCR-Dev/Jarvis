@@ -81,6 +81,11 @@ func TestValidateOptionsRejectsAmbiguousAttachmentAndDuplicateTenants(t *testing
 	if _, err := validateOptions(20, "north", "balance", 123, "state.json", time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	for _, scenario := range []string{"session-expired", "visual-click", "crash-after-commit", "uncertain-delivery"} {
+		if _, err := validateOptions(1, "north", scenario, 0, "", time.Minute); err != nil {
+			t.Fatalf("scenario %q was rejected: %v", scenario, err)
+		}
+	}
 }
 func TestUnexaminedOracleAndStatusCannotPass(t *testing.T) {
 	v := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Completed}}

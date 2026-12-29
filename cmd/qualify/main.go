@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -118,10 +119,13 @@ func run() (returnErr error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	var human approver
+	var human *terminalApprover
 	if *interactive && *scenario != "denial" {
 		human, err = newTerminalApprover(ctx, os.Stdin, os.Stderr)
 		if err != nil {
+			return err
+		}
+		if err = human.confirmBridgeEnable(ctx); err != nil {
 			return err
 		}
 	}
@@ -134,6 +138,19 @@ func run() (returnErr error) {
 		return err
 	}
 	defer a.Close()
+	var bridge *qualifybridge.Server
+	if human != nil {
+		bridge, err = qualifybridge.New(a, qualifybridge.Options{})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelClose()
+			_ = bridge.Close(closeCtx)
+		}()
+		fmt.Fprintf(os.Stderr, "Qualification workbench bridge listening on %s\nOne-time campaign token: %s\nOpen %s/#token=%s in your local browser to inspect masked observations, visual click targets, and takeover controls.\n", bridge.URL(), bridge.Token(), bridge.URL(), bridge.Token())
+	}
 	for _, tenant := range tenantNames {
 		if err = a.RequireDesktopProfile(tenant); err != nil {
 			return err
@@ -164,12 +181,11 @@ func run() (returnErr error) {
 				r.Results = append(r.Results, item)
 				continue
 			}
-			req := app.StartRequest{CapabilityPath: "examples/balance.json", ContractPath: "scenarios/balance-m1001.contract.json", Tenant: tenant, PID: uint32(*pid), Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}, Fault: "none"}
+			capPath, contractPath := scenarioArtifacts(*scenario)
+			req := app.StartRequest{CapabilityPath: capPath, ContractPath: contractPath, Tenant: tenant, PID: uint32(*pid), Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}, Fault: "none"}
 			if *scenario != "balance" {
-				req.CapabilityPath = "examples/create-subaccount.json"
-				req.ContractPath = "scenarios/subaccount.contract.json"
 				req.Inputs["subaccount_name"] = workflow.Value{Type: "string", Text: "Qualification"}
-				if *scenario != "denial" && *scenario != "creation" {
+				if *scenario != "denial" && *scenario != "creation" && *scenario != "visual-click" {
 					req.Fault = *scenario
 				}
 			}
@@ -183,7 +199,15 @@ func run() (returnErr error) {
 				runCtx, cancel := context.WithTimeout(ctx, *timeout)
 				var waitErr error
 				var approvals trialApprovals
-				view, approvals, waitErr = waitTrialWithApproval(runCtx, a, item.RunID, human, expectedForm{tenant, "M-1001", "Qualification"})
+				expectedInput := expectedForm{Tenant: tenant, MemberID: "M-1001", SubaccountName: "Qualification"}
+				if bridge != nil {
+					bridge.SetTrial(item.RunID, expectedInput)
+				}
+				var termApprover approver
+				if human != nil {
+					termApprover = human
+				}
+				view, approvals, waitErr = waitTrialWithBridge(runCtx, a, item.RunID, termApprover, bridge, expectedInput)
 				item.ApprovalDenied = approvals.Denied
 				item.ApprovedActionIDs = approvals.Granted
 				cancel()
@@ -262,7 +286,7 @@ func validateOptions(count int, tenants, scenario string, pid uint, oracleState 
 		seen[name] = true
 	}
 	switch scenario {
-	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit":
+	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "session-expired", "visual-click", "uncertain-delivery":
 	default:
 		return nil, errors.New("unknown scenario")
 	}
@@ -339,6 +363,10 @@ func faultReached(scenario string, records []computer.Record, denied bool) bool 
 			}
 		case "commit-noop":
 			if !denied && status == "Creation did not complete" {
+				return true
+			}
+		case "session-expired":
+			if names["Passcode"] > 0 && names["Continue"] > 0 {
 				return true
 			}
 		}

@@ -128,15 +128,88 @@ func parseActSpec(spec string) (kind, name string, text *string, err error) {
 	rest := strings.TrimSpace(parts[1])
 	switch kind {
 	case "press", "click":
+		if strings.HasPrefix(rest, `"`) || strings.HasPrefix(rest, `'`) {
+			parsed, trailing, err := parseQuotedToken(rest)
+			if err != nil {
+				return "", "", nil, err
+			}
+			if strings.TrimSpace(trailing) != "" {
+				return "", "", nil, fmt.Errorf("%s accepts only a control name", kind)
+			}
+			if parsed == "" {
+				return "", "", nil, errors.New("control name must not be empty")
+			}
+			return kind, parsed, nil, nil
+		}
 		return kind, rest, nil, nil
 	case "set_value", "type_text":
-		nameAndValue := strings.SplitN(rest, " ", 2)
-		if len(nameAndValue) != 2 || strings.TrimSpace(nameAndValue[1]) == "" {
+		var ctrlName, valueRaw string
+		if strings.HasPrefix(rest, `"`) || strings.HasPrefix(rest, `'`) {
+			parsed, trailing, err := parseQuotedToken(rest)
+			if err != nil {
+				return "", "", nil, err
+			}
+			if parsed == "" {
+				return "", "", nil, errors.New("control name must not be empty")
+			}
+			if trailing == "" || (trailing[0] != ' ' && trailing[0] != '\t') {
+				return "", "", nil, errors.New("set_value requires whitespace between control name and text")
+			}
+			ctrlName = parsed
+			valueRaw = strings.TrimSpace(trailing)
+		} else {
+			nameAndValue := strings.SplitN(rest, " ", 2)
+			if len(nameAndValue) != 2 || strings.TrimSpace(nameAndValue[1]) == "" {
+				return "", "", nil, errors.New("set_value requires control name and text, e.g. set_value Passcode BRANCH-7741")
+			}
+			ctrlName = strings.TrimSpace(nameAndValue[0])
+			valueRaw = strings.TrimSpace(nameAndValue[1])
+		}
+		if valueRaw == "" {
 			return "", "", nil, errors.New("set_value requires control name and text, e.g. set_value Passcode BRANCH-7741")
 		}
-		value := strings.TrimSpace(nameAndValue[1])
-		return kind, strings.TrimSpace(nameAndValue[0]), &value, nil
+		value := valueRaw
+		if strings.HasPrefix(valueRaw, `"`) || strings.HasPrefix(valueRaw, `'`) {
+			parsedVal, trailing, err := parseQuotedToken(valueRaw)
+			if err != nil {
+				return "", "", nil, err
+			}
+			if strings.TrimSpace(trailing) != "" {
+				return "", "", nil, errors.New("unexpected trailing text after quoted value")
+			}
+			if parsedVal == "" {
+				return "", "", nil, errors.New("set_value text must not be empty")
+			}
+			value = parsedVal
+		}
+		return kind, ctrlName, &value, nil
 	default:
 		return "", "", nil, fmt.Errorf("unsupported act kind %q", kind)
 	}
+}
+
+func parseQuotedToken(s string) (token, rest string, err error) {
+	if len(s) == 0 || (s[0] != '"' && s[0] != '\'') {
+		return "", s, errors.New("expected quoted token")
+	}
+	quote := s[0]
+	var b strings.Builder
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if quote == '"' && c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == quote {
+			return b.String(), s[i+1:], nil
+		}
+		b.WriteByte(c)
+	}
+	return "", "", errors.New("unterminated quote in act spec")
 }

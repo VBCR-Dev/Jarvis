@@ -506,7 +506,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 		return "", errors.New("tenant must be north or south")
 	}
 	switch req.Fault {
-	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
+	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "uncertain-delivery", "permission-denied", "session-expired":
 	default:
 		return "", errors.New("unsupported bank fault")
 	}

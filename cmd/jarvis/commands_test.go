@@ -55,7 +55,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"catalog promote": {"root", "id", "revision", "approval-token", "approvers"},
 		"catalog history": {"root", "id"},
 		"codegen":         {"root", "capability", "out"},
-		"serve":           {"root", "broker", "verifier", "bank"},
+		"serve":           {"root", "broker", "verifier", "bank", "qualify-bridge"},
 		"gusset-check":    nil,
 		"ops":             {"root", "timeout", "yolo"},
 		"call":            {"root", "timeout", "yolo", "params"},
