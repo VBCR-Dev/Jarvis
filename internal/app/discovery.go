@@ -250,6 +250,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	steps := []workflow.Step{}
 	published := false
 	actions := 0
+	sentModelImage := false
 	capture := func(ctx context.Context) (computer.Observation, error) {
 		var last error
 		for attempt := 0; attempt < 3; attempt++ {
@@ -257,12 +258,16 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			raw, err := client.Observe(c, s)
 			cancel()
 			if err == nil {
+				if latest, ok := client.LatestObservation(s.ID); ok && latest.ID == raw.ID {
+					raw = latest
+				}
 				sanitized, err := computer.Sanitize(raw, privacy)
 				if err != nil {
 					return computer.Observation{}, err
 				}
 				e.mu.Lock()
 				e.view.Observation = &sanitized
+				updateDiscoveryObservationTelemetry(e.view.DiscoveryProgress, sanitized)
 				e.mu.Unlock()
 				if err = record(computer.Record{Kind: "observation", Stage: "discovery_capture", Epoch: s.Epoch, Actor: "discovery", Observation: &sanitized}); err != nil {
 					return computer.Observation{}, err
@@ -279,16 +284,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		return computer.Observation{}, last
 	}
 	observedResult := func(o computer.Observation) tools.Result {
-		png, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		o.Screenshot.Base64 = ""
-		raw, err := json.Marshal(o)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: png}}}
+		return discoveryObservedResult(o, &sentModelImage)
 	}
 	register := func(name, description, schema string, fn tools.Handler) error {
 		return registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: name, Description: description, InputSchema: json.RawMessage(schema)}, Handler: fn, Group: tools.GroupCore})
@@ -633,3 +629,42 @@ func stopDiscoveryAfterStep(cancel context.CancelFunc, result computer.RunResult
 	return errors.Join(runErr, fmt.Errorf("discovery stopped after executed step ended %s: %s", result.State.Phase, result.State.Reason))
 }
 func encodeImage(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+func updateDiscoveryObservationTelemetry(p *DiscoveryProgress, o computer.Observation) {
+	if p == nil {
+		return
+	}
+	if o.VerifiedAtMillis > 0 {
+		p.LastVerifiedAtMS = o.VerifiedAtMillis
+	} else if o.CapturedAtMillis > 0 {
+		p.LastVerifiedAtMS = o.CapturedAtMillis
+	}
+	if o.ChangedRect != nil {
+		p.LastChangedRect = append([]uint32(nil), (*o.ChangedRect)...)
+	}
+}
+
+func discoveryObservedResult(o computer.Observation, sentImage *bool) tools.Result {
+	skipImage := sentImage != nil && *sentImage && o.ChangedRect != nil && len(*o.ChangedRect) == 0 && !o.Heartbeat
+	if skipImage {
+		o.Screenshot.Base64 = ""
+		raw, err := json.Marshal(o)
+		if err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}
+		}
+		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}}}
+	}
+	pngBytes, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
+	if err != nil {
+		return tools.Result{Text: err.Error(), IsError: true}
+	}
+	o.Screenshot.Base64 = ""
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return tools.Result{Text: err.Error(), IsError: true}
+	}
+	if sentImage != nil {
+		*sentImage = true
+	}
+	return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: pngBytes}}}
+}

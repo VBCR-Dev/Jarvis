@@ -205,16 +205,18 @@ type DiscoveryBudgetSummary struct {
 // DiscoveryProgress reports live telemetry for an active or completed discovery run.
 // Every field is an exported value type so ownedCopy copies RunView with no hidden references.
 type DiscoveryProgress struct {
-	ModelSteps     int                    `json:"model_steps"`
-	MaxModelSteps  int                    `json:"max_model_steps"`
-	DesktopActions int                    `json:"desktop_actions"`
-	MaxActions     int                    `json:"max_actions"`
-	ActiveTool     string                 `json:"active_tool,omitempty"`
-	LastTool       string                 `json:"last_tool,omitempty"`
-	LastToolStatus string                 `json:"last_tool_status,omitempty"`
-	Usage          DiscoveryUsage         `json:"usage"`
-	ElapsedMS      int64                  `json:"elapsed_ms"`
-	Budget         DiscoveryBudgetSummary `json:"budget"`
+	ModelSteps       int                    `json:"model_steps"`
+	MaxModelSteps    int                    `json:"max_model_steps"`
+	DesktopActions   int                    `json:"desktop_actions"`
+	MaxActions       int                    `json:"max_actions"`
+	ActiveTool       string                 `json:"active_tool,omitempty"`
+	LastTool         string                 `json:"last_tool,omitempty"`
+	LastToolStatus   string                 `json:"last_tool_status,omitempty"`
+	Usage            DiscoveryUsage         `json:"usage"`
+	ElapsedMS        int64                  `json:"elapsed_ms"`
+	Budget           DiscoveryBudgetSummary `json:"budget"`
+	LastVerifiedAtMS uint64                 `json:"last_verified_at_ms,omitempty"`
+	LastChangedRect  []uint32               `json:"last_changed_rect,omitempty"`
 }
 type runEntry struct {
 	mu        sync.Mutex
