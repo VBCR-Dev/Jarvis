@@ -79,9 +79,6 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if timeout == 0 {
 		timeout = defaultDiscoveryTimeout
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
-	}
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
 	}
@@ -103,6 +100,10 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
+		return "", err
+	}
+	adapter := a.adapterFor(binding.Profile.Application)
+	if err = adapter.ValidateDiscoveryOptions(req, binding); err != nil {
 		return "", err
 	}
 	if _, err = sensitiveInputs(binding.Profile, req.Inputs); err != nil {
@@ -179,11 +180,24 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	adapter := a.adapterFor(binding.Profile.Application)
+	if err := writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
+		failure = err
+		return
+	}
+	if err := writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
+		failure = err
+		return
+	}
+	if err := writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
+		failure = err
+		return
+	}
+	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
 		RunID:           e.view.RunID,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
-		BankDirName:     e.view.RunID,
+		StateDirName:    e.view.RunID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		ExpectedTitle:   binding.Profile.WindowTitle,
 		OnAdmission: func(admission computer.AttachmentReadiness) {
@@ -199,14 +213,14 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	defer bs.close(&failure, nil)
-	client, s := bs.client, bs.session
+	defer ts.Close(&failure, nil)
+	client, s := ts.Client(), ts.Session()
 	e.mu.Lock()
 	e.session = s
 	e.mu.Unlock()
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
-	privacy := bankPrivacy(binding.Policy, req.Inputs)
+	privacy := adapter.PrivacyPolicy(binding, req.Inputs)
 	privacy.PID = s.Window.PID
 	privacy.WindowID = s.Window.ID
 	e.mu.Lock()

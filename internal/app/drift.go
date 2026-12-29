@@ -27,6 +27,11 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if err != nil {
 		return nil, binding, err
 	}
+	adapter := a.adapterFor(binding.Profile.Application)
+	return a.compileForBinding(path, binding, adapter)
+}
+
+func (a *App) compileForBinding(path string, binding tenantBinding, adapter TargetAdapter) (*workflow.Program, tenantBinding, error) {
 	raw, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes)
 	if err != nil {
 		return nil, binding, err
@@ -52,12 +57,8 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if p.Capability().Application != binding.Profile.Application {
 		return nil, binding, fmt.Errorf("capability application %q is not admitted by profile %q", p.Capability().Application, binding.Profile.Application)
 	}
-	// Window, editable-field, and confirm-creation rules belong to the bank.
-	// Another application's profile does not inherit them.
-	if binding.Profile.Application == BankApplication {
-		if err = validateBankProgram(p, binding.Profile, binding.Policy); err != nil {
-			return nil, binding, err
-		}
+	if err = adapter.ValidateProgram(p, binding); err != nil {
+		return nil, binding, err
 	}
 	return p, binding, nil
 }
@@ -100,11 +101,12 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	adapter := a.adapterFor(binding.Profile.Application)
+	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
 		RunID:           runID,
 		Tenant:          tenant,
 		PID:             pid,
-		BankDirName:     "drift-" + runID,
+		StateDirName:    "drift-" + runID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		ExpectedTitle:   binding.Profile.WindowTitle,
 		MismatchError: func(actualTitle string) error {
@@ -115,8 +117,8 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	defer bs.close(nil, nil)
-	client, session := bs.client, bs.session
+	defer ts.Close(nil, nil)
+	client, session := ts.Client(), ts.Session()
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one
@@ -143,5 +145,9 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs), nil
+	windowTitle := session.Window.Title
+	if windowTitle == "" {
+		windowTitle = binding.Profile.WindowTitle
+	}
+	return BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs), nil
 }

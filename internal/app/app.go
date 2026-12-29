@@ -44,6 +44,8 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	adapters       map[string]TargetAdapter
+	defaultAdapter TargetAdapter
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -263,7 +265,19 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{
+		cfg:         cfg,
+		ctx:         ctx,
+		cancel:      cancel,
+		runs:        map[string]*runEntry{},
+		credentials: credentials.NewResolver(),
+		adapters: map[string]TargetAdapter{
+			BankApplication:        &BankAdapter{},
+			VaniDesktopApplication: &VaniDesktopAdapter{},
+			InputsApplication:      &VaniDesktopAdapter{DesktopAdapter: DesktopAdapter{AppName: InputsApplication}},
+		},
+		defaultAdapter: &DesktopAdapter{},
+	}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -502,23 +516,15 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	binding, err := a.profile(req.Tenant)
+	if err != nil {
+		return "", err
 	}
-	switch req.Fault {
-	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
-	default:
-		return "", errors.New("unsupported bank fault")
+	adapter := a.adapterFor(binding.Profile.Application)
+	if err = adapter.ValidateStartOptions(req, binding); err != nil {
+		return "", err
 	}
-	switch req.Variant {
-	case "", "none", "renamed-controls":
-	default:
-		return "", errors.New("unsupported bank variant")
-	}
-	if req.Variant == "renamed-controls" && req.Tenant != "south" {
-		return "", errors.New("renamed-controls variant requires south tenant")
-	}
-	p, binding, err := a.CompileForTenant(req.CapabilityPath, req.Tenant)
+	p, binding, err := a.compileForBinding(req.CapabilityPath, binding, adapter)
 	if err != nil {
 		return "", err
 	}
@@ -553,6 +559,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	return id, nil
 }
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
+	adapter := a.adapterFor(binding.Profile.Application)
 	var failure error
 	defer func() {
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
@@ -566,19 +573,13 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			}
 		})
 	}()
-	var extraArgs []string
-	if req.Fault != "" && req.Fault != "none" {
-		extraArgs = append(extraArgs, "--fault", req.Fault)
-	}
-	if req.Variant != "" && req.Variant != "none" {
-		extraArgs = append(extraArgs, "--variant", req.Variant)
-	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
 		RunID:           e.view.RunID,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
-		BankDirName:     e.view.RunID,
-		ExtraArgs:       extraArgs,
+		StateDirName:    e.view.RunID,
+		Fault:           req.Fault,
+		Variant:         req.Variant,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		ExpectedTitle:   binding.Profile.WindowTitle,
 		OnAdmission: func(admission computer.AttachmentReadiness) {
@@ -587,14 +588,14 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			e.mu.Unlock()
 		},
 		MismatchError: func(string) error {
-			return errors.New("attached window does not match the bank profile")
+			return errors.New("attached window does not match the target profile")
 		},
 	})
 	if err != nil {
 		failure = err
 		return
 	}
-	defer bs.close(&failure, func() computer.Session {
+	defer ts.Close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
@@ -603,7 +604,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		return s
 	})
-	client, session := bs.client, bs.session
+	client, session := ts.Client(), ts.Session()
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err
@@ -642,7 +643,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
 	e.mu.Unlock()
 	onRecord := a.replaySink(recorder, e)
-	privacy := bankPrivacy(binding.Policy, req.Inputs)
+	privacy := adapter.PrivacyPolicy(binding, req.Inputs)
 	privacy.PID = session.Window.PID
 	privacy.WindowID = session.Window.ID
 	e.mu.Lock()

@@ -3,8 +3,8 @@ package app
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -88,11 +88,14 @@ func (b tenantBinding) overlayFor(id, revision string) (tenantOverlay, bool) {
 
 func (a *App) profile(tenant string) (tenantBinding, error) {
 	var out tenantBinding
-	if tenant != "north" && tenant != "south" {
+	if err := validTenantName(tenant); err != nil {
 		return out, errors.New("unknown tenant binding")
 	}
 	raw, err := readBounded(filepath.Join(a.cfg.Root, "profiles", tenant+".json"), 1<<20)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, errors.New("unknown tenant binding")
+		}
 		return out, err
 	}
 	var p Profile
@@ -110,70 +113,8 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if p.Kind != "" {
 		return out, errors.New("unknown profile kind")
 	}
-	if p.WindowTitle == "" {
-		return out, errors.New("profile identity mismatch")
-	}
-	if err = validateParameterList(p.Parameters, false); err != nil {
-		return out, err
-	}
-	if p.Policy == "" {
-		p.Policy = p.Application
-	}
-	if p.Policy != p.Application {
-		return out, errors.New("profile policy reference must match application")
-	}
-	supported := false
-	for _, platform := range p.Platforms {
-		if platform == runtime.GOOS {
-			supported = true
-		}
-	}
-	if !supported {
-		return out, errors.New("profile does not support this platform")
-	}
-	policy, policyBytes, policySHA, err := a.loadPolicy(p.Policy)
-	if err != nil {
-		return out, err
-	}
-	if policy.Application != p.Application {
-		return out, errors.New("profile application does not match reviewed policy")
-	}
-	if !policy.AllowsWindow(p.WindowTitle) {
-		return out, fmt.Errorf("profile window %q is outside reviewed policy", p.WindowTitle)
-	}
-	for _, target := range p.ReadOnlyTargets {
-		if !policy.AllowsReadOnly(target) {
-			return out, fmt.Errorf("binding attempts to widen input policy for %s", target.Name)
-		}
-	}
-	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
-	paths := p.Overlays
-	if p.Overlay != "" {
-		paths = append([]string{p.Overlay}, paths...)
-	}
-	for _, path := range paths {
-		overlayRaw, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes)
-		if err != nil {
-			return out, err
-		}
-		o, err := workflow.DecodeOverlay(overlayRaw)
-		if err != nil {
-			return out, err
-		}
-		if o.Tenant != p.Tenant {
-			return out, errors.New("overlay tenant does not match profile")
-		}
-		if err = assertOverlayWithinPolicy(o, policy); err != nil {
-			return out, err
-		}
-		// Two overlays naming one capability revision would make the applied
-		// specialization depend on ordering. Refuse rather than pick.
-		if _, duplicate := out.overlayFor(o.CapabilityID, o.Revision); duplicate {
-			return out, fmt.Errorf("tenant declares two overlays for %s revision %s", o.CapabilityID, o.Revision)
-		}
-		out.Overlays = append(out.Overlays, tenantOverlay{Path: path, Bytes: overlayRaw, Overlay: o})
-	}
-	return out, nil
+	adapter := a.adapterFor(p.Application)
+	return adapter.ResolveBinding(a, tenant, p, raw)
 }
 
 // assertOverlayWithinPolicy refuses overlay target rungs outside the reviewed
@@ -186,44 +127,6 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 				continue
 			}
 			return fmt.Errorf("overlay target %s rung %d widens policy with %s", name, i, want.label())
-		}
-	}
-	return nil
-}
-
-func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocument) error {
-	for _, step := range p.Capability().Steps {
-		if step.Kind == "conclude" {
-			if !policy.AllowsStepKind(step.Kind) {
-				return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
-			}
-			continue
-		}
-		if !policy.AllowsStepKind(step.Kind) {
-			return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
-		}
-		if !policy.AllowsEffect(step.Effect) {
-			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
-		}
-		if step.Effect == "change" && !policy.UnattendedChange {
-			// Change-effect steps remain expressible; unattended_change=false means
-			// the host must not treat them as silently auto-approved. Admission of
-			// assisted/human control is enforced by the runner, not by deleting the kind.
-		}
-		selector := p.Capability().Targets[step.Target]
-		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
-			continue
-		}
-		if step.Kind == "set_value" || step.Kind == "type_text" {
-			if !policyAllowsEditableLadder(policy, selector) {
-				return errors.New("binding permits value entry only in reviewed editable fields")
-			}
-		}
-		if step.Effect == "change" {
-			continue
-		}
-		if !profileAllowsReadLadder(profile, selector) {
-			return fmt.Errorf("read-effect step %s lacks a trusted profile binding", step.ID)
 		}
 	}
 	return nil
@@ -253,16 +156,4 @@ func profileAllowsReadLadder(profile Profile, selector workflow.Selector) bool {
 		}
 	}
 	return len(selector.Ladder()) > 0
-}
-
-// The trusted application boundary owns privacy. Capability metadata can ask
-// for additional protection; it cannot make bank entry fields public.
-func bankPrivacy(policy PolicyDocument, inputs map[string]workflow.Value) computer.PrivacyPolicy {
-	p := computer.PrivacyPolicy{SensitiveTargets: policy.SensitiveComputerSelectors()}
-	for _, v := range inputs {
-		if v.Type == "string" && v.Text != "" {
-			p.Watched = append(p.Watched, v.Text)
-		}
-	}
-	return p
 }

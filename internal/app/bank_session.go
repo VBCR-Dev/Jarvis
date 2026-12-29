@@ -93,6 +93,12 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 	return bs, nil
 }
 
+func (s *bankSession) Client() *computer.Client  { return s.client }
+func (s *bankSession) Session() computer.Session { return s.session }
+func (s *bankSession) Close(failure *error, resolve func() computer.Session) {
+	s.close(failure, resolve)
+}
+
 func (s *bankSession) close(failure *error, resolve func() computer.Session) {
 	if s == nil {
 		return
