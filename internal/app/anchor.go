@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -11,6 +13,7 @@ type AnchorRequest struct {
 	RunID         string              `json:"run_id"`
 	ObservationID string              `json:"observation_id"`
 	Epoch         uint64              `json:"epoch"`
+	Target        string              `json:"target,omitempty"`
 	Crop          workflow.PixelRect  `json:"crop"`
 	Search        workflow.PixelRect  `json:"search"`
 	Click         workflow.PixelPoint `json:"click"`
@@ -57,6 +60,27 @@ func (a *App) CreateAnchor(ctx context.Context, req AnchorRequest) (AnchorRespon
 	}
 	if _, _, err = anchorSnapshot(e, req); err != nil {
 		return AnchorResponse{}, err
+	}
+	if req.Target != "" {
+		e.mu.Lock()
+		prog := e.program
+		tenant := e.tenant
+		e.mu.Unlock()
+		if prog != nil && tenant != "" {
+			capSpec := prog.Capability()
+			if _, ok := capSpec.Targets[req.Target]; !ok {
+				return AnchorResponse{}, fmt.Errorf("unknown capability target %q", req.Target)
+			}
+			key := MemoryKey{
+				Application:  capSpec.Application,
+				Tenant:       tenant,
+				CapabilityID: capSpec.ID,
+				Revision:     capSpec.Revision,
+			}
+			if _, err = a.Memory().RecordVisualAnchor(key, req.Target, visual); err != nil {
+				return AnchorResponse{}, err
+			}
+		}
 	}
 	return AnchorResponse{Visual: visual}, nil
 }

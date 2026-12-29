@@ -70,6 +70,7 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 		if prefix != "" && record.Observation != nil {
 			e.recordFrame(record.Observation.ID, prefix)
 		}
+		e.observeRecordForMemory(record)
 		return e.appendRecord(record)
 	}
 }

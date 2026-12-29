@@ -44,6 +44,7 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	memory         *MemoryStore
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -227,17 +228,24 @@ type runEntry struct {
 	// liveSource replaces run as the source of the live part of the view. It is
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
-	liveSource        liveSource
-	cancel            context.CancelFunc
-	session           computer.Session
-	expected          evidence.Request
-	done              chan struct{}
-	assisted          bool
-	assistanceRunning bool
-	assistanceUsed    bool
-	assistCancel      context.CancelFunc
-	frameIndex        map[string]string
-	frameIndexScanned bool
+	liveSource          liveSource
+	cancel              context.CancelFunc
+	session             computer.Session
+	expected            evidence.Request
+	done                chan struct{}
+	assisted            bool
+	assistanceRunning   bool
+	assistanceUsed      bool
+	assistCancel        context.CancelFunc
+	frameIndex          map[string]string
+	frameIndexScanned   bool
+	tenant              string
+	policy              PolicyDocument
+	hasPolicy           bool
+	recoveryCandidates  []RecoveryCandidate
+	observedNativePaths map[string]map[int][]uint32
+	firstCompleteObsAt  time.Time
+	obsRetries          int
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -548,6 +556,11 @@ func (a *App) Start(req StartRequest) (string, error) {
 		return "", err
 	}
 	req.Inputs = inputs
+	entry.mu.Lock()
+	entry.tenant = req.Tenant
+	entry.policy = binding.Policy
+	entry.hasPolicy = true
+	entry.mu.Unlock()
 	id := entry.view.RunID
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
@@ -637,6 +650,25 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			return
 		}
 	}
+	memKey := MemoryKey{
+		Application:  p.Capability().Application,
+		Tenant:       req.Tenant,
+		CapabilityID: p.Capability().ID,
+		Revision:     p.Capability().Revision,
+	}
+	memEntry, memDigest, _, err := a.Memory().Load(memKey)
+	if err != nil {
+		failure = err
+		return
+	}
+	hints := BuildHints(memEntry, memDigest, p, binding.Policy)
+	var initialOrders map[string][]int
+	if hints != nil {
+		initialOrders = hints.TargetOrder
+	}
+	if memDigest != "" || len(initialOrders) > 0 {
+		recorder.SetMemorySnapshot(memDigest, initialOrders)
+	}
 	e.mu.Lock()
 	e.session = session
 	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
@@ -648,7 +680,18 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	runStart := time.Now()
+	run, err := computer.StartRun(ctx, computer.RunOptions{
+		Program:           p,
+		Inputs:            req.Inputs,
+		Desktop:           client,
+		Session:           session,
+		Privacy:           privacy,
+		OnRecord:          onRecord,
+		Assisted:          req.Assisted,
+		Hints:             hints,
+		ReadOnlyAllowlist: readOnlyComputerSelectors(binding.Policy),
+	})
 	if err != nil {
 		failure = err
 		recorder.file.Close()
@@ -681,11 +724,32 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		failure = err
 		return
 	}
+	bundleSnap := recorder.SnapshotBundle()
 	e.mu.Lock()
 	e.view.State = result.State
 	e.view.Observation = run.Observation()
 	expected := e.expected
+	firstObsAt := e.firstCompleteObsAt
+	obsRetries := e.obsRetries
+	nativePaths := cloneObservedNativePaths(e.observedNativePaths)
+	candidates := append([]RecoveryCandidate(nil), e.recoveryCandidates...)
 	e.mu.Unlock()
+	var settleMS int64
+	if !firstObsAt.IsZero() && firstObsAt.After(runStart) {
+		settleMS = firstObsAt.Sub(runStart).Milliseconds()
+	}
+	completedCleanly := runErr == nil && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded)
+	if _, memErr := a.Memory().RecordRunOutcome(memKey, p, binding.Policy, RunMemoryUpdate{
+		Completed:           completedCleanly,
+		SettleLatencyMillis: settleMS,
+		ObservationRetries:  obsRetries,
+		LocatorHits:         bundleSnap.LocatorHits,
+		LadderOrders:        bundleSnap.LadderOrders,
+		ObservedNativePaths: nativePaths,
+		RecoveryCandidates:  candidates,
+	}); memErr != nil && failure == nil {
+		failure = memErr
+	}
 	report, err := evidence.Verify(ctx, expected)
 	if err != nil {
 		failure = err

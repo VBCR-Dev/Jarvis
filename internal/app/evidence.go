@@ -80,6 +80,38 @@ func NewRecorder(dir string, program *workflow.Program, contract []byte, session
 	}
 	return r, nil
 }
+
+// SetMemorySnapshot pins the runtime memory store digest and initial dynamic
+// ladder orders into bundle.json so every adaptation remains auditable.
+func (r *Recorder) SetMemorySnapshot(memoryDigest string, ladderOrders map[string][]int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bundle.MemoryDigest = memoryDigest
+	if len(ladderOrders) > 0 {
+		r.bundle.LadderOrders = make(map[string][]int, len(ladderOrders))
+		for k, v := range ladderOrders {
+			r.bundle.LadderOrders[k] = append([]int(nil), v...)
+		}
+	}
+}
+
+// SnapshotBundle returns a copy of the recorded bundle metadata for post-run
+// memory store feedback.
+func (r *Recorder) SnapshotBundle() evidence.Bundle {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.bundle
+	b.LocatorHits = append([]evidence.LocatorHit(nil), r.bundle.LocatorHits...)
+	b.Recoveries = append([]evidence.RecoveryApplied(nil), r.bundle.Recoveries...)
+	b.HumanActions = append([]evidence.HumanAction(nil), r.bundle.HumanActions...)
+	if len(r.bundle.LadderOrders) > 0 {
+		b.LadderOrders = make(map[string][]int, len(r.bundle.LadderOrders))
+		for k, v := range r.bundle.LadderOrders {
+			b.LadderOrders[k] = append([]int(nil), v...)
+		}
+	}
+	return b
+}
 func (r *Recorder) appendAction(id, disposition string) {
 	r.sequence++
 	r.bundle.Actions = append(r.bundle.Actions, evidence.Action{ID: id, Sequence: r.sequence, Disposition: disposition})
@@ -176,6 +208,12 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	}
 	if record.Kind == "observation" && record.Observation != nil {
 		r.sequence++
+		if record.Target != "" && len(record.LadderOrder) > 0 {
+			if r.bundle.LadderOrders == nil {
+				r.bundle.LadderOrders = map[string][]int{}
+			}
+			r.bundle.LadderOrders[record.Target] = append([]int(nil), record.LadderOrder...)
+		}
 		if record.StrategyIndex > 0 || (record.RecoveryID == "" && record.Stage != "" && record.Stage != "outcome_reconciliation") {
 			// Ladder hits are authoritative on observed events; observation
 			// StrategyIndex still records drift when the runner resolves a fallback rung.

@@ -26,7 +26,26 @@ type assistSender interface {
 	Send(context.Context, computer.Control) error
 }
 
-var safeRecoveryTargets = []string{"Back", "Dismiss"}
+var fallbackSafeRecoveryTargets = []PolicySelector{
+	{Role: "button", Name: "Back"},
+	{Role: "button", Name: "Dismiss"},
+}
+
+func safeRecoveryAllowlist(e *runEntry) []PolicySelector {
+	if e != nil && e.hasPolicy {
+		out := make([]PolicySelector, 0, len(e.policy.ReadOnlyTargets))
+		seen := map[string]bool{}
+		for _, sel := range e.policy.ReadOnlyTargets {
+			if sel.Role != "button" || sel.Name == "" || seen[sel.Name] {
+				continue
+			}
+			seen[sel.Name] = true
+			out = append(out, sel)
+		}
+		return out
+	}
+	return fallbackSafeRecoveryTargets
+}
 
 func (e *runEntry) assistRun() assistSender {
 	if e.run != nil {
@@ -38,20 +57,20 @@ func (e *runEntry) assistRun() assistSender {
 	return nil
 }
 
-func eligibleSafeRecoveryTargets(observation *computer.Observation) []string {
+func eligibleSafeRecoveryTargets(observation *computer.Observation, allowlist []PolicySelector) []string {
 	targets := []string{}
 	if observation == nil {
 		return targets
 	}
-	for _, name := range safeRecoveryTargets {
+	for _, allowed := range allowlist {
 		count := 0
 		for _, n := range observation.Nodes {
-			if n.Role == "button" && n.Name == name && n.Enabled {
+			if n.Role == allowed.Role && n.Name == allowed.Name && n.Enabled {
 				count++
 			}
 		}
 		if count == 1 {
-			targets = append(targets, name)
+			targets = append(targets, allowed.Name)
 		}
 	}
 	return targets
@@ -83,9 +102,13 @@ func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *
 	if !freshObservation {
 		r.BlockingReasons = append(r.BlockingReasons, "fresh paused observation required; refresh first")
 	} else {
-		r.EligibleTargets = eligibleSafeRecoveryTargets(observation)
+		r.EligibleTargets = eligibleSafeRecoveryTargets(observation, safeRecoveryAllowlist(e))
 		if len(r.EligibleTargets) == 0 {
-			r.BlockingReasons = append(r.BlockingReasons, "no unique enabled Back or Dismiss button is observed")
+			if e != nil && e.hasPolicy {
+				r.BlockingReasons = append(r.BlockingReasons, "no unique enabled policy-allowed read-only recovery button is observed")
+			} else {
+				r.BlockingReasons = append(r.BlockingReasons, "no unique enabled Back or Dismiss button is observed")
+			}
 		}
 	}
 	r.Eligible = len(r.BlockingReasons) == 0
@@ -178,6 +201,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	e.mu.Lock()
 	run := e.assistRun()
 	evidenceDir := e.view.EvidenceDir
+	allowlist := safeRecoveryAllowlist(e)
 	e.mu.Unlock()
 	if run == nil {
 		failure = errors.New("assistance requires a paused live run")
@@ -187,6 +211,31 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	observation := run.Observation()
 	if observation == nil || !observation.Complete || observation.Epoch != state.Epoch {
 		failure = errors.New("fresh paused observation required; refresh first")
+		return
+	}
+	allowedNames := make([]string, 0, len(allowlist))
+	allowedByName := make(map[string]PolicySelector, len(allowlist))
+	for _, sel := range allowlist {
+		allowedNames = append(allowedNames, sel.Name)
+		allowedByName[sel.Name] = sel
+	}
+	if len(allowedNames) == 0 {
+		failure = errors.New("no policy-allowed read-only recovery targets")
+		return
+	}
+	schemaBytes, err := json.Marshal(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{
+				"type": "string",
+				"enum": allowedNames,
+			},
+		},
+		"required":             []string{"name"},
+		"additionalProperties": false,
+	})
+	if err != nil {
+		failure = err
 		return
 	}
 	imageBytes, err := base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
@@ -208,19 +257,20 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	b := bus.New()
 	registry := tools.NewRegistry(b)
 	admitting := false
-	if err = registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: "safe_recovery", Description: "Press one currently observed Back or Dismiss button. This cannot approve or change an account.", InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","enum":["Back","Dismiss"]}},"required":["name"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, c tools.Call) tools.Result {
+	if err = registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: "safe_recovery", Description: "Press one currently observed policy-allowed read-only recovery button. This cannot approve or change an account.", InputSchema: json.RawMessage(schemaBytes)}, Handler: func(ctx context.Context, c tools.Call) tools.Result {
 		var args struct {
 			Name string `json:"name"`
 		}
 		if err := workflow.DecodeStrict(c.Arguments, &args); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		if args.Name != "Back" && args.Name != "Dismiss" {
+		allowedSel, ok := allowedByName[args.Name]
+		if !ok {
 			return tools.Result{Text: "recovery target is outside the safe allowlist", IsError: true}
 		}
 		matches := []computer.Node{}
 		for _, n := range observation.Nodes {
-			if n.Role == "button" && n.Name == args.Name && n.Enabled {
+			if n.Role == allowedSel.Role && n.Name == allowedSel.Name && n.Enabled {
 				matches = append(matches, n)
 			}
 		}
@@ -253,9 +303,18 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 			e.mu.Unlock()
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
+		blockingName, blockingRole := blockingContextFromObservation(observation, allowedSel.Name)
 		e.mu.Lock()
 		admitted = true
 		e.assistanceUsed = true
+		e.recoveryCandidates = append(e.recoveryCandidates, RecoveryCandidate{
+			Source:       "assist",
+			BlockingName: blockingName,
+			BlockingRole: blockingRole,
+			ActionKind:   "press",
+			Target:       allowedSel,
+			Effect:       "read",
+		})
 		e.mu.Unlock()
 		return tools.Result{Text: "Safe recovery command admitted. It does not establish a successful checkpoint; a fresh observation and canonical resume are required."}
 	}}); err != nil {

@@ -24,6 +24,28 @@ func (a *App) RequireApprovedForUnattended(capabilityPath string) error {
 	return a.refuseAgentPromotion(entry)
 }
 
+// RequireValidMemoryForUnattended verifies that any persisted runtime memory
+// file for the capability and tenant is intact and untampered, returning its
+// pinned SHA-256 digest (or empty string if no memory exists yet).
+func (a *App) RequireValidMemoryForUnattended(capabilityPath, tenant string) (string, error) {
+	p, err := a.Compile(capabilityPath)
+	if err != nil {
+		return "", err
+	}
+	capSpec := p.Capability()
+	key := MemoryKey{
+		Application:  capSpec.Application,
+		Tenant:       tenant,
+		CapabilityID: capSpec.ID,
+		Revision:     capSpec.Revision,
+	}
+	_, memDigest, _, err := a.Memory().Load(key)
+	if err != nil {
+		return "", fmt.Errorf("unattended replay refuses corrupted runtime memory: %w", err)
+	}
+	return memDigest, nil
+}
+
 // refuseAgentPromotion refuses a revision whose latest promotion an agent made
 // in yolo mode. The catalog's status says only "approved", so without this an
 // agent could promote a capability (one it registered itself, even) and a later

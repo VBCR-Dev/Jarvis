@@ -235,6 +235,13 @@ type codegenFlags struct {
 	out        string
 }
 
+type memoryExportOverlayFlags struct {
+	rootFlags
+	capability string
+	tenant     string
+	out        string
+}
+
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
@@ -480,6 +487,22 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runCodegen,
+	},
+	{
+		name:    "memory export-overlay",
+		tokens:  []string{"memory", "export-overlay"},
+		group:   groupWorkflow,
+		summary: "Export stabilized runtime memory as a validated Overlay JSON file",
+		usage:   "jarvis memory export-overlay --capability PATH --tenant TENANT [--out FILE]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &memoryExportOverlayFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
+			fs.StringVar(&o.tenant, "tenant", "north", "tenant profile name (north or south)")
+			fs.StringVar(&o.out, "out", "", "write validated overlay JSON to this file (default stdout)")
+			return o
+		},
+		run: runMemoryExportOverlay,
 	},
 	{
 		name:        "serve",

@@ -96,6 +96,16 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
+	memKey := MemoryKey{
+		Application:  p.Capability().Application,
+		Tenant:       tenant,
+		CapabilityID: p.Capability().ID,
+		Revision:     p.Capability().Revision,
+	}
+	memEntry, _, _, err := a.Memory().Load(memKey)
+	if err != nil {
+		return out, err
+	}
 	runID, err := identifier()
 	if err != nil {
 		return out, err
@@ -117,6 +127,14 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	}
 	defer bs.close(nil, nil)
 	client, session := bs.client, bs.session
+	settleStart := time.Now()
+	if waitMS := boundedRecommendedSettle(memEntry.Settle.RecommendedMS, p.Capability().Limits); waitMS > 0 {
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-time.After(time.Duration(waitMS) * time.Millisecond):
+		}
+	}
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one
@@ -143,5 +161,9 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs), nil
+	report := BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs)
+	if _, err := a.Memory().RecordDriftReport(memKey, report, time.Since(settleStart).Milliseconds(), p.Capability().Limits); err != nil {
+		return report, err
+	}
+	return report, nil
 }

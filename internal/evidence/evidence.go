@@ -94,6 +94,8 @@ type Bundle struct {
 	ContractSHA256   string            `json:"contract_sha256"`
 	CapabilitySHA256 string            `json:"capability_sha256"`
 	PolicySHA256     string            `json:"policy_sha256,omitempty"`
+	MemoryDigest     string            `json:"memory_digest,omitempty"`
+	LadderOrders     map[string][]int  `json:"ladder_orders,omitempty"`
 	Outcome          *Outcome          `json:"outcome,omitempty"`
 	JournalComplete  bool              `json:"journal_complete"`
 	Degraded         []string          `json:"degraded"`

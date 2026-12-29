@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 type result struct {
@@ -32,6 +33,8 @@ type result struct {
 	LatencyMillis            int64          `json:"latency_millis"`
 	ObservationRetries       int            `json:"observation_retries"`
 	InputRetries             int            `json:"input_retries"`
+	Recoveries               int            `json:"recoveries,omitempty"`
+	RungIndexes              []int          `json:"rung_indexes,omitempty"`
 	Error                    string         `json:"error,omitempty"`
 	EvidenceDir              string         `json:"evidence_dir"`
 	Oracle                   string         `json:"oracle"`
@@ -99,6 +102,7 @@ func run() (returnErr error) {
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
 	oracleState := flag.String("oracle-state", "", "independent state file for the attached synthetic bank")
 	timeout := flag.Duration("run-timeout", 60*time.Second, "per-run timeout, 1s..5m, followed by at most8s cleanup")
+	applyCatalog := flag.Bool("apply-catalog", false, "apply qualification stability metrics to the matching catalog entry")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
@@ -203,6 +207,7 @@ func run() (returnErr error) {
 					haltReason = "prior native run did not finish bounded cancellation"
 				}
 				item.ObservationRetries, item.InputRetries = retryCounts(view.Records)
+				item.RungIndexes, item.Recoveries = trialMetricsFromRecords(view.Records)
 				item.FaultReached = faultReached(*scenario, view.Records, item.ApprovalDenied)
 				statePath := *oracleState
 				if statePath == "" {
@@ -232,6 +237,19 @@ func run() (returnErr error) {
 		}
 	}
 	summarize(&r)
+	if *applyCatalog {
+		capPath := "examples/balance.json"
+		if *scenario != "balance" {
+			capPath = "examples/create-subaccount.json"
+		}
+		if p, compileErr := a.Compile(capPath); compileErr == nil {
+			if reportBytes, marshalErr := json.Marshal(r); marshalErr == nil {
+				if _, applyErr := applyQualifyToCatalog(a.Catalog(), p.Capability().ID, p.Capability().Revision, p.Digest(), reportBytes); applyErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: catalog stability update skipped: %v\n", applyErr)
+				}
+			}
+		}
+	}
 	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		return err
 	}
@@ -511,4 +529,25 @@ func refuseAgentEnvironment(getenv func(string) string) error {
 		return fmt.Errorf("qualification refuses to run with JARVIS_AGENT_MODE=%q set: an agent-operated campaign cannot count as human approval", mode)
 	}
 	return nil
+}
+
+// trialMetricsFromRecords extracts per-trial locator rung indexes and applied
+// recovery count so catalog.Store.ApplyQualifyReport computes MeanRungIndex and
+// RecoveriesPerRun.
+func trialMetricsFromRecords(records []computer.Record) (rungIndexes []int, recoveries int) {
+	seenRecoveries := map[string]bool{}
+	for _, rec := range records {
+		if rec.Kind == "event" && rec.Event != nil && rec.Event.Kind == "observed" && rec.Event.Observation.Complete && rec.Event.Observation.Matches == 1 && rec.Event.Observation.Target != "" {
+			rungIndexes = append(rungIndexes, rec.Event.Observation.StrategyIndex)
+		}
+		if rec.Kind == "action_started" && rec.RecoveryID != "" && !seenRecoveries[rec.RecoveryID] {
+			seenRecoveries[rec.RecoveryID] = true
+			recoveries++
+		}
+	}
+	return rungIndexes, recoveries
+}
+
+func applyQualifyToCatalog(store catalog.Store, id, revision, sha string, reportBytes []byte) (catalog.Stability, error) {
+	return store.ApplyQualifyReport(id, revision, sha, reportBytes)
 }

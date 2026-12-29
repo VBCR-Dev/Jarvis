@@ -106,13 +106,32 @@ func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
 	if text != nil {
 		action.Text = text
 	}
-	return run.Send(ctx, computer.Control{
+	if err := run.Send(ctx, computer.Control{
 		Kind:          "human_act",
 		Epoch:         s.Epoch,
 		ActionID:      actionID,
 		ObservationID: o.ID,
 		Action:        action,
+	}); err != nil {
+		return err
+	}
+	candEffect := "change"
+	targetSel := PolicySelector{Role: target.Role, Name: target.Name}
+	e.mu.Lock()
+	if (kind == "press" || kind == "click") && e.hasPolicy && e.policy.AllowsReadOnly(targetSel.toComputer()) {
+		candEffect = "read"
+	}
+	blockingName, blockingRole := blockingContextFromObservation(o, target.Name)
+	e.recoveryCandidates = append(e.recoveryCandidates, RecoveryCandidate{
+		Source:       "human",
+		BlockingName: blockingName,
+		BlockingRole: blockingRole,
+		ActionKind:   kind,
+		Target:       targetSel,
+		Effect:       candEffect,
 	})
+	e.mu.Unlock()
+	return nil
 }
 
 func parseActSpec(spec string) (kind, name string, text *string, err error) {

@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 func TestExactReliabilityBound(t *testing.T) {
@@ -180,5 +181,83 @@ func TestOracleDetectsSuccessfulUIWithChangedState(t *testing.T) {
 	}
 	if faultErr, _ := scenarioOracles(path, "north", "balance", false); faultErr == nil {
 		t.Fatal("changed backing state accepted independently of UI acknowledgment")
+	}
+}
+
+func TestTrialMetricsAndApplyQualifyReport(t *testing.T) {
+	records := []computer.Record{
+		{
+			Kind: "event",
+			Event: &workflow.Event{
+				Kind: "observed",
+				Observation: workflow.Observation{
+					Complete:      true,
+					Matches:       1,
+					Target:        "member_id",
+					StrategyIndex: 0,
+				},
+			},
+		},
+		{
+			Kind:       "action_started",
+			ActionID:   "r1:s1",
+			RecoveryID: "dismiss_session_notice",
+		},
+		{
+			Kind: "event",
+			Event: &workflow.Event{
+				Kind: "observed",
+				Observation: workflow.Observation{
+					Complete:      true,
+					Matches:       1,
+					Target:        "balance_field",
+					StrategyIndex: 2,
+				},
+			},
+		},
+	}
+	rungs, recoveries := trialMetricsFromRecords(records)
+	if len(rungs) != 2 || rungs[0] != 0 || rungs[1] != 2 || recoveries != 1 {
+		t.Fatalf("trialMetricsFromRecords=(%v, %d) want ([0 2], 1)", rungs, recoveries)
+	}
+
+	// Build a qualify report with rung_indexes & recoveries and apply it via catalog.Store.ApplyQualifyReport.
+	store := catalog.Store{Root: t.TempDir()}
+	rawCap := []byte(`{"schema_version":1,"id":"qual-cap","revision":"1","application":"jarvis-bank","description":"qualify stability test","outputs":[{"name":"ok","type":"string","description":"status"}],"outcomes":[{"id":"success","kind":"success","description":"done","outputs":["ok"]}],"targets":{"t":{"role":"text_field","name":"Status"}},"steps":[{"id":"s1","kind":"extract","effect":"read","target":"t","output":"ok","output_type":"string","next":"done"},{"id":"done","kind":"conclude","outcome":"success"}],"limits":{"active_seconds":10,"max_actions":5,"observation_attempts":3,"intervention_seconds":60}}`)
+	prog, err := workflow.Compile(rawCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := store.Put(prog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Approve(entry.ID, entry.Revision, entry.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	rep := report{
+		Passed:                2,
+		Failed:                0,
+		Blocked:               0,
+		FirstAttemptSuccesses: 2,
+		Results: []result{
+			{Outcome: "passed", Recoveries: recoveries, RungIndexes: rungs},
+			{Outcome: "passed", Recoveries: 0, RungIndexes: []int{0, 0}},
+		},
+	}
+	repBytes, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := applyQualifyToCatalog(store, entry.ID, entry.Revision, entry.SHA256, repBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.MeanRungIndex != 0.5 || st.RecoveriesPerRun != 0.5 {
+		t.Fatalf("unexpected stability: %+v", st)
+	}
+	got, err := store.Get(entry.ID, entry.Revision)
+	if err != nil || got.Stability == nil || got.Stability.MeanRungIndex != 0.5 || got.Stability.RecoveriesPerRun != 0.5 {
+		t.Fatalf("persisted stability mismatch: %+v err=%v", got.Stability, err)
 	}
 }
