@@ -46,6 +46,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.job.cancel` | process-scoped | - |
 | `jarvis.discovery.start` | process-scoped | - |
 | `jarvis.discovery.get` | process-scoped | - |
+| `jarvis.task.run` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |

@@ -232,6 +232,7 @@ func run() (returnErr error) {
 		}
 	}
 	summarize(&r)
+	applyStabilityToCatalog(a, *scenario, r)
 	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		return err
 	}
@@ -242,6 +243,22 @@ func run() (returnErr error) {
 		return errors.New("campaign contains failed or blocked trials; see preserved report")
 	}
 	return nil
+}
+
+func applyStabilityToCatalog(a *app.App, scenario string, r report) error {
+	if a == nil || len(r.Results) == 0 {
+		return nil
+	}
+	capPath := "examples/balance.json"
+	if scenario != "balance" {
+		capPath = "examples/create-subaccount.json"
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = a.ApplyQualifyStability(capPath, raw)
+	return err
 }
 func optionalError(message string) error {
 	if message == "" {

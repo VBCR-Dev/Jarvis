@@ -348,6 +348,9 @@ func (a *App) Configure(r *serve.Router) error {
 	if err := a.configureInputs(r); err != nil {
 		return err
 	}
+	if err := a.configureTaskRouter(r); err != nil {
+		return err
+	}
 	return a.configureDiscovery(r)
 }
 

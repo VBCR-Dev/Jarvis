@@ -33,17 +33,22 @@ type Config struct {
 	Operator string
 }
 type App struct {
-	jobs           jobRegistry
-	cfg            Config
-	ctx            context.Context
-	cancel         context.CancelFunc
-	mu             sync.Mutex
-	inputsMu       sync.Mutex
-	active         string
-	runs           map[string]*runEntry
-	client         *computer.Client
-	credentials    *credentials.Resolver
-	assistProvider func() llm.Provider
+	jobs                  jobRegistry
+	cfg                   Config
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	mu                    sync.Mutex
+	inputsMu              sync.Mutex
+	active                string
+	runs                  map[string]*runEntry
+	client                *computer.Client
+	credentials           *credentials.Resolver
+	assistProvider        func() llm.Provider
+	taskMemory            *TaskMemoryStore
+	distillWG             sync.WaitGroup
+	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
+	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
+	onQualificationNeeded func(catalog.Entry)
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -263,10 +268,11 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver(), taskMemory: newTaskMemoryStore(root)}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.distillWG.Wait()
 	a.mu.Lock()
 	c := a.client
 	pending := make([]*runEntry, 0, len(a.runs))
@@ -700,6 +706,13 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	e.mu.Lock()
+	recordsSnapshot := append([]computer.Record(nil), e.view.Records...)
+	reportSnapshot := e.view.Report
+	e.mu.Unlock()
+	firstAttempt, recoveries := extractReplayStats(recordsSnapshot)
+	replayPassed := failure == nil && result.State.Phase == workflow.Completed && (reportSnapshot == nil || reportSnapshot.Verdict == "passed")
+	_, _ = a.RecordReplayTelemetry(p, replayPassed, firstAttempt, recoveries, nil)
 }
 
 // An interrupted admission may have created a session whose identity never

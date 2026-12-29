@@ -217,6 +217,50 @@ func sensitiveInputs(profile Profile, inputs map[string]workflow.Value) ([]workf
 	return out, nil
 }
 
+// resolveTaskInputs validates request inputs against the tenant profile.
+// Profile-declared sensitive parameters always retain Sensitive:true. When
+// allowDynamicNonSensitive is true, additional non-sensitive parameters (used
+// by distilled generalized capabilities) are admitted as Sensitive:false after
+// value validation.
+func resolveTaskInputs(profile Profile, inputs map[string]workflow.Value, allowDynamicNonSensitive bool) ([]workflow.Parameter, []string, error) {
+	declared := make(map[string]workflow.Parameter, len(profile.Parameters))
+	for _, p := range profile.Parameters {
+		if _, dup := declared[p.Name]; dup || p.Name == "" {
+			return nil, nil, errors.New("profile declares an invalid parameter")
+		}
+		declared[p.Name] = p
+	}
+	var dynamicNames []string
+	for name, value := range inputs {
+		if err := value.Validate(); err != nil {
+			return nil, nil, err
+		}
+		param, ok := declared[name]
+		if !ok {
+			if !allowDynamicNonSensitive {
+				return nil, nil, errors.New("unknown parameter")
+			}
+			dynamicNames = append(dynamicNames, name)
+			continue
+		}
+		if value.Type != param.Type {
+			return nil, nil, fmt.Errorf("parameter %s has type %s", name, value.Type)
+		}
+	}
+	out := make([]workflow.Parameter, 0, len(inputs))
+	for _, param := range profile.Parameters {
+		if _, ok := inputs[param.Name]; !ok {
+			continue
+		}
+		out = append(out, workflow.Parameter{Name: param.Name, Type: param.Type, Sensitive: param.Sensitive})
+	}
+	slices.Sort(dynamicNames)
+	for _, name := range dynamicNames {
+		out = append(out, workflow.Parameter{Name: name, Type: inputs[name].Type, Sensitive: false})
+	}
+	return out, dynamicNames, nil
+}
+
 func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {
 	if err := ctx.Err(); err != nil {
 		return err

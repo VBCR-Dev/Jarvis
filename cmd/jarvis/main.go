@@ -382,6 +382,57 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 	return watchAndExport(ctx, a, id, mode, opts.runWatchFlags, stdin, stdout, stderr)
 }
 
+func runTask(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*taskRunFlags)
+	if err := validatePID(opts.pid); err != nil {
+		return err
+	}
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absRoot, resolve, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	inputs, err := readWorkflowInputs(resolve(opts.inputs))
+	if err != nil {
+		return err
+	}
+	res, err := a.RunTask(ctx, app.TaskRunRequest{
+		Tenant:            opts.tenant,
+		Task:              opts.task,
+		Inputs:            inputs,
+		ContractPath:      opts.contract,
+		CapabilityID:      opts.capabilityID,
+		PID:               uint32(opts.pid),
+		Fault:             opts.fault,
+		Variant:           opts.variant,
+		Assisted:          opts.assisted,
+		Unattended:        opts.unattended,
+		Provider:          opts.provider,
+		Fixture:           opts.fixture,
+		ApprovalTokenPath: opts.approvalToken,
+		ApproversPath:     opts.approvers,
+		SemanticThreshold: opts.threshold,
+		TimeoutMS:         durationToTimeoutMS(opts.timeout),
+	})
+	if err != nil {
+		return err
+	}
+	return writeJSON(stdout, res)
+}
+
 func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*discoverFlags)
 	if err := validatePID(opts.pid); err != nil {

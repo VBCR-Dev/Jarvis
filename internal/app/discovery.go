@@ -424,7 +424,22 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		published = true
 		e.mu.Lock()
 		e.view.Capability = capability
+		obsCopy := e.view.Observation
 		e.mu.Unlock()
+		_ = a.taskMemory.UpsertEntry(TaskMemoryEntry{
+			Tenant:            req.Tenant,
+			Application:       binding.Profile.Application,
+			IntentHash:        IntentHash(req.Tenant, binding.Profile.Application, clean(req.Task)),
+			TaskDescriptions:  []string{req.Task, capability.Description},
+			CapabilityID:      entry.ID,
+			Revision:          entry.Revision,
+			CapabilitySHA256:  entry.SHA256,
+			CapabilityPath:    entry.Path,
+			Parameters:        capability.Parameters,
+			ReadOnly:          isReadOnlyCapability(capability),
+			WindowFingerprint: FingerprintFromObservation(obsCopy, clean),
+			Stability:         entry.Stability,
+		}, clean)
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -452,6 +467,53 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")}}})
 	if err != nil {
 		failure = err
+	}
+	if len(steps) > 0 {
+		e.mu.Lock()
+		obsSnap := e.view.Observation
+		capSnap := e.view.Capability
+		e.mu.Unlock()
+		fp := FingerprintFromObservation(obsSnap, clean)
+		nonSens := extractNonSensitiveStrings(binding.Profile, req.Inputs)
+		failMsg := ""
+		if failure != nil {
+			failMsg = failure.Error()
+		}
+		copiedTargets := make(map[string]workflow.Selector, len(targets))
+		for k, v := range targets {
+			copiedTargets[k] = v.Clone()
+		}
+		copiedSteps := append([]workflow.Step(nil), steps...)
+		_ = a.taskMemory.AppendTrajectory(TrajectoryRecord{
+			RunID:             e.view.RunID,
+			Tenant:            req.Tenant,
+			Application:       binding.Profile.Application,
+			Task:              req.Task,
+			Mode:              "discovery",
+			Succeeded:         published && failure == nil,
+			FailureReason:     failMsg,
+			CapabilityID:      capSnap.ID,
+			Revision:          capSnap.Revision,
+			Parameters:        params,
+			Targets:           copiedTargets,
+			Steps:             copiedSteps,
+			NonSensitiveVals:  nonSens,
+			WindowFingerprint: fp,
+		}, clean)
+		if !published {
+			a.ScheduleDistillation(DistillInput{
+				RunID:             e.view.RunID,
+				Tenant:            req.Tenant,
+				Application:       binding.Profile.Application,
+				Task:              req.Task,
+				Parameters:        params,
+				Targets:           copiedTargets,
+				Steps:             copiedSteps,
+				NonSensitiveVals:  nonSens,
+				WindowFingerprint: fp,
+				Scrubber:          clean,
+			})
+		}
 	}
 	if !published && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
