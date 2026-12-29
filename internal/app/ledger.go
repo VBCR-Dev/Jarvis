@@ -10,8 +10,11 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 )
 
-// campaignPriceRevision names the rate table below in the discovery record.
-const campaignPriceRevision = "google-standard-2027-conservative-2026-09-09"
+// CampaignPriceRevision names the rate table below in discovery and assistance records.
+const CampaignPriceRevision = "google-standard-2027-conservative-2026-09-09"
+
+// campaignPriceRevision is the package-internal alias for CampaignPriceRevision.
+const campaignPriceRevision = CampaignPriceRevision
 
 // campaignLedgerPrices are the conservative Gemini standard rates used for
 // assisted recovery and discovery campaign accounting, in nano-USD per token.
@@ -24,7 +27,13 @@ var campaignLedgerPrices = budget.Prices{Rates: budget.Rates{
 	CacheRead:  1500,
 }}
 
-const campaignLedgerSoftCap = 25_000_000_000
+// CampaignLedgerPrices returns a copy of the conservative campaign rate table.
+func CampaignLedgerPrices() budget.Prices { return campaignLedgerPrices }
+
+// CampaignLedgerSoftCap is the cumulative soft cap enforced on the campaign ledger.
+const CampaignLedgerSoftCap = 25_000_000_000
+
+const campaignLedgerSoftCap = CampaignLedgerSoftCap
 
 // campaignGemini is the Gemini adapter with the campaign's price table. Manvi's
 // budget.Provider takes prices from the provider it meters, and the adapter
@@ -38,10 +47,14 @@ func campaignLedgerPath(root string) string {
 	return filepath.Join(root, ".local", "gemini-campaign.json")
 }
 
-// openCampaignLedger opens the campaign ledger, waiting for its file lock no
-// longer than ctx allows.
+// openCampaignLedger opens the campaign ledger with campaignLedgerPrices
+// attached as its mandatory PricePolicy, waiting for its file lock no longer
+// than ctx allows.
 func openCampaignLedger(ctx context.Context, root string) (*budget.Ledger, error) {
-	return budget.Open(ctx, campaignLedgerPath(root), campaignLedgerSoftCap)
+	return budget.OpenWithLimits(ctx, campaignLedgerPath(root), budget.Limits{
+		LifetimeNanoUSD: campaignLedgerSoftCap,
+		PricePolicy:     budget.FixedPricePolicy(campaignLedgerPrices),
+	})
 }
 
 func discoveryBudgetSummary(snap budget.Snapshot) DiscoveryBudgetSummary {

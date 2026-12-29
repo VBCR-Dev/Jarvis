@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +17,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -487,5 +493,143 @@ func TestSafeRecoveryCanceledBeforeSendPreventsLateAction(t *testing.T) {
 	}
 	if view.AssistanceReadiness.Used {
 		t.Fatalf("expected used=false when canceled before send, got %+v", view.AssistanceReadiness)
+	}
+}
+
+func TestAssistEnforcesCampaignPricingScrubsWatchedInputsAndWritesMetadata(t *testing.T) {
+	memberVal := "M-1001"
+	nameVal := "Alex Morgan"
+	nodes := []computer.Node{
+		{ID: "txt-member", Role: "text_field", Name: "Member ID", Value: &memberVal, Enabled: true},
+		{ID: "txt-name", Role: "text_field", Name: "Member Name", Value: &nameVal, Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
+	}
+	a, e, fake, _ := newAssistTestApp(t, true, nodes)
+	// Minimal 1x1 PNG base64 so Gemini image encoding succeeds.
+	fake.obs.Screenshot.Base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	e.privacy.Watched = []string{"M-1001", "Alex Morgan"}
+
+	// Stub Gemini Interactions SSE returning a safe_recovery tool call and usage.
+	const assistSSE = `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.start
+data: {"event_type":"step.start","step":{"type":"function_call","id":"fc_assist_1","name":"safe_recovery"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"function_call","id":"fc_assist_1","name":"safe_recovery","arguments":{"name":"Dismiss"}}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_input_tokens":1000,"total_cached_tokens":600,"total_output_tokens":50,"total_thought_tokens":10}}}
+
+event: done
+data: [DONE]
+
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, assistSSE)
+	}))
+	defer server.Close()
+
+	ledger, err := openCampaignLedger(context.Background(), a.cfg.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wrap raw gemini.New (NOT campaignGemini) against openCampaignLedger to prove
+	// the ledger's PricePolicy enforces conservative 1500/7500/1500 rates.
+	a.assistProvider = func() llm.Provider {
+		return &budget.Provider{
+			Inner:  gemini.New(server.URL, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }),
+			Ledger: ledger,
+		}
+	}
+
+	if err := a.Assist("run-1"); err != nil {
+		t.Fatalf("Assist failed: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "live-metered assist to finish", func() bool {
+		v, err := a.GetSince("run-1", 0)
+		return err == nil && !v.AssistanceReadiness.Running && v.AssistanceReadiness.Used
+	})
+
+	if len(fake.sentControls()) != 1 || fake.sentControls()[0].Kind != "assisted_action" {
+		t.Fatalf("expected 1 assisted_action, got %+v", fake.sentControls())
+	}
+
+	raw, err := os.ReadFile(filepath.Join(e.view.EvidenceDir, "assistance.json"))
+	if err != nil {
+		t.Fatalf("read assistance.json: %v", err)
+	}
+	body := string(raw)
+	for _, forbidden := range []string{"M-1001", "Alex Morgan", "test-gemini-secret-key-123456"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("assistance.json leaked watched/secret value %q", forbidden)
+		}
+	}
+	if !strings.Contains(body, "[redacted]") {
+		t.Fatalf("expected [redacted] marker in assistance.json, got %s", body)
+	}
+
+	var rec AssistanceRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("decode assistance.json: %v", err)
+	}
+	if rec.Model != DiscoveryModel || rec.Provider != DiscoveryProviderGemini || !rec.Live || rec.EvidenceClass != DiscoveryEvidenceLive {
+		t.Fatalf("unexpected assistance metadata: %+v", rec)
+	}
+	if !rec.Admitted || rec.PriceRevision != CampaignPriceRevision {
+		t.Fatalf("admitted=%v price_revision=%q", rec.Admitted, rec.PriceRevision)
+	}
+	if rec.Usage.InputTokens != 1000 || rec.Usage.CacheReadTokens != 600 || rec.Usage.OutputTokens != 50 || rec.Usage.ReasoningTokens != 10 {
+		t.Fatalf("unexpected usage: %+v", rec.Usage)
+	}
+	// Conservative campaign rates: 400*1500 + 600*1500 + (50+10)*7500 = 1_950_000.
+	wantCharge := int64(400*1500 + 600*1500 + (50+10)*7500)
+	if rec.Budget.Settled != 1 || rec.Budget.SpentNanoUSD != wantCharge {
+		t.Fatalf("budget = %+v, want settled=1 spent=%d", rec.Budget, wantCharge)
+	}
+}
+
+func TestAssistFixtureRehearsalWorksOfflineWithoutKeyOrTestHook(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	nodes := []computer.Node{{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true}}
+	a, e, fake, _ := newAssistTestApp(t, false, nodes)
+	e.assistProviderKind = DiscoveryProviderFixture
+
+	view, err := a.GetSince("run-1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.AssistanceReadiness.Eligible {
+		t.Fatalf("fixture rehearsal should be eligible without GEMINI_API_KEY, got %+v", view.AssistanceReadiness)
+	}
+
+	if err := a.Assist("run-1"); err != nil {
+		t.Fatalf("fixture Assist failed: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "fixture assist to finish", func() bool {
+		v, err := a.GetSince("run-1", 0)
+		return err == nil && !v.AssistanceReadiness.Running && v.AssistanceReadiness.Used
+	})
+
+	if len(fake.sentControls()) != 1 || fake.sentControls()[0].Kind != "assisted_action" {
+		t.Fatalf("expected 1 assisted_action from fixture, got %+v", fake.sentControls())
+	}
+
+	raw, err := os.ReadFile(filepath.Join(e.view.EvidenceDir, "assistance.json"))
+	if err != nil {
+		t.Fatalf("read assistance.json: %v", err)
+	}
+	var rec AssistanceRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("decode assistance.json: %v", err)
+	}
+	if rec.Provider != DiscoveryProviderFixture || rec.Live || rec.EvidenceClass != DiscoveryEvidenceNotLive || rec.Fixture != defaultAssistFixtureName {
+		t.Fatalf("unexpected fixture metadata: %+v", rec)
+	}
+	if !rec.Admitted || rec.PriceRevision != CampaignPriceRevision || len(rec.Events) == 0 {
+		t.Fatalf("unexpected fixture record fields: %+v", rec)
 	}
 }

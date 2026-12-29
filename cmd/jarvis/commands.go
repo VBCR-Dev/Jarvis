@@ -165,13 +165,15 @@ type replayFlags struct {
 	hostBinaryFlags
 	targetFlags
 	runWatchFlags
-	capability string
-	contract   string
-	inputs     string
-	fault      string
-	variant    string
-	assisted   bool
-	unattended bool
+	capability     string
+	contract       string
+	inputs         string
+	fault          string
+	variant        string
+	assisted       bool
+	assistProvider string
+	assistFixture  string
+	unattended     bool
 }
 
 type driftFlags struct {
@@ -342,6 +344,8 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.StringVar(&o.assistProvider, "assist-provider", "gemini", "assisted recovery LLM: gemini (live) or fixture (recorded transcript; evidence labelled not live)")
+			fs.StringVar(&o.assistFixture, "assist-fixture", "", "path to recorded assisted recovery tool transcript for --assist-provider fixture (default: bundled testdata)")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

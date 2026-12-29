@@ -1,0 +1,46 @@
+{
+  "provider": "fixture",
+  "capabilities": [
+    {
+      "provider": "fixture",
+      "model": "gemini-3.8-flash",
+      "context_window": 200000,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": true,
+      "supports_images": true,
+      "supports_reasoning": false
+    }
+  ],
+  "turns": [
+    {
+      "chunks": [
+        {
+          "kind": "tool_call_start",
+          "block_index": 0,
+          "tool_call_id": "a1",
+          "tool_name": "safe_recovery"
+        }
+      ],
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "a1",
+            "name": "safe_recovery",
+            "arguments": {
+              "name": "Dismiss"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 18
+      },
+      "decoding": {}
+    }
+  ]
+}

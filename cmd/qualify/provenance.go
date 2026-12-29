@@ -81,12 +81,23 @@ func bindCampaign(ctx context.Context, root, broker, bank, verifier, scenario st
 	if verifier == "" {
 		verifier = filepath.Join(root, "build", "dcverify"+suffix)
 	}
-	capability, contract := "examples/balance.json", "scenarios/balance-m1001.contract.json"
-	if scenario != "balance" {
-		capability, contract = "examples/create-subaccount.json", "scenarios/subaccount.contract.json"
-	}
 	p := provenance{Files: map[string]fileBinding{}, SourceStatus: "unavailable"}
-	paths := map[string]string{"capability": filepath.Join(root, capability), "contract": filepath.Join(root, contract), "broker": broker, "bank": bank, "verifier": verifier}
+	paths := map[string]string{"broker": broker, "bank": bank, "verifier": verifier}
+	switch scenario {
+	case "balance":
+		paths["capability"] = filepath.Join(root, "examples/balance.json")
+		paths["contract"] = filepath.Join(root, "scenarios/balance-m1001.contract.json")
+	case "gemini-live":
+		paths["contract"] = filepath.Join(root, "scenarios/balance-m1001.contract.json")
+		paths["inputs"] = filepath.Join(root, "scenarios/m1001.inputs.json")
+	case "gemini-assist":
+		paths["capability"] = filepath.Join(root, "examples/create-subaccount.json")
+		paths["contract"] = filepath.Join(root, "scenarios/subaccount.contract.json")
+		paths["inputs"] = filepath.Join(root, "scenarios/m1001.inputs.json")
+	default:
+		paths["capability"] = filepath.Join(root, "examples/create-subaccount.json")
+		paths["contract"] = filepath.Join(root, "scenarios/subaccount.contract.json")
+	}
 	for _, name := range []string{"broker", "bank", "verifier"} {
 		resolved, err := exec.LookPath(paths[name])
 		if err != nil {

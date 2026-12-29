@@ -54,6 +54,8 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
+	AssistProvider string                    `json:"assist_provider,omitempty"`
+	AssistFixture  string                    `json:"assist_fixture,omitempty"`
 	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
@@ -227,17 +229,19 @@ type runEntry struct {
 	// liveSource replaces run as the source of the live part of the view. It is
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
-	liveSource        liveSource
-	cancel            context.CancelFunc
-	session           computer.Session
-	expected          evidence.Request
-	done              chan struct{}
-	assisted          bool
-	assistanceRunning bool
-	assistanceUsed    bool
-	assistCancel      context.CancelFunc
-	frameIndex        map[string]string
-	frameIndexScanned bool
+	liveSource         liveSource
+	cancel             context.CancelFunc
+	session            computer.Session
+	expected           evidence.Request
+	done               chan struct{}
+	assisted           bool
+	assistProviderKind string
+	assistFixturePath  string
+	assistanceRunning  bool
+	assistanceUsed     bool
+	assistCancel       context.CancelFunc
+	frameIndex         map[string]string
+	frameIndexScanned  bool
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -373,12 +377,14 @@ func identifier() (string, error) {
 }
 
 type runAdmission struct {
-	phase             workflow.Phase
-	timeout           time.Duration
-	program           *workflow.Program
-	assisted          bool
-	programGeneration uint64
-	inputs            map[string]workflow.Value
+	phase              workflow.Phase
+	timeout            time.Duration
+	program            *workflow.Program
+	assisted           bool
+	assistProviderKind string
+	assistFixturePath  string
+	programGeneration  uint64
+	inputs             map[string]workflow.Value
 }
 
 func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
@@ -407,13 +413,15 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		view.Capability = spec.program.Capability()
 	}
 	entry := &runEntry{
-		startedAt: time.Now().UTC(),
-		timeout:   spec.timeout,
-		program:   spec.program,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		assisted:  spec.assisted,
-		view:      view,
+		startedAt:          time.Now().UTC(),
+		timeout:            spec.timeout,
+		program:            spec.program,
+		cancel:             cancel,
+		done:               make(chan struct{}),
+		assisted:           spec.assisted,
+		assistProviderKind: spec.assistProviderKind,
+		assistFixturePath:  spec.assistFixturePath,
+		view:               view,
 	}
 	inputs := make(map[string]workflow.Value, len(spec.inputs))
 	for k, v := range spec.inputs {
@@ -536,13 +544,24 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	assistProviderKind, err := normalizeDiscoveryProvider(req.AssistProvider)
+	if err != nil {
+		return "", err
+	}
+	if assistProviderKind == DiscoveryProviderFixture && req.AssistFixture != "" {
+		if _, err := resolveDiscoveryFixture(req.AssistFixture); err != nil {
+			return "", err
+		}
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
-		phase:             "admitted",
-		timeout:           timeout,
-		program:           p,
-		assisted:          req.Assisted,
-		programGeneration: 1,
-		inputs:            req.Inputs,
+		phase:              "admitted",
+		timeout:            timeout,
+		program:            p,
+		assisted:           req.Assisted,
+		assistProviderKind: assistProviderKind,
+		assistFixturePath:  req.AssistFixture,
+		programGeneration:  1,
+		inputs:             req.Inputs,
 	})
 	if err != nil {
 		return "", err

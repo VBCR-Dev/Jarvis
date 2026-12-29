@@ -76,6 +76,10 @@ type report struct {
 	Interactive            bool                     `json:"interactive"`
 	ExpectedBehaviorPasses int                      `json:"expected_behavior_passes"`
 	CampaignPassed         bool                     `json:"campaign_passed"`
+	QualificationStatus    string                   `json:"qualification_status,omitempty"`
+	IncompleteReason       string                   `json:"incomplete_reason,omitempty"`
+	GeminiLive             *geminiLiveReport        `json:"gemini_live,omitempty"`
+	GeminiAssist           *geminiAssistReport      `json:"gemini_assist,omitempty"`
 	Provenance             provenance               `json:"provenance"`
 }
 
@@ -94,7 +98,7 @@ func run() (returnErr error) {
 	tenants := flag.String("tenants", "north,south", "unique tenant list")
 	out := flag.String("out", "evidence/platform-stability.json", "new campaign report; existing path is refused")
 	boundaries := flag.Bool("check-boundaries", false, "check pure replay dependency boundary only")
-	scenario := flag.String("scenario", "balance", "balance, creation, denial, or injected fault")
+	scenario := flag.String("scenario", "balance", "balance, creation, denial, injected fault, gemini-live, or gemini-assist")
 	interactive := flag.Bool("interactive", false, "request exact human approval from an attached terminal; default denies every risky action")
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
 	oracleState := flag.String("oracle-state", "", "independent state file for the attached synthetic bank")
@@ -112,6 +116,11 @@ func run() (returnErr error) {
 	}
 	if err := refuseAgentEnvironment(os.Getenv); err != nil {
 		return err
+	}
+	if isGeminiScenario(*scenario) {
+		if err := refuseExposedCredentials(os.Args, *root, os.Getenv); err != nil {
+			return err
+		}
 	}
 	if runtime.GOOS == "linux" && os.Getenv("XDG_SESSION_TYPE") != "x11" {
 		return errors.New("qualification requires the logged-in X11 desktop session")
@@ -147,6 +156,56 @@ func run() (returnErr error) {
 		return err
 	}
 	defer func() { summarize(&r); returnErr = errors.Join(returnErr, save(*out, r)) }()
+	if *scenario == "gemini-live" {
+		host := &appGeminiHost{app: a, verifier: *verifier}
+		liveRep := runGeminiLiveQualification(ctx, host, geminiLiveOptions{
+			Tenant:     tenantNames[0],
+			Timeout:    *timeout,
+			Provenance: r.Provenance,
+			Secrets:    activeGeminiSecrets(os.Getenv),
+		})
+		r.GeminiLive = &liveRep
+		summarize(&r)
+		if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !r.CampaignPassed {
+			if r.IncompleteReason != "" {
+				return fmt.Errorf("gemini-live qualification incomplete: %s", r.IncompleteReason)
+			}
+			return errors.New("gemini-live qualification failed; see preserved report")
+		}
+		return nil
+	}
+	if *scenario == "gemini-assist" {
+		host := &appGeminiHost{app: a, verifier: *verifier}
+		assistRep := runGeminiAssistQualification(ctx, host, geminiAssistOptions{
+			Tenant:      tenantNames[0],
+			Timeout:     *timeout,
+			Interactive: *interactive,
+			Approver:    human,
+			Provenance:  r.Provenance,
+			Secrets:     activeGeminiSecrets(os.Getenv),
+		})
+		r.GeminiAssist = &assistRep
+		summarize(&r)
+		if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !r.CampaignPassed {
+			if r.IncompleteReason != "" {
+				return fmt.Errorf("gemini-assist qualification incomplete: %s", r.IncompleteReason)
+			}
+			return errors.New("gemini-assist qualification failed; see preserved report")
+		}
+		return nil
+	}
 	haltReason := ""
 	for _, tenant := range tenantNames {
 		for index := 1; index <= *count; index++ {
@@ -262,7 +321,7 @@ func validateOptions(count int, tenants, scenario string, pid uint, oracleState 
 		seen[name] = true
 	}
 	switch scenario {
-	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit":
+	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "gemini-live", "gemini-assist":
 	default:
 		return nil, errors.New("unknown scenario")
 	}
@@ -348,6 +407,24 @@ func faultReached(scenario string, records []computer.Record, denied bool) bool 
 	return false
 }
 func summarize(r *report) {
+	if r.Scenario == "gemini-live" && r.GeminiLive != nil {
+		r.QualificationStatus = r.GeminiLive.Status
+		r.IncompleteReason = r.GeminiLive.IncompleteReason
+		r.ModelRequests = r.GeminiLive.ModelRequests
+		r.CostNanoUSD = r.GeminiLive.CostNanoUSD
+		r.Qualified = r.GeminiLive.Qualified
+		r.CampaignPassed = r.GeminiLive.Qualified
+		return
+	}
+	if r.Scenario == "gemini-assist" && r.GeminiAssist != nil {
+		r.QualificationStatus = r.GeminiAssist.Status
+		r.IncompleteReason = r.GeminiAssist.IncompleteReason
+		r.ModelRequests = r.GeminiAssist.ModelRequests
+		r.CostNanoUSD = r.GeminiAssist.CostNanoUSD
+		r.Qualified = r.GeminiAssist.Qualified
+		r.CampaignPassed = r.GeminiAssist.Qualified
+		return
+	}
 	r.Passed = 0
 	r.Failed = 0
 	r.Blocked = 0

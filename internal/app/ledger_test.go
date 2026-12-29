@@ -65,3 +65,34 @@ func TestOpenCampaignLedgerStopsOnCancelledContext(t *testing.T) {
 		t.Fatalf("ledger=%v err=%v, want nil and context.Canceled", ledger, err)
 	}
 }
+
+// Even a caller that wraps raw gemini.New directly in budget.Provider without
+// campaignGemini must inherit campaignLedgerPrices from openCampaignLedger.
+func TestOpenCampaignLedgerEnforcesConservativePricesOnRawGemini(t *testing.T) {
+	ledger, err := openCampaignLedger(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := gemini.New("", nil)
+	bp := &budget.Provider{Inner: raw, Ledger: ledger}
+	got, ok := bp.PriceOf(DiscoveryModel)
+	if !ok || got != campaignLedgerPrices {
+		t.Fatalf("budget.Provider.PriceOf(%q) = %+v (%v), want %+v", DiscoveryModel, got, ok, campaignLedgerPrices)
+	}
+	req := llm.Request{Model: DiscoveryModel, MaxTokens: 512}
+	conservativeEst, err := bp.Estimate(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainLedger, err := budget.Open(t.Context(), campaignLedgerPath(t.TempDir()), campaignLedgerSoftCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogEst, err := (&budget.Provider{Inner: raw, Ledger: plainLedger}).Estimate(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conservativeEst <= catalogEst*3 {
+		t.Fatalf("conservative estimate %d did not exceed catalog estimate %d", conservativeEst, catalogEst)
+	}
+}
