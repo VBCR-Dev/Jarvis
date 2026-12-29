@@ -46,6 +46,10 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.job.cancel` | process-scoped | - |
 | `jarvis.discovery.start` | process-scoped | - |
 | `jarvis.discovery.get` | process-scoped | - |
+| `jarvis.session.open` | process-scoped | interactive session gateway (defaults to `dry-run`, audio disabled) |
+| `jarvis.session.mode` | process-scoped | epoch-fenced mode transition (`dry-run`, `background`, `drive`, `guide`); `drive` requires human authorization or `--yolo` |
+| `jarvis.session.step` | process-scoped | interactive plan, approve, deny, guide overlay, or opt-in PCM16 voice turn |
+| `jarvis.session.close` | process-scoped | closes session, live voice stream, and flushes session journal |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
@@ -74,6 +78,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 - **Async jobs:** `jarvis.doctor`, `jarvis.evidence.verify`, `jarvis.frame.get` and `jarvis.anchor.create` (and `jarvis.evidence.export`) answer on a host connection with `job_id` and `status: "pending"`; poll `jarvis.job.get` until `succeeded`, `failed` or `cancelled` ([docs/host-jobs.md](docs/host-jobs.md)). A one-shot `jarvis call jarvis.doctor` does that polling itself, bounded by `--timeout`.
 - **Approvals:** by default an agent is refused approval, takeover, credential and sensitive-input operations, and the interactive CLI accepts `approve` only from a terminal. `replay --events` and `discover --events` stream NDJSON and cancel at the first human gate (exit 4).
 - **Yolo mode** (`--yolo` or `JARVIS_AGENT_MODE=yolo`) lets an agent operate Jarvis end to end: it answers gates with NDJSON controls on `--events` stdin, acts, takes over, promotes, and stores inputs. Each agent-operated run is marked (an `operator.json` sidecar, journal actor `agent`, `"operator":"agent"` in the run view), never counts as a human approval, and is refused by `cmd/qualify`.
+- **Interactive sessions** (`jarvis.session.open`, `jarvis.session.mode`, `jarvis.session.step`, `jarvis.session.close`) default to safe `dry-run` mode (zero OS input) and support epoch-fenced mid-session transitions across `dry-run`, `background` (Accessibility-only without stealing focus), `guide` (portable overlay primitives without acting), and `drive` (foreground control requiring explicit human authorization or `--yolo`). Full-duplex PCM16 live voice is opt-in (`voice_enabled: true`), scrubbed through `Manvi`'s `PrivacyPolicy`, metered against the campaign budget ledger, and isolated from deterministic `jarvis.run.start` replays.
 
 ## Consumers
 

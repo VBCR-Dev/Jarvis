@@ -41,9 +41,11 @@ type App struct {
 	inputsMu       sync.Mutex
 	active         string
 	runs           map[string]*runEntry
+	sessions       map[string]*interactiveSession
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	liveProvider   func(string) (LiveSessionProvider, error)
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -263,10 +265,11 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, sessions: map[string]*interactiveSession{}, credentials: credentials.NewResolver()}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.closeAllSessions()
 	a.mu.Lock()
 	c := a.client
 	pending := make([]*runEntry, 0, len(a.runs))

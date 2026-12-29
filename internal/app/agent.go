@@ -131,6 +131,10 @@ var agentOps = map[string]opPolicy{
 	"jarvis.job.cancel":        {class: OpProcessScoped},
 	"jarvis.discovery.start":   {class: OpProcessScoped},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
+	"jarvis.session.open":      {class: OpProcessScoped},
+	"jarvis.session.mode":      {class: OpProcessScoped},
+	"jarvis.session.step":      {class: OpProcessScoped},
+	"jarvis.session.close":     {class: OpProcessScoped},
 }
 
 // safeControls are the jarvis.run.control kinds that can only stop or
@@ -165,6 +169,8 @@ func AgentOps(served []string) []OpInfo {
 			switch {
 			case op == "jarvis.run.control":
 				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
+			case op == "jarvis.session.mode":
+				info.Note = "escalating to drive mode requires explicit human authorization or --yolo operator marking"
 			case p.live:
 				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo"
 			}
@@ -198,6 +204,11 @@ func (a *App) AdmitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	if op == "jarvis.run.control" && mode != AgentModeYolo {
 		if kind, needs := controlNeedsHuman(params); needs {
 			return refuse(ErrAgentRefused, "jarvis.run.control kind %q is not an allowlisted safe control; approve or intervene at a terminal (jarvis replay) or in the workbench", kind)
+		}
+	}
+	if op == "jarvis.session.mode" && mode != AgentModeYolo {
+		if targetMode, needs := sessionModeNeedsHuman(params); needs {
+			return refuse(ErrAgentRefused, "jarvis.session.mode target %q requires explicit human authorization or --yolo operator marking", targetMode)
 		}
 	}
 	switch {
