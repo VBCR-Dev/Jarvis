@@ -19,6 +19,7 @@ type bankSessionOptions struct {
 	ExtraArgs           []string
 	ReadOnlyTargets     []computer.Selector
 	ExpectedTitle       string
+	GuideMode           bool
 	OnAdmission         func(computer.AttachmentReadiness)
 	MismatchError       func(actualTitle string) error
 	IgnoreCleanupErrors bool
@@ -58,10 +59,18 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 		}
 		pid = uint32(bank.cmd.Process.Pid)
 	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
+	// No deadline of Jarvis's own: AttachFocusedReady / AttachGuideReady bounds itself (25 s) and
 	// lets an attempt in flight finish, where a shorter deadline here would cut
 	// it off and retire the broker for a slow window instead of reporting it.
-	session, admission, err := client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	var (
+		session   computer.Session
+		admission computer.AttachmentReadiness
+	)
+	if opts.GuideMode {
+		session, admission, err = client.AttachGuideReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	} else {
+		session, admission, err = client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+	}
 	if opts.OnAdmission != nil {
 		opts.OnAdmission(admission)
 	}

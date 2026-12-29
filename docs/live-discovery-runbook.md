@@ -57,7 +57,7 @@ leg below still needs a credential.
 ## Stage 2 — Live Gemini discovery
 
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes outputs and ladder rationale, and publish bank.balance at revision 1.'
 ```
 
@@ -80,7 +80,7 @@ Note the printed `run <RUN_ID>`. Private journal:
 ## Stage 3 — Optional live continuation
 
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --resume-session .local/discovery/<RUN_ID>/session.json \
   --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
 ```

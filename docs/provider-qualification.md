@@ -19,7 +19,7 @@ above the current promotional rates, and reserves before every HTTP attempt.
 2. Run a live discovery against the synthetic bank:
 
    ```text
-   ./build/jarvis discover --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
+   ./build/jarvis discover --live --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
    ```
 
 3. Inspect that run's desktop journal, masked frames and public model session.
@@ -31,7 +31,7 @@ above the current promotional rates, and reserves before every HTTP attempt.
 4. Continue using the private saved session for that exact run:
 
    ```text
-   ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
+   ./build/jarvis discover --live --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
    ```
 
    Require a new live provider request after restoration and another native

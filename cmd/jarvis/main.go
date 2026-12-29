@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
@@ -99,23 +100,45 @@ func runTraceReplay(_ context.Context, rawOpts any, _ []string, _ io.Reader, std
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(resolve(opts.trace))
+	tracePath := resolve(opts.trace)
+	raw, err := os.ReadFile(tracePath)
 	if err != nil {
 		return err
 	}
-	capBytes, err := os.ReadFile(resolve(opts.capability))
+	var capBytes []byte
+	if opts.capability != "" {
+		capBytes, err = os.ReadFile(resolve(opts.capability))
+		if err != nil {
+			return err
+		}
+	}
+	var inputs map[string]workflow.Value
+	if opts.inputs != "" {
+		inputs, err = readWorkflowInputs(resolve(opts.inputs))
+		if err != nil {
+			return err
+		}
+	}
+	if strings.HasSuffix(tracePath, ".jsonl") {
+		res, err := offline.ReplayEventsJSONL(capBytes, raw, inputs)
+		if err != nil {
+			return err
+		}
+		if opts.table {
+			_, err = io.WriteString(stdout, res.TimingTable)
+			return err
+		}
+		return writeJSON(stdout, res)
+	}
+	res, err := offline.ReplaySteps(capBytes, raw, inputs)
 	if err != nil {
 		return err
 	}
-	inputs, err := readWorkflowInputs(resolve(opts.inputs))
-	if err != nil {
+	if opts.table {
+		_, err = io.WriteString(stdout, res.TimingTable)
 		return err
 	}
-	state, err := offline.Replay(capBytes, raw, inputs)
-	if err != nil {
-		return err
-	}
-	return writeJSON(stdout, state)
+	return writeJSON(stdout, res.State)
 }
 
 func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
@@ -387,6 +410,9 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
+	if opts.live && opts.guide {
+		return &exitError{code: exitUsage, err: errors.New("--live and --guide are mutually exclusive")}
+	}
 	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxDiscoveryTimeout)
 	if err != nil {
 		return err
@@ -418,6 +444,8 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		Provider:      opts.provider,
 		Fixture:       opts.fixture,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
+		Live:          opts.live,
+		Guide:         opts.guide,
 	})
 	if err != nil {
 		return err

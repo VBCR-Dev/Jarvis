@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -192,6 +194,12 @@ func Verify(ctx context.Context, r Request) (Report, error) {
 	}
 	if report.Verdict == "passed" && err != nil {
 		return report, errors.New("verifier process failed despite passed report")
+	}
+	journalPath := filepath.Join(r.ArtifactsRoot, "events.jsonl")
+	if _, statErr := os.Stat(journalPath); statErr == nil {
+		if _, jErr := VerifyJournalFile(journalPath); jErr != nil {
+			return report, fmt.Errorf("evidence journal verification failed: %w", jErr)
+		}
 	}
 	return report, nil
 }

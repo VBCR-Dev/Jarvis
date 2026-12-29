@@ -305,10 +305,13 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 
 Enter a Gemini credential in the workbench, or set `GEMINI_API_KEY` in the process environment yourself. Do not put credentials in capabilities, repository configuration or command arguments. Workbench credentials remain in memory. `discover` registers only scoped desktop observation, typed steps, and capability publication; the model receives no shell, filesystem, oracle, or unrelated network tools.
 
+`jarvis discover` defaults to safe **`dry-run`** mode (read-only observations; no mutating OS actions dispatched). Pass `--live` to explicitly dispatch mutating OS actions, or `--guide` to render non-mutating click-through visual overlays while blocking all mutating verbs at both the Go runtime and native broker boundaries.
+
 ```sh
-./build/jarvis discover --tenant north --task 'Look up the member balance, extract USD money, and publish bank.balance.'
+./build/jarvis discover --live --tenant north --task 'Look up the member balance, extract USD money, and publish bank.balance.'
 ./build/jarvis discover --provider fixture --tenant north --task 'Look up the member balance and publish bank.balance.'
-./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
+./build/jarvis discover --guide --tenant north --task 'Highlight the balance controls without clicking or typing.'
+./build/jarvis discover --live --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
 ```
 
 Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. For live Gemini runs, the initial model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v2`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. The conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)

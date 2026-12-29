@@ -148,6 +148,8 @@ type discoverFlags struct {
 	provider      string
 	fixture       string
 	resumeSession string
+	live          bool
+	guide         bool
 }
 
 type budgetFlags struct {
@@ -186,6 +188,7 @@ type traceReplayFlags struct {
 	capability string
 	inputs     string
 	trace      string
+	table      bool
 }
 
 type verifyFlags struct {
@@ -292,6 +295,8 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
 			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
+			fs.BoolVar(&o.live, "live", false, "dispatch live mutating desktop actions during discovery (default is dry-run)")
+			fs.BoolVar(&o.guide, "guide", false, "run non-mutating visual guide overlay mode; blocks all mutating OS actions")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
@@ -375,7 +380,8 @@ var commandRegistry = []*commandSpec{
 			addRootFlag(fs, &o.rootFlags)
 			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
-			fs.StringVar(&o.trace, "trace", "", "offline trace path")
+			fs.StringVar(&o.trace, "trace", "", "offline trace.json or events.jsonl path")
+			fs.BoolVar(&o.table, "table", false, "render an aligned per-action six-clock latency table from v2 journals")
 			return o
 		},
 		run: runTraceReplay,
