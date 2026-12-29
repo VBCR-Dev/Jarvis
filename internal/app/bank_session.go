@@ -50,9 +50,13 @@ func (a *App) openBankSession(ctx context.Context, opts bankSessionOptions) (*ba
 		if err = os.MkdirAll(bankDir, 0700); err != nil {
 			return nil, err
 		}
+		bankPath := a.cfg.Bank
+		if bankPath == "" {
+			bankPath = filepath.Join(a.cfg.Root, "build", "jarvis-bank")
+		}
 		args := []string{"--tenant", opts.Tenant, "--state", filepath.Join(bankDir, "state.json")}
 		args = append(args, opts.ExtraArgs...)
-		bank, err = startOwnedBank(ctx, a.cfg.Bank, args...)
+		bank, err = startOwnedBank(ctx, bankPath, args...)
 		if err != nil {
 			return nil, err
 		}

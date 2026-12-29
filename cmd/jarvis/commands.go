@@ -238,6 +238,8 @@ type codegenFlags struct {
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	listen   string
+	idleExit time.Duration
 }
 
 type opsFlags struct {
@@ -485,13 +487,15 @@ var commandRegistry = []*commandSpec{
 		name:        "serve",
 		tokens:      []string{"serve"},
 		group:       groupHost,
-		summary:     "Run the stdio JSON-RPC host plane for the workbench",
+		summary:     "Run the stdio or Unix socket JSON-RPC host plane",
 		usage:       "jarvis serve [flags]",
 		serveLogged: true,
 		flags: func(fs *flag.FlagSet) any {
 			o := &serveFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.listen, "listen", "", "Unix domain socket path for persistent daemon mode (default: stdio)")
+			fs.DurationVar(&o.idleExit, "idle-exit", 30*time.Minute, "with --listen: exit after this idle duration (max 24h)")
 			return o
 		},
 		run: runServe,

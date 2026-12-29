@@ -44,6 +44,8 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	approvalGate   InsertApprovalGate
+	inputInjector  InputInjector
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -259,8 +261,12 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Verifier == "" {
 		cfg.Verifier = filepath.Join(root, "build", "dcverify"+suffix)
 	}
+	// Bank is optional so inputs-only deployments run without a jarvis-bank binary.
 	if cfg.Bank == "" {
-		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
+		candidate := filepath.Join(root, "build", "jarvis-bank"+suffix)
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			cfg.Bank = candidate
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil

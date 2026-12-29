@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
@@ -169,7 +170,7 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
@@ -180,7 +181,29 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return err
 	}
 	defer a.Close()
-	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+	serveOpts := serve.Options{HardRules: true, Modules: []serve.Module{a}}
+	if opts.listen != "" {
+		socketPath, pathErr := filepath.Abs(opts.listen)
+		if pathErr != nil {
+			return pathErr
+		}
+		detached := make(chan os.Signal, 1)
+		signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
+		defer signal.Stop(detached)
+		sockSrv, listenErr := serve.ListenSocket(ctx, serve.SocketConfig{
+			Path:     socketPath,
+			Options:  serveOpts,
+			IdleExit: opts.idleExit,
+			Log:      stderr,
+		})
+		if listenErr != nil {
+			return listenErr
+		}
+		_, _ = fmt.Fprintf(stderr, "jarvis serve: listening on %s (pid %d); idle exit %s\n", sockSrv.Path(), os.Getpid(), opts.idleExit)
+		err = sockSrv.Serve(ctx)
+	} else {
+		err = serve.New(stdout, serveOpts).Serve(ctx, stdin)
+	}
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.
 	err = errors.Join(err, shutdownGusset(2*time.Second))
