@@ -9,6 +9,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Internal module revisions are pinned by upstream.lock.json and enforced by cmd/dev/package.go.
+    ignore:
+      - dependency-name: "github.com/bharathvbcr/*"
 
   - package-ecosystem: "cargo"
     directory: "/desktop"
