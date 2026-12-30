@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1359,6 +1358,7 @@ type Diagnostic struct {
 	ProviderCredentials     map[string]bool      `json:"provider_credentials,omitempty"`
 	ProfileCredentialsReady bool                 `json:"profile_credentials_ready,omitempty"`
 	Binaries                map[string]bool      `json:"binaries"`
+	BinaryErrors            map[string]string    `json:"binary_errors,omitempty"`
 	Qualification           string               `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
@@ -1381,10 +1381,30 @@ func gussetStatus(err error) string {
 }
 
 func (a *App) Doctor(ctx context.Context) Diagnostic {
-	d := Diagnostic{Platform: runtime.GOOS, Architecture: runtime.GOARCH, Binaries: map[string]bool{}, Qualification: "not_tested"}
-	for name, path := range map[string]string{"broker": a.cfg.Broker, "bank": a.cfg.Bank, "verifier": a.cfg.Verifier} {
-		info, err := os.Stat(path)
-		d.Binaries[name] = err == nil && info.Mode().IsRegular()
+	d := Diagnostic{
+		Platform:      runtime.GOOS,
+		Architecture:  runtime.GOARCH,
+		Binaries:      map[string]bool{},
+		BinaryErrors:  map[string]string{},
+		Qualification: "not_tested",
+	}
+	for _, spec := range []struct {
+		name string
+		path string
+	}{
+		{name: "broker", path: a.cfg.Broker},
+		{name: "bank", path: a.cfg.Bank},
+		{name: "verifier", path: a.cfg.Verifier},
+	} {
+		if err := probeDoctorBinary(ctx, spec.name, spec.path); err != nil {
+			d.Binaries[spec.name] = false
+			d.BinaryErrors[spec.name] = err.Error()
+		} else {
+			d.Binaries[spec.name] = true
+		}
+	}
+	if len(d.BinaryErrors) == 0 {
+		d.BinaryErrors = nil
 	}
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
