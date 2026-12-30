@@ -14,6 +14,8 @@ const (
 
 	DiagnosticScopeCore      = "core"
 	DiagnosticScopeDiscovery = "discovery"
+
+	expectedBrokerProtocolVersion = 1
 )
 
 // DiagnosticCheck is one structured readiness check reported by App.Doctor.
@@ -27,9 +29,10 @@ type DiagnosticCheck struct {
 }
 
 type brokerProbePayload struct {
-	Platform      string `json:"platform"`
-	Session       string `json:"session"`
-	Accessibility struct {
+	ProtocolVersion *int   `json:"protocol_version,omitempty"`
+	Platform        string `json:"platform"`
+	Session         string `json:"session"`
+	Accessibility   struct {
 		Backend             string `json:"backend"`
 		State               string `json:"state"`
 		AccessKitActivation string `json:"accesskit_activation"`
@@ -201,6 +204,16 @@ func checkBrokerProbe(d Diagnostic) (brokerProbePayload, DiagnosticCheck, bool) 
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusFail,
 			Detail:      fmt.Sprintf("Native broker probe returned invalid JSON: %v", err),
+			Remediation: "Rebuild the native broker binary with `go run ./cmd/dev build`.",
+		}, false
+	}
+	if probe.ProtocolVersion != nil && *probe.ProtocolVersion != expectedBrokerProtocolVersion {
+		return brokerProbePayload{}, DiagnosticCheck{
+			ID:          "broker_probe",
+			Label:       "Native broker probe",
+			Scope:       DiagnosticScopeCore,
+			Status:      DiagnosticStatusFail,
+			Detail:      fmt.Sprintf("Native broker protocol_version=%d (expected %d).", *probe.ProtocolVersion, expectedBrokerProtocolVersion),
 			Remediation: "Rebuild the native broker binary with `go run ./cmd/dev build`.",
 		}, false
 	}
