@@ -44,13 +44,13 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
 		"doctor":          {"root", "broker", "verifier", "bank", "provider", "require-gemini", "require-provider"},
 		"budget":          {"root"},
-		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "contract", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "contract", "resume-session", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
 		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "mode", "assisted", "assist-provider", "assist-model", "assist-base-url", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
-		"run":             {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "threshold", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"run":             {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "threshold", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"browser-check":   {"root", "application", "url", "chrome"},
-		"trace replay":    {"root", "capability", "inputs", "trace"},
+		"trace replay":    {"root", "capability", "inputs", "trace", "table"},
 		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root", "allow-unlocked"},
 		"catalog":         {"root"},
 		"catalog sign":    {"root", "capability", "key", "key-id", "ttl", "out"},
@@ -157,6 +157,10 @@ func TestCommandFlagIsolationExitsUsage(t *testing.T) {
 		{"replay_timeout_negative", []string{"replay", "--timeout", "-5s"}},
 		{"discover_timeout_zero", []string{"discover", "--timeout", "0s"}},
 		{"discover_timeout_negative", []string{"discover", "--timeout", "-1m"}},
+		{"discover_live_and_guide", []string{"discover", "--live", "--guide"}},
+		{"discover_mode_and_live", []string{"discover", "--mode", "dry_run", "--live"}},
+		{"discover_unknown_mode", []string{"discover", "--mode", "live"}},
+		{"run_live_and_guide", []string{"run", "--live", "--guide"}},
 	}
 
 	for _, tc := range cases {

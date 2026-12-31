@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 type commandGroup string
@@ -153,6 +155,45 @@ type discoverFlags struct {
 	fixture       string
 	contract      string
 	resumeSession string
+	modeFlags
+}
+
+// modeFlags choose how runs that nobody has reviewed may act.
+type modeFlags struct {
+	mode  string
+	live  bool
+	guide bool
+}
+
+func addModeFlags(fs *flag.FlagSet, dst *modeFlags, usage string) {
+	fs.StringVar(&dst.mode, "mode", "", "drive|background|dry_run|guide: "+usage)
+	fs.BoolVar(&dst.live, "live", false, "let discovered steps act on the desktop: short for --mode drive")
+	fs.BoolVar(&dst.guide, "guide", false, "draw click-through hints and never act: short for --mode guide")
+}
+
+// session is the chosen mode, or empty for the operation's own default.
+func (f modeFlags) session() (computer.SessionMode, error) {
+	chosen := 0
+	for _, set := range []bool{f.mode != "", f.live, f.guide} {
+		if set {
+			chosen++
+		}
+	}
+	switch {
+	case chosen > 1:
+		return "", &exitError{code: exitUsage, err: errors.New("--mode, --live and --guide are mutually exclusive")}
+	case f.live:
+		return computer.ModeDrive, nil
+	case f.guide:
+		return computer.ModeGuide, nil
+	case f.mode == "":
+		return "", nil
+	}
+	mode, err := computer.ParseExecutionMode(f.mode)
+	if err != nil {
+		return "", &exitError{code: exitUsage, err: err}
+	}
+	return mode, nil
 }
 
 type budgetFlags struct {
@@ -209,6 +250,7 @@ type taskRunFlags struct {
 	fixture       string
 	approvalToken string
 	threshold     float64
+	modeFlags
 }
 
 type driftFlags struct {
@@ -223,6 +265,7 @@ type traceReplayFlags struct {
 	capability string
 	inputs     string
 	trace      string
+	table      bool
 }
 
 type verifyFlags struct {
@@ -367,6 +410,7 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
 			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract the published capability must pass (default: only a declared success)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved discovery journal for continuation (same-provider required when replay/reasoning blocks exist)")
+			addModeFlags(fs, &o.modeFlags, "what the discovery may do: dry_run plans and sends no input; drive acts; background acts without focus; guide draws hints for a person")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
@@ -452,6 +496,7 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
 			fs.StringVar(&o.approvalToken, "approval-token", "", "path to a signed human promotion approval token JSON for a mutating capability, checked against .local/approvers.json; only a person at a terminal may use it")
 			fs.Float64Var(&o.threshold, "threshold", 0.55, "minimum semantic similarity threshold (0..1]")
+			addModeFlags(fs, &o.modeFlags, "how the task may act (default: a matching capability replays in drive, a discovery only plans in dry_run)")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
@@ -500,7 +545,8 @@ var commandRegistry = []*commandSpec{
 			addRootFlag(fs, &o.rootFlags)
 			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
-			fs.StringVar(&o.trace, "trace", "", "offline trace path")
+			fs.StringVar(&o.trace, "trace", "", "offline trace.json or events.jsonl path")
+			fs.BoolVar(&o.table, "table", false, "render an aligned per-action six-clock latency table from v2 journals")
 			return o
 		},
 		run: runTraceReplay,

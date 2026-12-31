@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `jarvis discover`, `jarvis.discovery.start` and the discovery that `jarvis run` falls back to are dry runs unless a mode says otherwise (`--live`, or `mode: "drive"`). A dry run records `planned-capability.json` and publishes nothing.
+- `events.jsonl` records carry `schema_version: 2` and, for timed actions, six clocks from capture to feedback. Version 1 journals still load.
 - An agent-operated replay, discovery or task, whether from `--yolo` or a yolo MCP client on a person's host, refuses a change step unless the policy sets `unattended_change: true`. The shipped bank policy does not. `--unattended` accepts only a revision a person promoted.
 - A discovery is verified against the same held-out lock as a replay before it publishes a capability, and by `jarvis.evidence.verify` afterwards.
 - `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
@@ -25,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Session modes `drive`, `background`, `dry_run` and `guide` for replays, discoveries and tasks. A run that sends no input is marked by `mode.json` and never counts for or against a capability.
+- `jarvis trace replay` reads `events.jsonl`, and `--table` prints its action timings.
 - Model providers (`internal/llmrouter`) for the planner and decider roles of `.local/model-profile.json`: Gemini, Anthropic, Bedrock, OpenAI, xAI, OpenRouter and OpenAI-compatible or local servers, charged to one campaign ledger. A vendor's key goes only to that vendor's host.
 - `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
 - `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.

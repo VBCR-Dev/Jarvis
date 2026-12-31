@@ -51,7 +51,7 @@ and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)).
    `--model` and `--base-url`):
 
    ```text
-   ./build/jarvis discover --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
+   ./build/jarvis discover --live --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
    ```
 
 3. **Ordered observation/tool/result proof**: Inspect that run's desktop
@@ -69,7 +69,7 @@ and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)).
    the private saved session for that exact run with the same provider:
 
    ```text
-   ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
+   ./build/jarvis discover --live --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
    ```
 
    Require a new live provider request after restoration and another native

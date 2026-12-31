@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -264,6 +266,14 @@ func Verify(ctx context.Context, r Request) (Report, error) {
 	}
 	if report.Verdict == "passed" && err != nil {
 		return report, errors.New("verifier process failed despite passed report")
+	}
+	journalPath := filepath.Join(r.ArtifactsRoot, "events.jsonl")
+	// A bundle may have no journal, or one nothing was written to. One that has
+	// records must decode.
+	if info, statErr := os.Stat(journalPath); !errors.Is(statErr, os.ErrNotExist) && (statErr != nil || info.Size() > 0) {
+		if _, jErr := VerifyJournalFile(journalPath); jErr != nil {
+			return report, fmt.Errorf("evidence journal verification failed: %w", jErr)
+		}
 	}
 	return report, nil
 }

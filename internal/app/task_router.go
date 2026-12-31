@@ -56,6 +56,11 @@ type TaskRunRequest struct {
 	ApprovalTokenPath string  `json:"-"`
 	SemanticThreshold float64 `json:"semantic_threshold,omitempty"`
 	TimeoutMS         int64   `json:"timeout_ms,omitempty"`
+	// Mode applies to every run of the task. Empty replays a matching capability
+	// in drive, as jarvis.run.start does, and discovers in dry_run, as
+	// jarvis.discovery.start does: steps nobody has reviewed act only when the
+	// caller says so.
+	Mode computer.SessionMode `json:"mode,omitempty"`
 	// operator is who the task's runs are for: empty for the App's own, or
 	// OperatorAgent. The transport sets it, never the request.
 	operator string
@@ -64,14 +69,17 @@ type TaskRunRequest struct {
 // TaskRunResult reports how the unified router executed the task.
 // LLMCalls counts planner calls; the split decider's are in discovery.json.
 type TaskRunResult struct {
-	RunID        string             `json:"run_id,omitempty"`
-	Route        string             `json:"route"`
-	CapabilityID string             `json:"capability_id,omitempty"`
-	Revision     string             `json:"revision,omitempty"`
-	Similarity   float64            `json:"similarity,omitempty"`
-	FallbackFrom string             `json:"fallback_from,omitempty"`
-	LLMCalls     int                `json:"llm_calls"`
-	Stability    *catalog.Stability `json:"stability,omitempty"`
+	RunID        string  `json:"run_id,omitempty"`
+	Route        string  `json:"route"`
+	CapabilityID string  `json:"capability_id,omitempty"`
+	Revision     string  `json:"revision,omitempty"`
+	Similarity   float64 `json:"similarity,omitempty"`
+	FallbackFrom string  `json:"fallback_from,omitempty"`
+	LLMCalls     int     `json:"llm_calls"`
+	// Mode is the mode of the run RunID names. In dry_run and guide the task was
+	// not carried out.
+	Mode      computer.SessionMode `json:"mode,omitempty"`
+	Stability *catalog.Stability   `json:"stability,omitempty"`
 }
 
 // TaskMatch describes a candidate capability matched by the two-stage router.
@@ -101,6 +109,12 @@ func (r TaskRunRequest) validate() error {
 	if !(r.SemanticThreshold >= 0 && r.SemanticThreshold <= 1) { // NaN fails too
 		return errors.New("semantic_threshold must be within (0,1], or 0 for the default")
 	}
+	if r.Mode != "" && !r.Mode.Valid() {
+		return fmt.Errorf("unsupported mode %q (want dry_run, background, drive, or guide)", r.Mode)
+	}
+	if r.ApprovalTokenPath != "" && r.Mode != "" && !r.Mode.AllowsInput() {
+		return fmt.Errorf("mode %s carries nothing out, so it takes no approval token", r.Mode)
+	}
 	_, err := validateTimeoutMS(r.TimeoutMS, MaxRunTimeout)
 	return err
 }
@@ -119,6 +133,7 @@ func (r TaskRunRequest) discovery() DiscoveryRequest {
 		Fixture:          r.Fixture,
 		ContractPath:     r.ContractPath,
 		TimeoutMS:        min(r.TimeoutMS, MaxDiscoveryTimeout.Milliseconds()),
+		Mode:             r.Mode,
 		skipCatalogRoute: true,
 	}
 }
@@ -419,13 +434,22 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 		Variant:        req.Variant,
 		Assisted:       req.Assisted,
 		TimeoutMS:      req.TimeoutMS,
+		Mode:           req.Mode,
 	}, req.operator, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted, stopOnPause: req.Unattended && watch == nil})
-	res.RunID = view.RunID
+	res.RunID, res.Mode = view.RunID, view.Mode
 	res.Stability = a.storedStability(match.CapabilityID, match.Revision, match.CapabilitySHA)
 	succeeded := replayErr == nil && replaySucceeded(view)
 	failureReason := ""
 	if !succeeded {
 		failureReason = replayFailureReason(view, replayErr)
+	}
+	if req.Mode != "" && !req.Mode.AllowsInput() {
+		// The replay sent no input. Whatever it found says nothing about the
+		// capability, so nothing is learned from it and nothing follows it.
+		if replayErr == nil && !succeeded {
+			replayErr = errors.New(failureReason)
+		}
+		return res, errors.Join(ctx.Err(), replayErr)
 	}
 	clean := a.buildTaskScrubber(binding.Profile, req.Inputs)
 	if view.RunID != "" {
@@ -512,13 +536,16 @@ func (a *App) discoverTask(ctx context.Context, req TaskRunRequest, profile Prof
 		return res, errors.New("no approved capability matches this task, and an unattended task is not discovered: its steps would run without approval")
 	}
 	view, err := a.executeDiscoveryForRouter(ctx, req.discovery(), req.operator, routerWait{watch: watch})
-	res.RunID = view.RunID
+	res.RunID, res.Mode = view.RunID, view.Mode
 	res.LLMCalls = discoveryLLMCalls(view)
 	if err == nil && view.Error != "" {
 		err = errors.New(view.Error)
 	}
 	if err != nil {
 		return res, err
+	}
+	if view.Mode != "" && !view.Mode.AllowsInput() {
+		return res, nil // a plan, or guidance; nothing was discovered to distill
 	}
 	found := view.Capability
 	if found.ID == "" || isDiscoveryProgram(found.ID) || len(found.Steps) == 0 {

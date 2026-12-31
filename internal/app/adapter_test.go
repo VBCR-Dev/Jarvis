@@ -314,6 +314,7 @@ func TestDesktopAdapterStartDriftDiscoverAndEvidence(t *testing.T) {
 	// Publication is gated on evidence verification, so this half needs a verifier.
 	useVerifier(t, a, passingVerifier(t))
 	discID, err := a.Discover(DiscoveryRequest{
+		Mode:     computer.ModeDrive,
 		Tenant:   "browser-portal",
 		Task:     "Read balance",
 		Provider: DiscoveryProviderFixture,

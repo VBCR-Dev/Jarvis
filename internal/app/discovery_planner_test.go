@@ -182,7 +182,7 @@ func TestCatalogRouteThatDriftsStopsAndIsRemembered(t *testing.T) {
 	a, _, _ := setupBrowserDesktopFixture(t, "Diagnostic")
 	useVerifier(t, a, passingVerifier(t))
 	entry := approvedBalance(t, a)
-	id, err := a.Discover(DiscoveryRequest{Tenant: "browser-portal", Task: "run browser.known", PID: 1})
+	id, err := a.Discover(DiscoveryRequest{Tenant: "browser-portal", Task: "run browser.known", PID: 1, Mode: computer.ModeDrive})
 	if err != nil {
 		t.Fatal(err)
 	}

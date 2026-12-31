@@ -106,23 +106,55 @@ func runTraceReplay(_ context.Context, rawOpts any, _ []string, _ io.Reader, std
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(resolve(opts.trace))
+	tracePath := resolve(opts.trace)
+	raw, err := os.ReadFile(tracePath)
 	if err != nil {
 		return err
 	}
-	capBytes, err := os.ReadFile(resolve(opts.capability))
+	var capBytes []byte
+	if opts.capability != "" {
+		capBytes, err = os.ReadFile(resolve(opts.capability))
+		if err != nil {
+			return err
+		}
+	}
+	var inputs map[string]workflow.Value
+	if opts.inputs != "" {
+		inputs, err = readWorkflowInputs(resolve(opts.inputs))
+		if err != nil {
+			return err
+		}
+	}
+	if strings.HasSuffix(tracePath, ".jsonl") {
+		if opts.table {
+			// The clocks need no program, and a discovery journal has many.
+			capBytes = nil
+		}
+		res, err := offline.ReplayEventsJSONL(capBytes, raw, inputs)
+		if err != nil {
+			return err
+		}
+		if opts.table {
+			return writeTimingTable(stdout, res)
+		}
+		return writeJSON(stdout, res)
+	}
+	res, err := offline.ReplaySteps(capBytes, raw, inputs)
 	if err != nil {
 		return err
 	}
-	inputs, err := readWorkflowInputs(resolve(opts.inputs))
-	if err != nil {
-		return err
+	if opts.table {
+		return writeTimingTable(stdout, res)
 	}
-	state, err := offline.Replay(capBytes, raw, inputs)
-	if err != nil {
-		return err
+	return writeJSON(stdout, res.State)
+}
+
+func writeTimingTable(stdout io.Writer, res offline.ReplayResult) error {
+	if res.TimingTable == "" {
+		return errors.New("this trace carries no action timings")
 	}
-	return writeJSON(stdout, state)
+	_, err := io.WriteString(stdout, res.TimingTable)
+	return err
 }
 
 func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
@@ -538,6 +570,10 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 	if err := validatePID(opts.pid); err != nil {
 		return err
 	}
+	sessionMode, err := opts.modeFlags.session()
+	if err != nil {
+		return err
+	}
 	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
 	if err != nil {
 		return err
@@ -588,6 +624,7 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 		ApprovalTokenPath: approvalToken,
 		SemanticThreshold: opts.threshold,
 		TimeoutMS:         durationToTimeoutMS(opts.timeout),
+		Mode:              sessionMode,
 	}
 	// One reader of stdin serves the replay and a discovery that follows it.
 	abort, stopAbort := watchSecondInterrupt(ctx)
@@ -619,6 +656,7 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 	if res.Route == "" {
 		return taskErr
 	}
+	noteHeldMode(stderr, res.Mode)
 	if o.events {
 		err = writeLine(stdout, taskEvent{Event: "task", Task: res})
 	} else {
@@ -636,6 +674,10 @@ type taskEvent struct {
 func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*discoverFlags)
 	if err := validatePID(opts.pid); err != nil {
+		return err
+	}
+	sessionMode, err := opts.modeFlags.session()
+	if err != nil {
 		return err
 	}
 	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxDiscoveryTimeout)
@@ -672,11 +714,23 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		Fixture:       opts.fixture,
 		ContractPath:  opts.contract,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
+		Mode:          sessionMode,
 	})
 	if err != nil {
 		return err
 	}
+	if sessionMode == "" {
+		sessionMode = computer.ModeDryRun // what the App makes of an empty mode
+	}
+	noteHeldMode(stderr, sessionMode)
 	return watchAndExport(ctx, a, id, mode, opts.runWatchFlags, stdin, stdout, stderr)
+}
+
+// noteHeldMode tells a person that a run in this mode carries nothing out.
+func noteHeldMode(stderr io.Writer, mode computer.SessionMode) {
+	if mode != "" && !mode.AllowsInput() {
+		fmt.Fprintf(stderr, "note: mode %s sends no input, so the task is not carried out; pass --live to act\n", mode)
+	}
 }
 
 type watchExportHost interface {

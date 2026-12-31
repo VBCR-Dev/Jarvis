@@ -78,7 +78,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis call jarvis.catalog.list              # one op, one JSON envelope line
 ./build/jarvis call jarvis.doctor                    # background op: call polls it to the end
 ./build/jarvis replay --events --capability examples/balance.json --tenant north
-./build/jarvis discover --events --provider fixture --tenant north --task '...'
+./build/jarvis discover --events --live --provider fixture --tenant north --task '...'
 ./build/jarvis verify --contract CONTRACT --bundle BUNDLE --verifier-sha256 HASH ...
 ./build/jarvis browser-check --application ID --url URL # check a policy's DOM selectors against a page, read-only
 ./build/jarvis mcp                                   # MCP server on stdio (docs/agent-cli.md)
@@ -175,7 +175,7 @@ sequenceDiagram
     participant Verif as DevCouncil Verifier
 
     Note over Op,Verif: Phase 1: Guided Discovery (Optional Model Turns)
-    Op->>Host: jarvis discover --tenant north --task '...'
+    Op->>Host: jarvis discover --live --tenant north --task '...'
     Host->>Desk: Capture scoped observation
     Desk->>Bank: Read AX tree & masked screen
     Bank-->>Desk: Scoped state
@@ -348,6 +348,7 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 - **Changes:** a capability that changes an account runs only with `--capability-id`, and still stops for approval of the exact action.
 - **Verification:** each replay needs an acceptance contract. Jarvis knows the contracts of the bundled bank scenarios; for anything else pass `--contract`.
 - **Drift:** if a read-only replay cannot find one of its controls, it is stopped, the drift is counted against that revision, and the task is discovered again. The new draft revision is preferred from then on. Any other failure is returned and nothing is discovered.
+- **Acting:** a matching capability is replayed on the desktop. A discovery only plans unless you pass `--live`, and the result then says `"mode": "dry_run"`.
 - **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted, or that has no promotion record, is refused. A good replay record ranks a revision higher but does not replace that approval.
 
 Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. It is bounded: past 16 MiB the oldest traces go first. Processes that share a checkout take turns writing it.
@@ -375,10 +376,20 @@ Transcripts have known credentials removed, but not other sensitive speech such 
 
 Enter a Gemini credential in the workbench, or set `GEMINI_API_KEY` in the process environment yourself. Do not put credentials in capabilities, repository configuration or command arguments. Workbench credentials remain in memory. `discover` registers only scoped desktop observation, typed steps, and capability publication; the model receives no shell, filesystem, oracle, or unrelated network tools.
 
+Discovered steps are not reviewed by anyone, so a discovery acts only when you say so. The mode is `--mode` on the command line and `mode` in `jarvis.discovery.start` and `jarvis.task.run`:
+
+- **`dry_run`** (the default): observes, checks every step against the policy and records the plan as `planned-capability.json` beside the evidence. It sends no input and publishes nothing.
+- **`drive`** (`--live`): carries the steps out and can publish a capability. A change still waits for approval.
+- **`background`**: acts through accessibility only and never takes the focus. It needs a native broker that supports modes.
+- **`guide`** (`--guide`): draws click-through highlights for the person operating the application. Steps that act are refused by Jarvis and by the broker.
+
+`jarvis replay --mode` takes the same four values and defaults to `drive`, because a replay runs a reviewed capability under an acceptance contract. A run that sent no input carries `mode.json` in its evidence and is not counted in stability, drift or memory.
+
 ```sh
-./build/jarvis discover --tenant north --task 'Look up the member balance, extract USD money, and publish bank.balance.'
-./build/jarvis discover --provider fixture --tenant north --task 'Look up the member balance and publish bank.balance.'
-./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
+./build/jarvis discover --live --tenant north --task 'Look up the member balance, extract USD money, and publish bank.balance.'
+./build/jarvis discover --live --provider fixture --tenant north --task 'Look up the member balance and publish bank.balance.'
+./build/jarvis discover --guide --tenant north --task 'Highlight the balance controls without clicking or typing.'
+./build/jarvis discover --live --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
 ```
 
 Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. With no other configuration the model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v3`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. For the default model the conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)

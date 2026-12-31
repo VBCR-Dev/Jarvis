@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
@@ -113,7 +114,7 @@ func TestEveryDiscoveryPathIsRecordedAndVerified(t *testing.T) {
 			a, policySHA, root := setupBrowserDesktopFixture(t, "Diagnostic")
 			useVerifier(t, a, passingVerifier(t))
 			approvedBalance(t, a)
-			req := DiscoveryRequest{Tenant: "browser-portal", Task: tc.task, PID: 1}
+			req := DiscoveryRequest{Tenant: "browser-portal", Task: tc.task, PID: 1, Mode: computer.ModeDrive}
 			if !tc.routed {
 				req.Provider, req.Fixture = DiscoveryProviderFixture, writeTranscript(t, root, tc.calls...)
 			}

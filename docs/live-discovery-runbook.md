@@ -26,10 +26,13 @@ Must prove: binaries exist under `build/`, accessibility and selected-window
 capture are available in this launch environment. Credential presence alone is
 not proof of provider access.
 
+Every stage passes `--live`. Without it `jarvis discover` is a dry run: it
+records a plan, sends no input and publishes nothing, which qualifies nothing.
+
 ## Stage 1 — Offline fixture rehearsal (optional, not live)
 
 ```sh
-./build/jarvis discover --provider fixture --tenant north \
+./build/jarvis discover --live --provider fixture --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes/outputs/ladder, and publish bank.balance at revision 1.'
 ```
 
@@ -60,7 +63,7 @@ This stage qualifies the default planner. For another one, pass its `--provider`
 and `--model`, set its key variable, and expect those names in `discovery.json`.
 
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes outputs and ladder rationale, and publish bank.balance at revision 1.'
 ```
 
@@ -83,7 +86,7 @@ Note the printed `run <RUN_ID>`. Private journal:
 ## Stage 3 — Optional live continuation
 
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --resume-session .local/discovery/<RUN_ID>/session.json \
   --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
 ```

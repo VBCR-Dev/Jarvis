@@ -50,6 +50,9 @@ type DiscoveryRequest struct {
 	// decider's step_done question and for its other questions.
 	DoneModel string `json:"done_model,omitempty"`
 	RiskModel string `json:"risk_model,omitempty"`
+	// Mode is how the discovery may act. Empty is dry_run: it observes, checks
+	// and records a plan, and sends no input. Only drive and background act.
+	Mode computer.SessionMode `json:"mode,omitempty"`
 	// skipCatalogRoute is set by the task router, which has already matched the
 	// catalog: a drifted capability must not be picked again by the pre-loop one.
 	skipCatalogRoute bool
@@ -93,6 +96,10 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 		return "", err
 	}
 	if err := a.ctx.Err(); err != nil {
+		return "", err
+	}
+	var err error
+	if req.Mode, err = computer.ParseExecutionMode(string(req.Mode)); err != nil {
 		return "", err
 	}
 	timeout, err := validateTimeoutMS(req.TimeoutMS, MaxDiscoveryTimeout)
@@ -144,6 +151,9 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 	if err != nil {
 		return "", err
 	}
+	if req.Mode == computer.ModeGuide {
+		route.Exact = nil // a replay would only draw it; the guide has to explain it
+	}
 	if route.Exact == nil && keyErr != nil {
 		// Only a run that will ask the model needs its key.
 		return "", keyErr
@@ -153,6 +163,7 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 		timeout:  timeout,
 		inputs:   req.Inputs,
 		operator: operator,
+		mode:     req.Mode,
 	})
 	if err != nil {
 		return "", err
@@ -163,6 +174,7 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 	e.application = binding.Profile.Application
 	e.tenant = binding.Profile.Tenant
 	e.view.DiscoveryProgress = &DiscoveryProgress{
+		Mode:          req.Mode,
 		MaxModelSteps: discoveryMaxModelSteps,
 		MaxActions:    discoveryMaxActions,
 		Budget:        discoveryBudgetSummary(budget.Snapshot{}),
@@ -227,9 +239,19 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		return
 	}
 	var recorder *Recorder
-	defer func() { a.rememberRun(ctx, e, binding, "discovery", recorder, failure) }()
+	acts := req.Mode.AllowsInput()
+	defer func() {
+		if acts {
+			a.rememberRun(ctx, e, binding, "discovery", recorder, failure)
+		}
+	}()
 	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.runOperator(e))
 	if err != nil {
+		failure = err
+		return
+	}
+	if err = writeModeSidecar(e.view.EvidenceDir, req.Mode); err != nil {
+		recorder.file.Close()
 		failure = err
 		return
 	}
@@ -248,6 +270,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		case fast.completed && failure == nil:
 			// One plain command ran and froze nothing. Its own result stands;
 			// no verdict is claimed for it.
+		case !acts && failure == nil:
+			// Nothing was meant to run, so there is a plan and no verdict.
+			finalResult.State.RunID = e.view.RunID
+			finalResult.State.Phase = workflow.Completed
 		default:
 			if failure != nil {
 				finalResult.Error = clean(failure.Error())
@@ -290,6 +316,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		WindowMatcher:   binding.Profile.windowMatcher(),
 		Sandbox:         binding.Policy.CompileSandboxManifest(),
+		Mode:            req.Mode,
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
@@ -327,6 +354,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	clean = func(text string) string {
 		return redactWatched(scrubber.Clean(text), privacy.Watched)
 	}
+	recorder.setScrubber(clean)
 	log := session.NewLog()
 	if req.ResumeSession != "" {
 		raw, err := readBounded(a.resolve(req.ResumeSession), 32<<20)
@@ -375,6 +403,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		privacy:    privacy,
 		binding:    binding,
 		unattended: unattended,
+		mode:       req.Mode,
+		clocks:     &discoveryClocks{},
 		task:       req.Task,
 		params:     params,
 		inputs:     req.Inputs,
@@ -453,6 +483,17 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 		catalogCapabilityID = exact.Entry.ID
 		exec.binding = exact.Binding
+		route.Exact = &exact
+	}
+	switch {
+	case route.Exact != nil && !acts:
+		// The approved capability is the plan; a dry run does not replay it.
+		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, plannedCapabilityFile), route.Exact.Program.Bytes()); err != nil {
+			failure = err
+			return
+		}
+	case route.Exact != nil:
+		exact := *route.Exact
 		readOnly := isReadOnlyCapability(exact.Program.Capability())
 		if readOnly {
 			// Nobody has to be watching: a control that is gone ends the run.
@@ -476,7 +517,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			e.view.Capability = exact.Program.Capability()
 			e.mu.Unlock()
 		}
-	} else {
+	default:
 		opened, err = openPlannerProvider(planner, req.Fixture, a.credentials, auth, clean)
 		if err != nil {
 			failure = err
@@ -509,10 +550,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 	}
 	published := publishedResult != nil
-	if route.Exact == nil {
+	if route.Exact == nil && acts {
 		a.rememberDiscovery(req, binding.Profile, e, exec, params, clean, failure)
 	}
-	if !published && !fast.completed && failure == nil {
+	if acts && !published && !fast.completed && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
 	}
 	// A cancelled run must still record what it spent, so the evidence read
@@ -536,6 +577,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	}
 	e.mu.Unlock()
 	identity := discoveryIdentity(planner, opened, route.Exact != nil, fast.completed)
+	if !acts {
+		// A plan nobody carried out is no evidence of a live run.
+		identity.Live, identity.EvidenceClass = false, DiscoveryEvidenceNotLive
+	}
 	// A published capability was never run as a whole, so its bundle carries the
 	// success the model declared. The default contract asks for nothing more.
 	outcomeBasis, acceptance := "", "caller"
@@ -553,6 +598,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Model               string          `json:"model"`
 		PromptRevision      string          `json:"prompt_revision"`
 		Provider            string          `json:"provider"`
+		Mode                string          `json:"mode"`
 		Fixture             string          `json:"fixture,omitempty"`
 		Live                bool            `json:"live"`
 		EvidenceClass       string          `json:"evidence_class"`
@@ -580,6 +626,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Model:               identity.Model,
 		PromptRevision:      DiscoveryPromptRevision,
 		Provider:            identity.Provider,
+		Mode:                string(req.Mode),
 		Fixture:             opened.Fixture,
 		Live:                identity.Live,
 		EvidenceClass:       identity.EvidenceClass,
@@ -650,6 +697,9 @@ func registerDiscoveryTools(registry *tools.Registry, exec *discoveryExecutor, p
 			{"catalog_search", "Search approved, human-promoted catalog capabilities for the active application and return capability metadata and stable selector hints.", catalogSearchSchema},
 			{"capability_invoke", "Invoke an approved, human-promoted catalog capability by ID (and optional revision) after enforcing unattended and human-promotion gates.", capabilityInvokeSchema},
 		}...)
+	}
+	if exec.mode == computer.ModeGuide {
+		offered = append(offered, struct{ name, description, schema string }{guideOverlayTool, "Draw a click-through guide overlay (highlight, pointer, callout, clear) over the target window for the person operating it. It never takes the focus and never acts. Coordinates are the ones the observation reports.", guideOverlaySchema})
 	}
 	for _, tool := range offered {
 		if err := registry.Register(tools.Tool{
@@ -733,7 +783,7 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	for _, p := range exec.params {
 		names = append(names, p.Name)
 	}
-	prompt := exec.clean(discoveryInitialPrompt(task.text, names, exec.hints)) + hint
+	prompt := exec.clean(discoveryInitialPrompt(task.text, names, exec.hints)) + hint + discoveryModePrompt(exec.mode)
 	if task.memory != "" {
 		prompt += "\n\n" + task.memory
 	}

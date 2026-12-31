@@ -255,6 +255,10 @@ underscores (`jarvis_run_list`), for clients that allow no dots.
   operations admitted: a person's decisions stay refused, `run.control` takes
   only the safe kinds, and path params must resolve inside the root and outside
   `.local/`.
+- `jarvis.discovery.start` and a `jarvis.task.run` that discovers send no input
+  unless `mode` is `drive` or `background`. Without `mode` a discovery is a dry
+  run: read `mode` in the run view or the task result before you report a task
+  as done.
 - `provider` and `base_url` (`jarvis.discovery.start`, `jarvis.task.run`), and
   `assist_provider` and `assist_base_url` (`jarvis.run.start`), are refused
   outside yolo mode, because they choose which host is sent the screen. Only the

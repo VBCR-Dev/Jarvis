@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -143,5 +145,75 @@ func TestReplayStepOmitsBefore(t *testing.T) {
 	}
 	if _, ok := fields["before"]; ok {
 		t.Fatal("ReplayStep still encodes a before state")
+	}
+}
+
+func TestReplayEventsJSONLDecodesV1AndV2WithAlignedSixClockTable(t *testing.T) {
+	capBytes, err := os.ReadFile("../../examples/balance.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := workflow.Compile(capBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := workflow.NewState(p, "run-ev", "sess-ev", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev1 := workflow.Event{Sequence: 1, RunID: "run-ev", SessionID: "sess-ev", Epoch: 1, NextEpoch: 2, Kind: "pause", Reason: "pause"}
+	s1, _, err := workflow.Reduce(p, initial, ev1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev2 := workflow.Event{Sequence: 2, RunID: "run-ev", SessionID: "sess-ev", Epoch: 2, Kind: "cancel", Reason: "cancel"}
+	s2, _, err := workflow.Reduce(p, s1, ev2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy v1 events.jsonl (no schema_version, no timing).
+	v1Rec1, _ := json.Marshal(computer.Record{Kind: "event", ActionID: "run-ev:1", Actor: "automation", Epoch: 1, Event: &ev1})
+	v1Rec2, _ := json.Marshal(computer.Record{Kind: "event", ActionID: "run-ev:2", Actor: "automation", Epoch: 2, Event: &ev2})
+	v1Raw := append(append(v1Rec1, '\n'), append(v1Rec2, '\n')...)
+	resV1, err := ReplayEventsJSONL(capBytes, v1Raw, nil)
+	if err != nil {
+		t.Fatalf("ReplayEventsJSONL v1 failed: %v", err)
+	}
+	if resV1.SchemaVersion != computer.RecordSchemaV1 || !reflect.DeepEqual(resV1.State, s2) {
+		t.Fatalf("v1 replay mismatch: version=%d state=%+v want=%+v", resV1.SchemaVersion, resV1.State, s2)
+	}
+	if len(resV1.Timings) != 0 || resV1.TimingTable != "" {
+		t.Fatalf("expected empty timings for v1 journal, got %+v", resV1.Timings)
+	}
+
+	// Versioned v2 events.jsonl with embedded six-clock timings.
+	timing1 := &computer.ActionTiming{
+		ObservationMS: 12, TransportMS: 2, InferenceMS: 45, DispatchMS: 6,
+		AppResponseMS: 18, FeedbackMS: 3, LineMS: 86, TotalMS: 88,
+		Action: "step_01", Mode: "live", Label: "Search",
+	}
+	timing2 := &computer.ActionTiming{
+		ObservationMS: 10, TransportMS: 1, InferenceMS: 30, DispatchMS: 0,
+		AppResponseMS: 0, FeedbackMS: 2, LineMS: 43, TotalMS: 43,
+		Action: "overlay_highlight", Mode: "guide", Label: "Target",
+	}
+	v2Rec1, _ := json.Marshal(computer.Record{SchemaVersion: computer.RecordSchemaV2, Kind: "event", Stage: "desktop_step", ActionID: "run-ev:1", Actor: "automation", Epoch: 1, Event: &ev1, Timing: timing1})
+	v2Rec2, _ := json.Marshal(computer.Record{SchemaVersion: computer.RecordSchemaV2, Kind: "event", Stage: "guide_overlay", ActionID: "run-ev:2", Actor: "discovery", Epoch: 2, Event: &ev2, Timing: timing2})
+	v2Raw := append(append(v2Rec1, '\n'), append(v2Rec2, '\n')...)
+	resV2, err := ReplayEventsJSONL(capBytes, v2Raw, nil)
+	if err != nil {
+		t.Fatalf("ReplayEventsJSONL v2 failed: %v", err)
+	}
+	if resV2.SchemaVersion != computer.RecordSchemaV2 || !reflect.DeepEqual(resV2.State, s2) {
+		t.Fatalf("v2 replay mismatch: version=%d state=%+v want=%+v", resV2.SchemaVersion, resV2.State, s2)
+	}
+	if len(resV2.Timings) != 2 {
+		t.Fatalf("len(Timings) = %d, want 2", len(resV2.Timings))
+	}
+	for _, wantCol := range []string{"ACTION", "MODE", "OBS(ms)", "XPORT(ms)", "INFER(ms)", "DISP(ms)", "APP(ms)", "FDBK(ms)", "LINE(ms)", "TOTAL(ms)", "step_01", "live", "overlay_highlight", "guide"} {
+		if !strings.Contains(resV2.TimingTable, wantCol) {
+			t.Errorf("TimingTable missing %q:\n%s", wantCol, resV2.TimingTable)
+		}
 	}
 }

@@ -452,6 +452,8 @@ pub struct Workbench {
     package_name: String,
     key: String,
     discovery_task: String,
+    /// Lets a discovery act on the desktop. Off, it only records a plan.
+    discovery_live: bool,
     discovery_member: String,
     discovery_subaccount: String,
     discovery_id: String,
@@ -580,6 +582,7 @@ impl Workbench {
             package_name: "capability".into(),
             key: String::new(),
             discovery_task: String::new(),
+            discovery_live: false,
             discovery_member: "M-1001".into(),
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
@@ -5310,6 +5313,13 @@ impl Workbench {
             64,
             false,
         );
+        ui.checkbox(
+            &mut self.discovery_live,
+            "Let the discovery act on the desktop",
+        );
+        if !self.discovery_live {
+            ui.small("Dry run: the steps are checked and recorded as a plan. No input is sent and nothing is published.");
+        }
         let discovery_gate = gates::start_discovery(StartDiscoveryGateInput {
             gemini_configured,
             task_empty: self.discovery_task.trim().is_empty(),
@@ -5385,7 +5395,12 @@ impl Workbench {
         if self.discovery_member.trim().is_empty() {
             return Err("A member ID is required for bank discovery.".into());
         }
-        let mut params = json!({"tenant":self.tenant,"inputs":{"member_id":{"type":"string","text":self.discovery_member}}});
+        let mode = if self.discovery_live {
+            "drive"
+        } else {
+            "dry_run"
+        };
+        let mut params = json!({"tenant":self.tenant,"mode":mode,"inputs":{"member_id":{"type":"string","text":self.discovery_member}}});
         if !self.discovery_subaccount.is_empty() {
             params["inputs"]["subaccount_name"] =
                 json!({"type":"string","text":self.discovery_subaccount});
@@ -8712,6 +8727,15 @@ mod tests {
                 .query_by_label("Technical details (JSON) · 128 KiB preview limit")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn discovery_acts_only_when_asked_to() {
+        let (mut app, _input, _output) = app();
+        app.discovery_member = "M-1001".into();
+        assert_eq!(app.discovery_inputs().unwrap()["mode"], "dry_run");
+        app.discovery_live = true;
+        assert_eq!(app.discovery_inputs().unwrap()["mode"], "drive");
     }
 
     #[test]

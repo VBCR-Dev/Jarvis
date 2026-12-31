@@ -23,6 +23,7 @@ type desktopJournal struct {
 	records      int
 	imageBytes   int64
 	journalBytes int64
+	scrubber     func(string) string
 	// sync is the only flush the journal issues: frame files, tree files and the
 	// event line all go through it. It is (*os.File).Sync (F_FULLFSYNC on
 	// darwin) except where a test counts the flushes.
@@ -35,6 +36,12 @@ func openDesktopJournal(dir string) (*desktopJournal, error) {
 		return nil, err
 	}
 	return &desktopJournal{dir: dir, file: f, sync: (*os.File).Sync}, nil
+}
+
+func (j *desktopJournal) setScrubber(fn func(string) string) {
+	if j != nil {
+		j.scrubber = fn
+	}
 }
 
 // encodeLine is the bytes of one events.jsonl line (without the newline) and
@@ -56,6 +63,16 @@ func (j *desktopJournal) append(record computer.Record, frameSequence uint64) (c
 	j.records++
 	if j.records > 4096 {
 		return record, nil, errors.New("run evidence record limit exceeded")
+	}
+	if record.SchemaVersion == 0 {
+		record.SchemaVersion = computer.RecordSchemaV2
+	}
+	if record.Timing != nil {
+		t := record.Timing.Scrub(j.scrubber)
+		if err := t.Validate(); err != nil {
+			return record, nil, err
+		}
+		record.Timing = &t
 	}
 	artifacts := []evidence.Artifact{}
 	if record.Kind == "observation" && record.Observation != nil {

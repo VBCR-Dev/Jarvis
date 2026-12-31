@@ -249,9 +249,36 @@ type DiscoveryBudgetSummary struct {
 	RemainingUSD     string `json:"remaining_usd,omitempty"`
 }
 
+// DiscoveryClockSummary aggregates live six-clock latency telemetry for a discovery run.
+// Every field is an exported value type so ownedCopy copies RunView with no hidden references.
+type DiscoveryClockSummary struct {
+	Samples       int                   `json:"samples"`
+	Last          computer.ActionTiming `json:"last"`
+	ObservationMS int64                 `json:"observation_ms"`
+	TransportMS   int64                 `json:"transport_ms"`
+	InferenceMS   int64                 `json:"inference_ms"`
+	DispatchMS    int64                 `json:"dispatch_ms"`
+	AppResponseMS int64                 `json:"app_response_ms"`
+	FeedbackMS    int64                 `json:"feedback_ms"`
+	TotalMS       int64                 `json:"total_ms"`
+}
+
+func (s *DiscoveryClockSummary) add(t computer.ActionTiming) {
+	s.Samples++
+	s.Last = t
+	s.ObservationMS += t.ObservationMS
+	s.TransportMS += t.TransportMS
+	s.InferenceMS += t.InferenceMS
+	s.DispatchMS += t.DispatchMS
+	s.AppResponseMS += t.AppResponseMS
+	s.FeedbackMS += t.FeedbackMS
+	s.TotalMS += t.TotalMS
+}
+
 // DiscoveryProgress reports live telemetry for an active or completed discovery run.
 // Every field is an exported value type so ownedCopy copies RunView with no hidden references.
 type DiscoveryProgress struct {
+	Mode           computer.SessionMode   `json:"mode,omitempty"`
 	ModelSteps     int                    `json:"model_steps"`
 	MaxModelSteps  int                    `json:"max_model_steps"`
 	DesktopActions int                    `json:"desktop_actions"`
@@ -261,6 +288,7 @@ type DiscoveryProgress struct {
 	LastToolStatus string                 `json:"last_tool_status,omitempty"`
 	Usage          DiscoveryUsage         `json:"usage"`
 	ElapsedMS      int64                  `json:"elapsed_ms"`
+	Clocks         DiscoveryClockSummary  `json:"clocks"`
 	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
 

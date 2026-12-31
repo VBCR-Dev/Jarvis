@@ -238,6 +238,7 @@ func (p *linePlanner) Stream(ctx context.Context, req llm.Request) (llm.Stream, 
 		}}, nil
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
+	p.exec.clocks.noteRequest(time.Now())
 	inner, err := p.inner.Stream(streamCtx, req)
 	if err != nil {
 		cancel()
@@ -452,7 +453,7 @@ func (s *linePlannerStream) Response() (llm.Response, error) {
 	if err != nil {
 		return llm.Response{Usage: response.Usage}, s.fail(err)
 	}
-	if s.done && s.planner.exec.isPublished() {
+	if s.done && s.planner.exec.isSettled() {
 		s.planner.mu.Lock()
 		s.planner.finished = true
 		s.planner.mu.Unlock()

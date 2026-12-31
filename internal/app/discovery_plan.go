@@ -159,6 +159,7 @@ type planRunEnv struct {
 	// against, wherever it came from.
 	Binding    tenantBinding
 	Unattended bool
+	Mode       computer.SessionMode
 	Desktop    computer.Desktop
 	Session    *computer.Session
 	Privacy    computer.PrivacyPolicy
@@ -193,6 +194,7 @@ func executeDiscoveryProgram(
 		Inputs:   env.Inputs,
 		Desktop:  env.Desktop,
 		Session:  *env.Session,
+		Mode:     env.Mode,
 		Privacy:  env.Privacy,
 		OnRecord: env.OnRecord,
 	})

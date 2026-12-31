@@ -139,6 +139,29 @@ func TestMain(m *testing.M) {
 				TargetID string        `json:"target_id"`
 				Node     computer.Node `json:"node"`
 			}{"balance", nodes[1]})
+		case "overlay":
+			var cmd computer.OverlayCommand
+			if err := json.Unmarshal(r.Payload, &cmd); err != nil {
+				os.Exit(3)
+			}
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_OVERLAY_LOG"); path != "" {
+				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(4)
+				}
+				_, writeErr := f.WriteString(string(r.Payload) + "\n")
+				if err := f.Close(); err != nil || writeErr != nil {
+					os.Exit(4)
+				}
+			}
+			result, encodeErr = json.Marshal(computer.OverlayReceipt{
+				ActionID:       cmd.ActionID,
+				Verb:           cmd.Verb,
+				Rendered:       true,
+				ClickThrough:   true,
+				FocusPreserved: true,
+				DispatchedAtMS: uint64(time.Now().UnixMilli()),
+			})
 		case "detach":
 			if path := os.Getenv("JARVIS_DIAGNOSTIC_DETACH_EPOCH_LOG"); path != "" {
 				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)

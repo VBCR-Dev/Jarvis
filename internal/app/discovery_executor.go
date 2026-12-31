@@ -42,14 +42,18 @@ type discoveryExecutor struct {
 	privacy    computer.PrivacyPolicy
 	binding    tenantBinding
 	unattended bool
-	task       string
-	params     []workflow.Parameter
-	inputs     map[string]workflow.Value
-	clean      func(string) string
-	entry      *runEntry
-	cancel     context.CancelFunc
-	recorder   *Recorder
-	record     func(computer.Record) error
+	// mode is the session's mode. A dry run plans its steps and a guide draws
+	// for a person; neither carries a step out. Empty means drive.
+	mode     computer.SessionMode
+	clocks   *discoveryClocks
+	task     string
+	params   []workflow.Parameter
+	inputs   map[string]workflow.Value
+	clean    func(string) string
+	entry    *runEntry
+	cancel   context.CancelFunc
+	recorder *Recorder
+	record   func(computer.Record) error
 	// publish verifies and freezes a capability; last is the result of the
 	// latest program that ran.
 	publish func(ctx context.Context, c workflow.Capability, last computer.RunResult) ([]byte, error)
@@ -69,6 +73,8 @@ type discoveryExecutor struct {
 	actions   int
 	committed int
 	published bool
+	planned   bool // a dry run has written its plan
+	overlays  int
 	last      *computer.Observation
 	shown     *computer.Observation // the latest capture given to the model
 	result    computer.RunResult
@@ -100,6 +106,7 @@ func (x *discoveryExecutor) startAXWakeup(ctx context.Context) {
 func (x *discoveryExecutor) execute(ctx context.Context, name string, arguments json.RawMessage) discoveryToolResult {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	x.clocks.noteAnswer(time.Now())
 	switch name {
 	case "desktop_observe":
 		o, err := x.capture(ctx)
@@ -120,6 +127,12 @@ func (x *discoveryExecutor) execute(ctx context.Context, name string, arguments 
 			return toolError("%s", x.clean(err.Error()))
 		}
 		return x.plan(ctx, args.Steps)
+	case guideOverlayTool:
+		var args discoveryOverlayArgs
+		if err := workflow.DecodeStrict(arguments, &args); err != nil {
+			return toolError("%s", x.clean(err.Error()))
+		}
+		return x.overlay(ctx, args)
 	case "catalog_search":
 		var args catalogSearchArgs
 		if len(arguments) > 0 {
@@ -183,6 +196,14 @@ func (x *discoveryExecutor) isPublished() bool {
 	return x.published
 }
 
+// isSettled reports that the discovery froze a capability, or in a dry run its
+// plan, so there is nothing left to ask the model.
+func (x *discoveryExecutor) isSettled() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.published || x.planned
+}
+
 // stopped is the failure of an executed step that ended the discovery.
 func (x *discoveryExecutor) stopped() error {
 	x.mu.Lock()
@@ -223,15 +244,21 @@ func (x *discoveryExecutor) observe(ctx context.Context) (computer.Observation, 
 }
 
 func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, error) {
+	start := time.Now()
 	o, err := observeWithAXWakeup(ctx, x.desktop, x.session, x.privacy, x.wakeup)
 	if err != nil {
 		return computer.Observation{}, err
 	}
+	end := time.Now()
+	x.clocks.noteCapture(start, end)
+	clock := computer.NewActionClock("desktop_observe", string(x.mode))
+	clock.SetStageTimes(start, end, end, end, end, end, end, end)
+	timing := x.noteClock(clock.Build())
 	x.last = &o
 	x.entry.mu.Lock()
 	x.entry.view.Observation = &o
 	x.entry.mu.Unlock()
-	if err := x.record(computer.Record{Kind: "observation", Stage: "discovery_capture", Epoch: x.session.Epoch, Actor: "discovery", ActionID: x.lastAction(), Observation: &o}); err != nil {
+	if err := x.record(computer.Record{Kind: "observation", Stage: "discovery_capture", Epoch: x.session.Epoch, Actor: "discovery", ActionID: x.lastAction(), Observation: &o, Timing: &timing}); err != nil {
 		return computer.Observation{}, err
 	}
 	return o, nil
@@ -265,6 +292,7 @@ func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Pr
 	obs, result, err := executeDiscoveryProgram(ctx, planRunEnv{
 		Binding:    x.binding,
 		Unattended: x.unattended,
+		Mode:       x.mode,
 		Desktop:    x.desktop,
 		Session:    &x.session,
 		Privacy:    x.privacy,
@@ -295,6 +323,9 @@ func (x *discoveryExecutor) ready() error {
 	if x.published {
 		return errors.New("capability already frozen")
 	}
+	if x.planned {
+		return errors.New("the dry run already wrote its plan")
+	}
 	return x.stopErr
 }
 
@@ -314,6 +345,12 @@ func (x *discoveryExecutor) plan(ctx context.Context, planned []discoveryStepArg
 		x.committed++
 		return discoveryToolResult{Result: tools.Result{Text: "recorded conclude " + planned[0].Outcome}}
 	}
+	if held, ok := x.holdForMode(compiled); ok {
+		if !held.IsError {
+			x.spend(compiled.ActionCount)
+		}
+		return held
+	}
 	if x.checkRisk(ctx, compiled) {
 		return toolError("a risk check flagged this step, so it was not dispatched; observe again and choose another control")
 	}
@@ -327,14 +364,13 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 	if x.last != nil {
 		before = AXElementFingerprint(x.last.Nodes)
 	}
+	dispatchStart := time.Now()
 	o, err := x.runProgram(ctx, compiled.Program, compiled.Capability)
 	if err != nil {
 		return toolError("%s", err)
 	}
-	for name, selector := range compiled.Targets {
-		x.targets[name] = selector
-	}
-	x.steps = append(x.steps, compiled.Steps...)
+	dispatchEnd := time.Now()
+	x.keep(compiled)
 	if x.axPushed {
 		waitCtx, stop := context.WithTimeout(ctx, discoverySettleWait)
 		_, changed, _ := x.wakeup.WaitForChange(waitCtx, before, nil)
@@ -352,6 +388,9 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		o = &fresh
 	}
 	x.last = o
+	if err := x.recordStep("action_timing", "desktop_step", compiled.Steps[len(compiled.Steps)-1], compiled, dispatchStart, dispatchEnd, ""); err != nil {
+		return toolError("%s", x.clean(err.Error()))
+	}
 	res := x.show(*o)
 	out := discoveryToolResult{Result: res}
 	x.verifySteps(ctx, compiled, o, &out)
@@ -390,6 +429,12 @@ func (x *discoveryExecutor) invoke(ctx context.Context, args capabilityInvokeArg
 	reused, err := reuseCatalogSteps(matched.Program.Capability(), x.actions)
 	if err != nil {
 		return toolError("%s", x.clean(err.Error()))
+	}
+	if held, ok := x.holdForMode(reused); ok {
+		if !held.IsError {
+			x.spend(reused.ActionCount)
+		}
+		return held
 	}
 	x.spend(reused.ActionCount)
 	return x.runCompiled(ctx, reused)
@@ -476,9 +521,20 @@ func (x *discoveryExecutor) publishCapability(ctx context.Context, args discover
 	if err := x.ready(); err != nil {
 		return toolError("%s", err)
 	}
+	if x.mode == computer.ModeGuide {
+		return toolError("guide mode publishes nothing: a person did the steps; run the discovery live to publish a capability")
+	}
 	capability, err := assemblePublishedCapability(x.binding.Profile.Application, args, x.params, x.targets, x.steps)
 	if err != nil {
 		return toolError("%s", x.clean(err.Error()))
+	}
+	if x.mode == computer.ModeDryRun {
+		if err := x.planOnly(capability); err != nil {
+			return toolError("%s", x.clean(err.Error()))
+		}
+		x.planned = true
+		x.committed++
+		return discoveryToolResult{Result: tools.Result{Text: fmt.Sprintf(`{"mode":%q,"published":false,"plan":%q,"note":"no step was carried out; run the discovery live to publish"}`, x.mode, plannedCapabilityFile)}}
 	}
 	data, err := x.publish(ctx, capability, x.result)
 	if err != nil {
