@@ -6,11 +6,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,6 +55,8 @@ func fakeStep(mode string, args []string) int {
 		}
 	}
 	if mode == "pulse" {
+		// On unix the polite signal is not enough to stop this one.
+		signal.Ignore(syscall.SIGTERM)
 		f, err := os.OpenFile(os.Getenv(fakePulseEnv), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return 4
@@ -136,6 +140,12 @@ func fakeStep(mode string, args []string) int {
 		say(`{"Action":"output","Package":"m/two","Output":"panic: boom\n"}`, `{"Action":"output","Package":"m/two","Output":"FAIL\tm/two\t0.2s\n"}`, `{"Action":"fail","Package":"m/two"}`)
 		return 1
 	}
+	if mode == "fail-exit-0" {
+		say(one...)
+		say(`{"Action":"start","Package":"m/two"}`, `{"Action":"fail","Package":"m/two"}`)
+		say(rest[3:]...)
+		return 0
+	}
 	fmt.Println("unknown mode", mode)
 	return 2
 }
@@ -216,8 +226,9 @@ func TestStreamedStepSaysWhatIsRunningWhileItIsQuiet(t *testing.T) {
 // The defect this exists for: a step that stalls printed nothing and was ended
 // by the CI job's own limit, naming neither a package nor a test.
 func TestStreamedStepIsStoppedAtItsLimitAndNamesWhatNeverFinished(t *testing.T) {
-	log, pulse, err := runFake(t, context.Background(), "hang", 5*time.Second, time.Minute)
-	if err == nil || !strings.Contains(err.Error(), "fake: stopped at its 5s limit") {
+	t.Parallel()
+	log, pulse, err := runFake(t, context.Background(), "hang", 12*time.Second, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "fake: stopped at its 12s limit") {
 		t.Fatalf("err = %v, want the limit", err)
 	}
 	wantText(t, log,
@@ -232,7 +243,8 @@ func TestStreamedStepIsStoppedAtItsLimitAndNamesWhatNeverFinished(t *testing.T) 
 }
 
 func TestStreamedStepReportsWhenThePlanIsCancelled(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	log, pulse, err := runFake(t, ctx, "hang", time.Minute, time.Minute)
 	if err == nil || strings.Contains(err.Error(), "limit") {
@@ -245,7 +257,8 @@ func TestStreamedStepReportsWhenThePlanIsCancelled(t *testing.T) {
 // What the Windows run probably did: the tests had passed and go test itself
 // never came back.
 func TestStreamedStepTellsAHangInGoTestFromOneInATest(t *testing.T) {
-	log, _, err := runFake(t, context.Background(), "hang-after-ok", 3*time.Second, 500*time.Millisecond)
+	t.Parallel()
+	log, _, err := runFake(t, context.Background(), "hang-after-ok", 10*time.Second, 500*time.Millisecond)
 	if err == nil {
 		t.Fatal("a hung step passed")
 	}
@@ -280,6 +293,14 @@ func TestStreamedStepThatSkipsAPackageFails(t *testing.T) {
 	}
 }
 
+// Nor is it enough when a package's own result is a failure.
+func TestStreamedStepThatReportsAFailureFailsWhateverItsExitStatus(t *testing.T) {
+	_, _, err := runFake(t, context.Background(), "fail-exit-0", time.Minute, time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "reported a failure of m/two") {
+		t.Fatalf("err = %v, want the package that failed", err)
+	}
+}
+
 func TestStreamedStepBoundsThePackageListToo(t *testing.T) {
 	_, _, err := runFake(t, context.Background(), "list-hangs", time.Second, time.Minute)
 	if err == nil || !strings.Contains(err.Error(), "1s limit") || !strings.Contains(err.Error(), "list the packages") {
@@ -289,14 +310,15 @@ func TestStreamedStepBoundsThePackageListToo(t *testing.T) {
 
 // A plain step gets the same bound and the same whole-tree stop.
 func TestPlainStepIsStoppedAtItsLimitWithItsGrandchild(t *testing.T) {
+	t.Parallel()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	pulse := filepath.Join(t.TempDir(), "pulse")
-	s := testStep{id: "plain", dir: t.TempDir(), name: self, env: []string{fakeStepEnv + "=hang", fakePulseEnv + "=" + pulse}, limit: 5 * time.Second}
+	s := testStep{id: "plain", dir: t.TempDir(), name: self, env: []string{fakeStepEnv + "=hang", fakePulseEnv + "=" + pulse}, limit: 12 * time.Second}
 	err = runSteps(context.Background(), []testStep{s}, false, io.Discard, execTestStep)
-	if err == nil || !strings.Contains(err.Error(), "plain: stopped at its 5s limit") {
+	if err == nil || !strings.Contains(err.Error(), "plain: stopped at its 12s limit") {
 		t.Fatalf("err = %v", err)
 	}
 	wantStopped(t, pulse)

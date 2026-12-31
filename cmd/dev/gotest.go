@@ -97,6 +97,7 @@ type goTestLog struct {
 
 type packageRun struct {
 	started, ended time.Time
+	failed         bool
 	saidOK         bool // the test binary passed; go test may not be done with it
 	done           int  // tests that ended
 	out            heldOutput
@@ -176,7 +177,7 @@ func (l *goTestLog) event(e goTestEvent) {
 		p.ended = time.Now()
 		p.out, p.tests = heldOutput{}, nil
 	case "fail":
-		p.ended = time.Now()
+		p.ended, p.failed = time.Now(), true
 		l.print(l.heldByTests(p))
 		l.print(p.out.text())
 		if names := testNames(p, func(*testRun) bool { return true }); len(names) > 0 {
@@ -319,16 +320,22 @@ func (l *goTestLog) processes(tree *processTree) {
 	l.printf("dev: processes at that moment:\ndev:   %s\n", strings.ReplaceAll(strings.TrimSpace(list), "\n", "\ndev:   "))
 }
 
-// complete refuses a run that exited 0 without a result for every package.
+// complete refuses a run that exited 0 without a result for every package, or
+// with one that failed.
 func (l *goTestLog) complete() error {
 	l.mu.Lock()
-	var missing []string
+	var missing, failed []string
 	for _, name := range l.order {
-		if l.packages[name].ended.IsZero() {
+		if p := l.packages[name]; p.ended.IsZero() {
 			missing = append(missing, name)
+		} else if p.failed {
+			failed = append(failed, name)
 		}
 	}
 	l.mu.Unlock()
+	if len(failed) > 0 {
+		return errors.New("go test exited 0 although it reported a failure of " + strings.Join(failed, ", "))
+	}
 	if len(missing) == 0 {
 		return nil
 	}

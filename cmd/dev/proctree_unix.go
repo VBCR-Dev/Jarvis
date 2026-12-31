@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,8 +26,27 @@ func (t *processTree) adopt() error { return nil }
 
 func (t *processTree) stop() error { return cancelProcessGroup(t.cmd) }
 
-// release stops whatever is left of the group once the command is done.
-func (t *processTree) release() { stopProcessGroup(t.cmd) }
+// killGrace is how long what is left of a group may take to end on SIGTERM
+// before it is killed.
+const killGrace = 2 * time.Second
+
+// release stops whatever is left of the group once the command is done, which
+// is usually nothing. exec kills a command that outstays WaitDelay, but not
+// what it started, so a process that ignores SIGTERM is killed here.
+func (t *processTree) release() {
+	if t.cmd.Process == nil {
+		return
+	}
+	group := -t.cmd.Process.Pid
+	signal := syscall.SIGTERM
+	for deadline := time.Now().Add(killGrace); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if syscall.Kill(group, signal) != nil {
+			return // no such group: everything in it has ended
+		}
+		signal = 0 // asked once; from here on only look
+	}
+	_ = syscall.Kill(group, syscall.SIGKILL)
+}
 
 // processes lists the command, its group and its descendants, one a line. Only
 // program names are read: arguments can carry secrets.
