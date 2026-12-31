@@ -46,6 +46,11 @@ type Config struct {
 	// to DefaultModelProfile().
 	ModelProfile *ModelProfile
 }
+
+// maxRetainedRuns bounds the runs a host remembers. A new run evicts the
+// finished one nobody asked about for longest, never one still going.
+const maxRetainedRuns = 512
+
 type App struct {
 	jobs           jobRegistry
 	cfg            Config
@@ -81,6 +86,8 @@ type App struct {
 	voice                 voiceState
 	approvalGate          InsertApprovalGate
 	inputInjector         InputInjector
+	// uiReplayHook stands in for a tier that uses the application, in tests.
+	uiReplayHook func(*runEntry, *workflow.Program) error
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -99,6 +106,9 @@ type StartRequest struct {
 	// AssistFixture is the recorded transcript for assist_provider fixture.
 	AssistFixture string `json:"assist_fixture,omitempty"`
 	TimeoutMS     int64  `json:"timeout_ms,omitempty"`
+	// Tier runs only this execution tier of the capability. Empty tries them
+	// best first by what earlier runs recorded.
+	Tier string `json:"tier,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -176,6 +186,10 @@ type RunView struct {
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
 	Timings           *RunTimings                `json:"timings,omitempty"`
+	// LatencyMillis runs from admission to the finish, over every tier tried.
+	LatencyMillis  int64  `json:"latency_millis,omitempty"`
+	ExecutionTier  string `json:"execution_tier,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 type runRecordJSON struct {
@@ -318,6 +332,7 @@ type runEntry struct {
 	assistCancel      context.CancelFunc
 	frameIndex        map[string]string
 	frameIndexScanned bool
+	lastUsed          time.Time // guarded by App.mu
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -561,6 +576,9 @@ type runAdmission struct {
 	assistOptions     AssistOptions
 	programGeneration uint64
 	inputs            map[string]workflow.Value
+	// headless admits a run beside whichever owns the interactive desktop.
+	headless      bool
+	executionTier string
 }
 
 func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
@@ -588,6 +606,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
 		Records:           []computer.Record{},
 		Operator:          op,
+		ExecutionTier:     spec.executionTier,
 	}
 	if spec.program != nil {
 		view.Capability = spec.program.Capability()
@@ -616,18 +635,21 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		cancel()
 		return nil, nil, nil, err
 	}
-	if a.active != "" {
+	if a.active != "" && !spec.headless {
 		owner := a.active
 		a.mu.Unlock()
 		cancel()
 		return nil, nil, nil, errors.New("interactive desktop already owned by run " + owner)
 	}
-	if len(a.runs) >= 512 {
+	if len(a.runs) >= maxRetainedRuns && !a.evictFinishedRun() {
 		a.mu.Unlock()
 		cancel()
-		return nil, nil, nil, errors.New("512-run session limit reached; restart host after exporting evidence")
+		return nil, nil, nil, fmt.Errorf("%d active runs in flight; wait for a run to finish before admitting another", maxRetainedRuns)
 	}
-	a.active = id
+	if !spec.headless {
+		a.active = id
+	}
+	entry.lastUsed = time.Now()
 	a.runs[id] = entry
 	a.mu.Unlock()
 	return ctx, entry, inputs, nil
@@ -645,6 +667,9 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 	e.mu.Lock()
 	if finalize != nil {
 		finalize(e)
+	}
+	if !e.startedAt.IsZero() {
+		e.view.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
 	}
 	e.view.Finished = true
 	e.mu.Unlock()
@@ -737,11 +762,17 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 			return "", err
 		}
 	}
+	plans, err := a.planTiers(p, req.Tenant, req.Tier, seededRun(req))
+	if err != nil {
+		return "", err
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
 		operator:          operator,
-		program:           p,
+		program:           plans[0].program,
+		headless:          !plans[0].program.HasUISteps(),
+		executionTier:     plans[0].name,
 		assisted:          req.Assisted,
 		assistOptions:     assistOptions,
 		programGeneration: 1,
@@ -756,7 +787,7 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 	entry.application = binding.Profile.Application
 	entry.tenant = binding.Profile.Tenant
 	entry.mu.Unlock()
-	go a.execute(ctx, entry, p, binding, contract, req)
+	go a.execute(ctx, entry, plans, binding, contract, req)
 	return id, nil
 }
 
@@ -796,10 +827,43 @@ func workflowPhaseTimings(events []workflow.Event) (observationMS, resolutionMS,
 	return observationMS, resolutionMS, dispatchMS
 }
 
-func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
-	adapter := a.adapterFor(binding.Profile.Application)
-	var failure error
-	var timings RunTimings
+func (a *App) execute(ctx context.Context, e *runEntry, plans []tierPlan, binding tenantBinding, contract []byte, req StartRequest) {
+	var out tierOutput
+	failure := a.executeTiers(ctx, e, plans, binding, contract, req, &out)
+	if !seededRun(req) {
+		// A seeded fault says nothing about how the capability behaves.
+		e.mu.Lock()
+		view := e.view
+		e.mu.Unlock()
+		if failure != nil {
+			view.Error = failure.Error()
+		}
+		a.recordReplayOutcome(plans[0].program, view)
+	}
+	// Failed runs are remembered with the error they ended on.
+	a.rememberRun(ctx, e, binding, "replay", out.recorder, failure)
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
+	a.finishRun(e, func(e *runEntry) {
+		t := out.timings
+		e.view.Timings = &t
+		if timedOut {
+			e.view.TimedOut = true
+			failure = timeoutFailure(e.timeout, failure)
+		}
+		if failure != nil {
+			e.view.Error = failure.Error()
+		}
+	})
+}
+
+// executeTier runs p once, in the application or, when no step of it needs a
+// window, without one.
+func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest, out *tierOutput) (failure error) {
+	headless := !p.HasUISteps()
+	if !headless && a.uiReplayHook != nil {
+		return a.uiReplayHook(e, p)
+	}
+	timings := &out.timings
 	var lastResult *computer.RunResult
 	startupStart := time.Now()
 	startupRecorded := false
@@ -807,96 +871,84 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		if !startupRecorded {
 			timings.StartupMillis = time.Since(startupStart).Milliseconds()
 		}
-		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
-		a.finishRun(e, func(e *runEntry) {
-			t := timings
-			e.view.Timings = &t
-			if timedOut {
-				e.view.TimedOut = true
-				failure = timeoutFailure(e.timeout, failure)
-			}
-			if failure != nil {
-				e.view.Error = failure.Error()
-			}
-		})
 	}()
-	var recorder *Recorder
-	// Runs once the session is closed, on every exit, so failed runs are
-	// remembered with the error they ended on.
-	defer func() { a.rememberRun(ctx, e, binding, "replay", recorder, failure) }()
-	as, err := a.openAppSession(ctx, appSessionOptions{
-		RunID:           e.view.RunID,
-		Application:     binding.Profile.Application,
-		Tenant:          req.Tenant,
-		PID:             req.PID,
-		BankDirName:     e.view.RunID,
-		ExtraArgs:       adapter.LaunchArgs(req),
-		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		WindowMatcher:   binding.Profile.windowMatcher(),
-		Sandbox:         binding.Policy.CompileSandboxManifest(),
-		OnAdmission: func(admission computer.AttachmentReadiness) {
-			e.mu.Lock()
-			e.view.Admission = admission
-			e.mu.Unlock()
-		},
-		MismatchError: func(computer.Window) error {
-			return errors.New("attached window does not match the target profile")
-		},
-	})
-	if err != nil {
-		failure = err
-		return
+	if err := binding.Policy.gateExecScripts(ctx, p, req.Inputs, a.cfg.Root); err != nil {
+		return err
 	}
-	defer func() {
-		teardownStart := time.Now()
-		as.close(&failure, func() computer.Session {
-			e.mu.Lock()
-			s := e.session
-			if e.run != nil {
-				s.Epoch = e.run.Snapshot().Epoch
-			}
-			e.mu.Unlock()
-			return s
+	// A nil desktop, not a nil client in it, is what makes a run headless.
+	var desktop computer.Desktop
+	var client *computer.Client
+	session := headlessSession(e.view.RunID)
+	if !headless {
+		as, err := a.openAppSession(ctx, appSessionOptions{
+			RunID:           e.view.RunID,
+			Application:     binding.Profile.Application,
+			Tenant:          req.Tenant,
+			PID:             req.PID,
+			BankDirName:     e.view.RunID,
+			ExtraArgs:       a.adapterFor(binding.Profile.Application).LaunchArgs(req),
+			ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+			WindowMatcher:   binding.Profile.windowMatcher(),
+			Sandbox:         binding.Policy.CompileSandboxManifest(),
+			OnAdmission: func(admission computer.AttachmentReadiness) {
+				e.mu.Lock()
+				e.view.Admission = admission
+				e.mu.Unlock()
+			},
+			MismatchError: func(computer.Window) error {
+				return errors.New("attached window does not match the target profile")
+			},
 		})
-		timings.TeardownMillis = time.Since(teardownStart).Milliseconds()
-		if lastResult != nil {
-			// The trace is a viewing aid outside the bundle; without this
-			// rewrite the recorder's copy, which lacks the harness spans, stays.
-			_ = writeJSON(filepath.Join(e.view.EvidenceDir, "perfetto.json"), traceEventsWithRunTimings(*lastResult, &timings))
+		if err != nil {
+			return err
 		}
-	}()
-	client, session := as.client, as.session
-	recorder, err = NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
-	if err != nil {
-		failure = err
-		return
+		defer func() {
+			teardownStart := time.Now()
+			as.close(&failure, func() computer.Session {
+				e.mu.Lock()
+				s := e.session
+				if e.run != nil {
+					s.Epoch = e.run.Snapshot().Epoch
+				}
+				e.mu.Unlock()
+				return s
+			})
+			timings.TeardownMillis = time.Since(teardownStart).Milliseconds()
+			if lastResult != nil {
+				// The trace is a viewing aid outside the bundle; without this
+				// rewrite the recorder's copy, which lacks the harness spans, stays.
+				_ = writeJSON(filepath.Join(e.view.EvidenceDir, "perfetto.json"), traceEventsWithRunTimings(*lastResult, timings))
+			}
+		}()
+		client, session = as.client, as.session
+		desktop = client
 	}
+	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
+	if err != nil {
+		return err
+	}
+	out.recorder = recorder
 	// Before StartRun, so no control can reach an unmarked run.
 	if err = writeOperatorSidecar(e.view.EvidenceDir, a.runOperator(e)); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if len(binding.OverlayBytes) > 0 {
 		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
 			recorder.file.Close()
-			failure = err
-			return
+			return err
 		}
 	}
 	e.mu.Lock()
@@ -930,12 +982,11 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	timings.StartupMillis = time.Since(startupStart).Milliseconds()
 	startupRecorded = true
 	workflowStart := time.Now()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, ScriptRunner: binding.Policy.newScriptRunner(), OnRecord: onRecord, Assisted: req.Assisted})
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: desktop, Session: session, Privacy: privacy, ScriptRunner: binding.Policy.newScriptRunner(), OffDesktop: binding.Policy.offDesktopPolicy(), OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
 		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
-		failure = err
 		recorder.file.Close()
-		return
+		return err
 	}
 	e.mu.Lock()
 	e.run = run
@@ -947,7 +998,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		timings.ObservationMillis, timings.ResolutionMillis, timings.DispatchMillis = workflowPhaseTimings(result.Events)
 	}
-	if result.State.Phase == workflow.Unknown {
+	if result.State.Phase == workflow.Unknown && !headless {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
 		if err = reconcileUnknownOutcome(ctx, reconciliationRequest{
@@ -962,15 +1013,13 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			failFast: true,
 		}); err != nil {
 			timeWorkflow()
-			failure = err
 			recorder.file.Close()
-			return
+			return err
 		}
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
 		timeWorkflow()
-		failure = err
-		return
+		return err
 	}
 	timeWorkflow()
 	lastResult = &result
@@ -996,16 +1045,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
-	if (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
-		// A seeded fault says nothing about how the capability behaves.
-		e.mu.Lock()
-		view := e.view
-		e.mu.Unlock()
-		if failure != nil {
-			view.Error = failure.Error()
-		}
-		a.recordReplayOutcome(p, view)
-	}
+	return failure
 }
 
 // An interrupted admission may have created a session whose identity never
@@ -1027,6 +1067,7 @@ func (a *App) entry(id string) (*runEntry, error) {
 	if e == nil {
 		return nil, errors.New("unknown run")
 	}
+	e.lastUsed = time.Now()
 	return e, nil
 }
 
@@ -1266,6 +1307,9 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	}
 	v := e.view
 	v.Assisted = e.assisted
+	if !v.Finished && !e.startedAt.IsZero() {
+		v.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
+	}
 	if v.DiscoveryProgress != nil {
 		p := *v.DiscoveryProgress
 		if !v.Finished && !e.startedAt.IsZero() {

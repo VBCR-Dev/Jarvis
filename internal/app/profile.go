@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -266,7 +267,25 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 }
 
 func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument, unattended bool) error {
-	for _, step := range p.Capability().Steps {
+	c := p.Capability()
+	if err := validateSteps(c.Steps, c.Targets, profile, policy, unattended); err != nil {
+		return err
+	}
+	for _, tier := range c.Tiers {
+		targets := maps.Clone(c.Targets)
+		if targets == nil {
+			targets = map[string]workflow.Selector{}
+		}
+		maps.Copy(targets, tier.Targets)
+		if err := validateSteps(tier.Steps, targets, profile, policy, unattended); err != nil {
+			return fmt.Errorf("tier %s: %w", tier.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateSteps(steps []workflow.Step, targets map[string]workflow.Selector, profile Profile, policy PolicyDocument, unattended bool) error {
+	for _, step := range steps {
 		if step.Kind == "conclude" {
 			if !policy.AllowsStepKind(step.Kind) {
 				return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
@@ -288,7 +307,7 @@ func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument
 			}
 			continue
 		}
-		selector := p.Capability().Targets[step.Target]
+		selector := targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue
 		}

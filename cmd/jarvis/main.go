@@ -525,6 +525,7 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		AssistBaseURL:  opts.assistBaseURL,
 		AssistFixture:  opts.assistFixture,
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
+		Tier:           opts.tier,
 	})
 	if err != nil {
 		return err
@@ -575,6 +576,9 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 		Inputs:            inputs,
 		ContractPath:      opts.contract,
 		CapabilityID:      opts.capabilityID,
+		CapabilityPath:    opts.capability,
+		Tier:              opts.tier,
+		AllowDiscovery:    opts.allowDiscovery,
 		PID:               uint32(opts.pid),
 		Fault:             opts.fault,
 		Variant:           opts.variant,

@@ -144,7 +144,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.job.cancel":        {class: OpProcessScoped},
 	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session", "contract_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
-	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path"}, personal: []string{"base_url", "provider"}},
+	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path", "capability_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.task.get":          {class: OpProcessScoped},
 	"jarvis.task.cancel":       {class: OpProcessScoped},
 	"jarvis.voice.start":       {class: OpHumanOnly, live: true},

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -267,9 +268,12 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		}
 		o := *stored.Observation
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
-		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead {
+		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead || workflow.IsOffDesktopStepKind(record.StepKind) {
 			r.sequence++
 			facts := factsFromObservation(o)
+			if workflow.IsOffDesktopStepKind(record.StepKind) {
+				offDesktopMoneyFacts(facts, o)
+			}
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: artifactIDs(artifacts)})
 		}
 	}
@@ -354,6 +358,25 @@ func stepIDFromAction(actionID, runID string) string {
 	}
 	return actionID
 }
+
+// offDesktopMoneyFacts reads a balance a host step returned. Its name is the
+// step's output, and its text is the typed value: minor units and a currency,
+// which on a screen would mean something else.
+func offDesktopMoneyFacts(facts map[string]json.RawMessage, o computer.Observation) {
+	for _, n := range o.Nodes {
+		if !strings.EqualFold(n.Name, "balance") || n.Value == nil {
+			continue
+		}
+		minor, ok := strings.CutSuffix(*n.Value, " USD")
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseInt(minor, 10, 64); err == nil {
+			facts["balance_minor"], facts["currency"] = json.RawMessage(minor), json.RawMessage(`"USD"`)
+		}
+	}
+}
+
 func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	facts := map[string]json.RawMessage{}
 	counts := map[string]int{}

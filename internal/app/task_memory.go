@@ -157,6 +157,7 @@ type taskMemoryDoc struct {
 	SchemaVersion int                `json:"schema_version"`
 	Entries       []TaskMemoryEntry  `json:"entries"`
 	Trajectories  []TrajectoryRecord `json:"trajectories"`
+	Tiers         []TierHealth       `json:"tiers,omitempty"`
 }
 
 // TaskMemoryStore persists task routing metadata and scrubbed trajectories
@@ -337,6 +338,11 @@ func trimTaskMemory(doc taskMemoryDoc) (taskMemoryDoc, error) {
 		raw, err := json.MarshalIndent(v, "    ", "  ")
 		return len(raw) + 6, err
 	}
+	tiers, err := size(doc.Tiers) // few and small
+	if err != nil {
+		return doc, err
+	}
+	room -= tiers
 	newest := slices.Clone(doc.Entries)
 	slices.SortStableFunc(newest, func(a, b TaskMemoryEntry) int { return strings.Compare(b.UpdatedAt, a.UpdatedAt) })
 	doc.Entries = nil

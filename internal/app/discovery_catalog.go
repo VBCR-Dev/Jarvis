@@ -396,12 +396,7 @@ func isReadOnlyCapability(cap workflow.Capability) bool {
 	if len(cap.Steps) == 0 {
 		return false
 	}
-	for _, s := range cap.Steps {
-		if s.Kind != "conclude" && s.Effect != "read" {
-			return false
-		}
-	}
-	return true
+	return !mayChange(cap.Steps) && !slices.ContainsFunc(cap.Tiers, func(t workflow.ExecutionTier) bool { return mayChange(t.Steps) })
 }
 
 // concludesInSuccess reports whether a run of c can end in a declared success,

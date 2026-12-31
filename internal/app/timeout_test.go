@@ -89,6 +89,10 @@ func TestStartAndDiscoverAdmitConfiguredTimeout(t *testing.T) {
 
 func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 	t.Run("replay_execute", func(t *testing.T) {
+		balance, err := filepath.Abs(filepath.Join("..", "..", "examples", "balance.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		root := t.TempDir()
 		a, err := New(context.Background(), Config{Root: root})
 		if err != nil {
@@ -102,7 +106,11 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 		}
 		// Wait for the run context to expire before execute runs openAppSession.
 		<-ctx.Done()
-		a.execute(ctx, entry, nil, tenantBinding{}, nil, StartRequest{Tenant: "north"})
+		p, err := a.Compile(balance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.execute(ctx, entry, []tierPlan{{name: "ui", kind: "ui", program: p}}, tenantBinding{}, nil, StartRequest{Tenant: "north"})
 
 		v, err := a.Get(entry.view.RunID)
 		if err != nil {

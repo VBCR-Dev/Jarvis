@@ -231,7 +231,7 @@ func (a *App) recordReplayOutcome(p *workflow.Program, view RunView) {
 	}
 	// Telemetry is advisory. A store that cannot be written leaves the older
 	// figures, and unattended replay reads only what was stored.
-	_, _ = a.RecordReplayTelemetry(p, succeeded, observations == 0 && inputs == 0 && recoveries == 0, recoveries, nil)
+	_, _ = a.RecordReplayTelemetry(p, succeeded, view.FallbackReason == "" && observations == 0 && inputs == 0 && recoveries == 0, recoveries, nil)
 }
 
 // storedStability reads the figures of one exact capability revision from the

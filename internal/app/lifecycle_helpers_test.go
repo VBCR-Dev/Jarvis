@@ -44,13 +44,13 @@ func TestStartAndDiscoverShareAdmissionErrors(t *testing.T) {
 
 	t.Run("512-run session limit", func(t *testing.T) {
 		a, req := diagnosticApp(t, "Diagnostic bank")
-		closed := make(chan struct{})
-		close(closed)
+		openDone := make(chan struct{})
+		t.Cleanup(func() { close(openDone) })
 		a.mu.Lock()
 		for i := 0; i < 512; i++ {
-			a.runs[fmt.Sprintf("finished-%03d", i)] = &runEntry{
-				done: closed,
-				view: RunView{RunID: fmt.Sprintf("finished-%03d", i), Finished: true},
+			a.runs[fmt.Sprintf("active-%03d", i)] = &runEntry{
+				done: openDone,
+				view: RunView{RunID: fmt.Sprintf("active-%03d", i), Finished: false},
 			}
 		}
 		a.mu.Unlock()
@@ -62,7 +62,7 @@ func TestStartAndDiscoverShareAdmissionErrors(t *testing.T) {
 			Provider: DiscoveryProviderFixture,
 			PID:      1,
 		})
-		const want = "512-run session limit reached; restart host after exporting evidence"
+		const want = "512 active runs in flight; wait for a run to finish before admitting another"
 		if startErr == nil || startErr.Error() != want {
 			t.Fatalf("Start error = %v, want %q", startErr, want)
 		}
