@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -121,7 +122,8 @@ func TestReportPreservesFailureAndRefusesExistingPath(t *testing.T) {
 		t.Fatalf("failed record lost: %v", err)
 	}
 	info, err := os.Stat(p)
-	if err != nil || info.Mode().Perm() != 0600 {
+	// Windows has no owner-only mode bits: a writable file always reads 0666.
+	if err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("report mode: %v %v", info, err)
 	}
 }

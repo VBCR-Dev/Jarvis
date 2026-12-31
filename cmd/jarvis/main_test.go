@@ -71,6 +71,9 @@ func captureStdout(t *testing.T, fn func() error) ([]byte, error) {
 		t.Fatal(err)
 	}
 	original := os.Stdout
+	// Deferred as well as done below: fn may panic by design, and Windows
+	// cannot remove a temporary directory holding an open file.
+	defer func() { os.Stdout = original; _ = output.Close() }()
 	os.Stdout = output
 	runErr := fn()
 	closeErr := output.Close()

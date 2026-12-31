@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -464,7 +465,8 @@ func TestInputsLogRotatesPastOneMiBAndRejectsSymlinks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0600 {
+		// Windows has no owner-only mode bits: a writable file always reads 0666.
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 			t.Fatalf("%s perm = %o, want 0600", p, info.Mode().Perm())
 		}
 	}
