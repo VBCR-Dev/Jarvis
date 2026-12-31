@@ -530,8 +530,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 }
 
 // StartWithOperator starts a replay run attributed to operator (empty or
-// OperatorAgent). Used by the owner-only MCP control bridge when running in
-// yolo mode against a live workbench host.
+// OperatorAgent). A yolo agent socket uses it on a host a person also operates.
 func (a *App) StartWithOperator(req StartRequest, operator string) (string, error) {
 	if err := validOperator(operator); err != nil {
 		return "", err

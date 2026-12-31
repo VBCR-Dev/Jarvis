@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -54,14 +53,20 @@ type discoveryGetRequest struct {
 	OmitScreenshot     bool   `json:"omit_screenshot,omitempty"`
 }
 
-func (a *App) configureDiscovery(r *serve.Router) error {
-	if err := r.Register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
-		id, err := a.Discover(p)
+func (a *App) configureDiscovery(register opRegistrar) error {
+	if err := register("jarvis.discovery.start", handler(func(ctx context.Context, p DiscoveryRequest) (runID, error) {
+		// Over the wire a path is relative to the product root, as every other
+		// path param is and as the agent gate checks it; Discover alone would
+		// read it relative to this process's working directory.
+		if p.Fixture != "" {
+			p.Fixture = a.resolve(p.Fixture)
+		}
+		id, err := a.DiscoverWithOperator(p, a.requestOperator(ctx))
 		return runID{id}, err
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
+	return register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
 		return a.runView(p.RunID, p.CursorRecords, nil, viewOptions{
 			KnownObservationID: p.KnownObservationID,
 			OmitScreenshot:     p.OmitScreenshot,
@@ -73,8 +78,7 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 }
 
 // DiscoverWithOperator starts a discovery run attributed to operator (empty or
-// OperatorAgent). Used by the owner-only MCP control bridge when running in
-// yolo mode against a live workbench host.
+// OperatorAgent). A yolo agent socket uses it on a host a person also operates.
 func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (string, error) {
 	if err := validOperator(operator); err != nil {
 		return "", err

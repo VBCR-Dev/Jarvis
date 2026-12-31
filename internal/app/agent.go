@@ -129,7 +129,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.evidence.verify":   {class: OpProcessScoped, async: true},
 	"jarvis.job.get":           {class: OpProcessScoped},
 	"jarvis.job.cancel":        {class: OpProcessScoped},
-	"jarvis.discovery.start":   {class: OpProcessScoped},
+	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session"}},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
 }
 
@@ -166,7 +166,7 @@ func AgentOps(served []string) []OpInfo {
 			case op == "jarvis.run.control":
 				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
 			case p.live:
-				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo"
+				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo or jarvis mcp --yolo"
 			}
 		case strings.HasPrefix(op, "jarvis."):
 			info.Note = "not classified for agents"
@@ -188,10 +188,12 @@ func (a *App) AdmitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	return a.admitAgent(op, params, inline, mode, false)
 }
 
-// AdmitAgentLive decides whether a live-transport agent call (such as MCP)
-// may send op with params. It lifts OpProcessScoped while keeping OpHumanOnly
-// checks, safe-control allowlisting, .local/ path bounds, and permanent
-// refusal of jarvis.inputs.get intact.
+// AdmitAgentLive decides whether an agent on a transport that reaches a live
+// host (the agent socket, the MCP server) may send op with params. It is the
+// only gate for such transports. It lifts OpProcessScoped, and in yolo mode the
+// human-only ops that need a live run; everything else (human-only first,
+// safe-control allowlisting, .local/ path bounds, and the permanent refusal of
+// jarvis.inputs.get) is AdmitAgent's.
 func (a *App) AdmitAgentLive(op string, params json.RawMessage, mode AgentMode) *serve.Error {
 	return a.admitAgent(op, params, false, mode, true)
 }
@@ -254,6 +256,48 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 			if err := a.agentPath(path); err != nil {
 				return refuse(ErrAgentRefused, "%s param %q: %v", op, key, err)
 			}
+		}
+	}
+	return nil
+}
+
+// runDecisions are the ops, besides an unsafe jarvis.run.control, that decide
+// or act in place of a person on one run.
+var runDecisions = []string{
+	"jarvis.run.assist", "jarvis.run.assist.cancel", "jarvis.run.takeover",
+	"jarvis.run.handback", "jarvis.run.act",
+}
+
+// admitRunDecision refuses a yolo agent's decision on a run a person operates.
+// A live host holds both kinds of run, and a run's journal attributes approvals
+// and acts by the run's operator (attributeRecord), so letting an agent decide
+// on a person's run would record the agent's approval as the person's.
+func (a *App) admitRunDecision(op string, params json.RawMessage) *serve.Error {
+	if op == "jarvis.run.control" {
+		if _, needs := controlNeedsHuman(params); !needs {
+			return nil
+		}
+	} else if !slices.Contains(runDecisions, op) {
+		return nil
+	}
+	fields, err := objectFields(params)
+	if err != nil {
+		return refuse(serve.ErrBadRequest, "%s params: %v", op, err)
+	}
+	for key, value := range fields {
+		if !strings.EqualFold(key, "run_id") {
+			continue
+		}
+		var id string
+		if err := json.Unmarshal(value, &id); err != nil {
+			return refuse(serve.ErrBadRequest, "%s param %q must be a string", op, key)
+		}
+		e, err := a.entry(id)
+		if err != nil {
+			continue // the handler reports the unknown run
+		}
+		if a.runOperator(e) != OperatorAgent {
+			return refuse(ErrAgentRefused, "%s: run %s is operated by a person, so only a person may decide on it; an agent may decide only on runs it started in yolo mode", op, id)
 		}
 	}
 	return nil

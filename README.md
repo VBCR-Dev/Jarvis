@@ -19,7 +19,7 @@ An agent reaches Jarvis through its CLI (`jarvis ops`, `jarvis call`, `jarvis re
 
 ### Operations by class
 
-Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`agentOps`), default-deny. `agent` ops read, compile or diagnose from disk and run from a one-shot `jarvis call`. `process-scoped` ops address a run or job held in a live process, so a one-shot call is refused with `E_PROCESS_SCOPED`. `human-only` ops approve, act, take over, promote, set a credential, touch a sensitive input or export a run, and are refused with `E_AGENT_REFUSED` unless yolo mode admits them. `TestREADMEOpsTableMatchesAgentOps` fails when this table and `agentOps` disagree.
+Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`agentOps`), default-deny. `agent` ops read, compile or diagnose from disk and run from a one-shot `jarvis call`. `process-scoped` ops address a run or job held in a live process, so a one-shot call is refused with `E_PROCESS_SCOPED`; `jarvis mcp` reaches such a process and can call them. `human-only` ops approve, act, take over, promote, set a credential, touch a sensitive input or export a run, and are refused with `E_AGENT_REFUSED` unless yolo mode admits them. `TestREADMEOpsTableMatchesAgentOps` fails when this table and `agentOps` disagree.
 
 | Op | Class | Notes |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.inputs.list-keys` | agent | params may be inline |
 | `jarvis.inputs.profiles` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
-| `jarvis.run.start` | process-scoped | - |
+| `jarvis.run.start` | process-scoped | path params confined to the product root |
 | `jarvis.run.list` | process-scoped | - |
 | `jarvis.run.get` | process-scoped | - |
 | `jarvis.run.control` | process-scoped | - |
@@ -44,7 +44,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.evidence.verify` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.job.get` | process-scoped | - |
 | `jarvis.job.cancel` | process-scoped | - |
-| `jarvis.discovery.start` | process-scoped | - |
+| `jarvis.discovery.start` | process-scoped | path params confined to the product root |
 | `jarvis.discovery.get` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
@@ -67,6 +67,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis replay --events --capability examples/balance.json --tenant north
 ./build/jarvis discover --events --provider fixture --tenant north --task '...'
 ./build/jarvis verify --contract CONTRACT --bundle BUNDLE ...
+./build/jarvis mcp                                   # MCP server on stdio (docs/agent-cli.md)
 ./build/jarvis logs --tail 50                        # the durable log of `jarvis serve` (docs/logs.md)
 ```
 
@@ -77,8 +78,9 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 
 ## Consumers
 
-- **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`). At runtime, Manvi's `mcp.Manager` discovers Jarvis through the Agent Plugin 1.0 manifest (`plugins/jarvis/plugin.json` and `plugins/jarvis/mcp.json`), requires operator authorization of the server's SHA-256 `Fingerprint` (`mcp-trust.json` or `MANVI_MCP_TRUST`), and launches `jarvis mcp`, which bridges stdio MCP calls (`2024-11-05` through `2025-11-25`) to a persistent `jarvis serve --listen` Unix-socket daemon. Manvi's `scripts/check-consumers.sh` runs both compile checks (`go build`, `go vet`) and a live runtime MCP discovery, handshake, `tools/list`, and `jarvis.catalog.list` smoke test.
-- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`). Vani's `jarvisio.Client` can connect to an existing `jarvis serve --listen` Unix socket (`VANI_JARVIS_SOCKET`) with automatic fallback to stdio.
+- **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`). A Manvi agent loads Jarvis at runtime as an MCP server: Manvi's `mcp.Manager` finds the plugin manifest in `plugins/jarvis/`, refuses it until the operator trusts the server's fingerprint (`mcp-trust.json` or `MANVI_MCP_TRUST`), then runs `jarvis mcp`. `TestPluginManifestIsWhatManviLoads` holds the manifest to Manvi's own loader; no test here runs a Manvi agent end to end, and Manvi's `scripts/check-consumers.sh` still only build-checks Jarvis. The pinned Manvi has no `serve --module`, so Jarvis cannot yet be mounted inside a `manvi serve` host.
+- **Other MCP clients.** `jarvis mcp` speaks MCP on stdio, or over HTTP and WebSocket on `127.0.0.1` behind a per-launch bearer token with `--http`. Every call passes the agent gate. See [docs/agent-cli.md](docs/agent-cli.md#mcp-server).
+- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`). `inputs.get` is served only on the stdio host plane: the agent socket and the MCP server refuse it in every mode.
 
 ## System Architecture
 

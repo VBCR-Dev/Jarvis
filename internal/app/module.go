@@ -75,7 +75,45 @@ type Promotion struct {
 	TokenSHA256   string `json:"token_sha256,omitempty"`
 }
 
+type opRegistrar func(name string, h serve.Handler) error
+
+// agentModule is App's operations as an agent transport may reach them.
+type agentModule struct {
+	app  *App
+	mode AgentMode
+}
+
+func (m agentModule) Configure(r *serve.Router) error {
+	return m.app.configureWith(func(name string, h serve.Handler) error {
+		return r.Register(name, func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
+			if err := m.app.AdmitAgentLive(name, raw, m.mode); err != nil {
+				return nil, err
+			}
+			if m.mode == AgentModeYolo {
+				if err := m.app.admitRunDecision(name, raw); err != nil {
+					return nil, err
+				}
+				ctx = withOperator(ctx, OperatorAgent)
+			}
+			return h(ctx, raw)
+		})
+	})
+}
+
+// AgentModule returns a serve.Module that exposes every jarvis.* operation
+// gated by AdmitAgentLive under mode, which the host fixes: a client cannot
+// raise it over the wire. In yolo mode what the client starts or promotes is
+// recorded as the agent's, whoever operates the rest of this App. It gates
+// jarvis.* only: Manvi's own built-ins on the same server are Manvi's to gate.
+func (a *App) AgentModule(mode AgentMode) serve.Module {
+	return agentModule{app: a, mode: mode}
+}
+
 func (a *App) Configure(r *serve.Router) error {
+	return a.configureWith(r.Register)
+}
+
+func (a *App) configureWith(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
 			return a.CampaignBudget(ctx)
@@ -110,7 +148,7 @@ func (a *App) Configure(r *serve.Router) error {
 			}
 			return out, nil
 		}),
-		"jarvis.catalog.promote": handler(func(_ context.Context, p promoteRequest) (empty, error) {
+		"jarvis.catalog.promote": handler(func(ctx context.Context, p promoteRequest) (empty, error) {
 			entries, err := a.Catalog().List()
 			if err != nil {
 				return empty{}, err
@@ -129,7 +167,7 @@ func (a *App) Configure(r *serve.Router) error {
 						Revision:   e.Revision,
 						SHA256:     e.SHA256,
 						PromotedAt: time.Now().UTC().Format(time.RFC3339Nano),
-						PromotedBy: a.cfg.Operator,
+						PromotedBy: a.requestOperator(ctx),
 					})
 					return empty{}, writeJSON(filepath.Join(a.cfg.Root, ".local", "promotions", e.ID+".json"), history)
 				}
@@ -146,7 +184,10 @@ func (a *App) Configure(r *serve.Router) error {
 				History []Promotion `json:"history"`
 			}{h}, err
 		}),
-		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
+		"jarvis.run.start": handler(func(ctx context.Context, p StartRequest) (runID, error) {
+			id, err := a.StartWithOperator(p, a.requestOperator(ctx))
+			return runID{id}, err
+		}),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
 		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
@@ -341,14 +382,14 @@ func (a *App) Configure(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}
-	if err := a.configureInputs(r); err != nil {
+	if err := a.configureInputs(register); err != nil {
 		return err
 	}
-	return a.configureDiscovery(r)
+	return a.configureDiscovery(register)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.
@@ -411,11 +452,6 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	}
 	o.Screenshot.Base64 = encodeImage(png)
 	return o, true, nil
-}
-
-// Frame returns the stored observation and PNG screenshot for observationID.
-func (a *App) Frame(ctx context.Context, runID, observationID string) (computer.Observation, error) {
-	return a.frame(ctx, runID, observationID)
 }
 
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {

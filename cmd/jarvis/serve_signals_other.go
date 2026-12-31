@@ -2,8 +2,15 @@
 
 package main
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
+
+func untilTerminated(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
+}
 
 func ignoreDetachedSignals() func() { return func() {} }
 
-func detachDaemonCmd(_ *exec.Cmd) {}
+func detachDaemonCmd(*exec.Cmd) {}

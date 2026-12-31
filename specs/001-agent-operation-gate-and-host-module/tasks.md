@@ -18,7 +18,7 @@
 
 ## Phase 3: Runtime Loading
 
-- [x] [T-009] [US1] Document, and where needed implement, how a Manvi agent loads Jarvis at runtime via `jarvis serve --listen`, `jarvis mcp`, and the Agent Plugin 1.0 manifest (`plugins/jarvis/plugin.json`, `plugins/jarvis/mcp.json`); recorded in `docs/agent-cli.md` and `README.md` and verified in Manvi's `scripts/check-consumers.sh` depends_on: [T-003] tests: go test ./internal/app/ ./cmd/jarvis/ -count=1
+- [x] [T-009] [US1] Implement and document how a Manvi agent loads Jarvis at runtime: the plugin manifest in `plugins/jarvis/` runs `jarvis mcp` (`cmd/jarvis/mcp.go`, `internal/mcpserver/`), which reaches a `jarvis serve` agent socket gated by `AdmitAgentLive`; recorded in `docs/agent-cli.md` and `README.md` depends_on: [T-003] tests: go test ./internal/app/ ./internal/mcpserver/ ./cmd/jarvis/ -count=1
 
 ## Phase 4: Specification Gate
 

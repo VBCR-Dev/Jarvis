@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 
@@ -9,9 +10,24 @@ import (
 
 // OperatorAgent marks an App whose runs an agent drives (`jarvis --yolo`).
 // The empty operator is the default: a person at the workbench or terminal.
-// Only cmd/jarvis sets it; the stdio host the workbench spawns never does, so
-// it cannot be set over the wire.
+// It is never a request parameter: cmd/jarvis sets it for a whole App, and
+// AgentModule for the requests of a transport the host opened in yolo mode.
 const OperatorAgent = "agent"
+
+type operatorKey struct{}
+
+func withOperator(ctx context.Context, operator string) context.Context {
+	return context.WithValue(ctx, operatorKey{}, operator)
+}
+
+// requestOperator is who a host-plane request acts for: the operator its
+// transport was opened with, or else this App's.
+func (a *App) requestOperator(ctx context.Context) string {
+	if operator, ok := ctx.Value(operatorKey{}).(string); ok {
+		return operator
+	}
+	return a.cfg.Operator
+}
 
 func validOperator(operator string) error {
 	if operator != "" && operator != OperatorAgent {

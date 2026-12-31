@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Exit codes: 2 usage, 3 refused, 4 needs a human, 5 timeout.
   - A default-deny table (`internal/app/agent.go`) classifies every `jarvis.*` op and refuses agents approval (`run.control` approve/resume), act, takeover, handback, assist, promotion, `key.set`, `inputs.get`/`put` and export.
   - Path params must resolve inside the root and outside `.local/`.
+- MCP server (`docs/agent-cli.md#mcp-server`):
+  - `jarvis mcp` serves the `jarvis.*` operations with typed schemas on stdio, or with `--http 127.0.0.1:PORT` over HTTP and WebSocket behind a per-launch bearer token in a `0600` file.
+  - `jarvis serve --listen PATH [--idle-exit D]` serves agents on an owner-only Unix socket and exits when idle. A stdio `jarvis serve` serves the same socket for its root, so an agent reaches the workbench's runs; without one, `jarvis mcp` starts a daemon. `serve --mcp-listen` adds the HTTP gateway.
+  - `AdmitAgentLive` gates every call on these transports: `process-scoped` operations are admitted, `human-only` ones stay refused outside yolo mode, and `inputs.get` in every mode. `run.start` and `discovery.start` path params must now resolve inside the root and outside `.local/`.
+  - `plugins/jarvis/` is the Agent Plugin 1.0 manifest Manvi's plugin loader reads.
 - Agent yolo mode, opt-in by owner direction (`--yolo` or `JARVIS_AGENT_MODE=yolo`; `docs/agent-cli.md#yolo-mode`):
   - `replay`/`discover --events --yolo` let an agent answer gates with strict NDJSON controls on stdin. Approve and deny must name the pending gate's epoch, action and observation. EOF or `--gate-timeout` at a gate cancels the run (exit 4).
   - `call --yolo` admits `catalog.promote` and `inputs.put`. `inputs.get` and ops that need a live run stay refused.

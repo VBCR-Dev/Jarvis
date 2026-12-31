@@ -5,14 +5,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/mcpserver"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
@@ -72,7 +76,7 @@ func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var stderr bytes.Buffer
+	var stderr lockedBuffer
 	done := make(chan error, 1)
 	go func() {
 		opts := &serveFlags{
@@ -190,11 +194,9 @@ func TestServeIdleExitWithoutListenIsUsageError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected usage error for --idle-exit without --listen")
 	}
-	var exit *exitError
-	if !strings.Contains(err.Error(), "--idle-exit") {
+	if exitCode(err) != exitUsage || !strings.Contains(err.Error(), "--idle-exit") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	_ = exit
 }
 
 func TestMCPStdioBridgeOverUnixSocket(t *testing.T) {
@@ -234,7 +236,7 @@ func TestMCPStdioBridgeOverUnixSocket(t *testing.T) {
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	var mcpStderr bytes.Buffer
+	var mcpStderr lockedBuffer
 
 	mcpDone := make(chan error, 1)
 	go func() {
@@ -314,6 +316,12 @@ func TestMCPStdioBridgeOverUnixSocket(t *testing.T) {
 		t.Fatalf("jarvis.run.get should reach daemon, not be refused by agent gate: %+v", runStruct)
 	}
 
+	// An underscore name, for clients that allow no dots in one.
+	aliasResp := send(`{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"jarvis_run_list","arguments":{}}}`)
+	if isErr, _ := aliasResp["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("jarvis_run_list: %+v", aliasResp)
+	}
+
 	// 6. OpHumanOnly refusal: jarvis.catalog.promote
 	promoteResp := send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"jarvis.catalog.promote","arguments":{"id":"x","revision":"1"}}}`)
 	promoteResult := promoteResp["result"].(map[string]any)
@@ -350,4 +358,181 @@ func TestMCPStdioBridgeOverUnixSocket(t *testing.T) {
 	}
 	daemonCancel()
 	<-daemonDone
+}
+
+// TestMain also runs this binary as jarvis, so a test can have `jarvis mcp` start
+// a real daemon, and keeps the default agent sockets of the tests out of the
+// user's own directory.
+func TestMain(m *testing.M) {
+	if os.Getenv("JARVIS_TEST_AS_CLI") == "1" {
+		main()
+		return
+	}
+	dir, err := os.MkdirTemp("", "jt-")
+	if err != nil {
+		panic(err)
+	}
+	if err := errors.Join(os.Setenv("TMPDIR", dir), os.Unsetenv("JARVIS_AGENT_MODE"), os.Unsetenv(mcpserver.SocketEnv)); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func callJarvis(t *testing.T, args []string, messages ...string) []string {
+	t.Helper()
+	var stdout, stderr lockedBuffer
+	if err := runArgs(append([]string{"mcp"}, args...), strings.NewReader(strings.Join(messages, "\n")+"\n"), &stdout, &stderr); err != nil {
+		t.Fatalf("jarvis mcp: %v (stderr: %s)", err, stderr.String())
+	}
+	return strings.Split(strings.TrimSpace(stdout.String()), "\n")
+}
+
+const runListCall = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"jarvis.run.list"}}`
+
+func TestMCPStartsADaemonThatOutlivesIt(t *testing.T) {
+	if !mcpserver.SocketsSupported() {
+		t.Skip("needs authenticated unix sockets")
+	}
+	t.Setenv("JARVIS_TEST_AS_CLI", "1")
+	t.Setenv("JARVIS_LOG_DIR", t.TempDir())
+	root, sock := t.TempDir(), shortSocketPath(t)
+	args := []string{"--root", root, "--socket", sock, "--idle-exit", "2s"}
+	status := func() serve.ServeStatusResult {
+		t.Helper()
+		resp := dialAndRequest(t, sock, serve.Request{ID: "s", Op: "serve.status", Params: json.RawMessage(`{}`)})[0]
+		var st serve.ServeStatusResult
+		if err := json.Unmarshal(resp.Result, &st); err != nil || !resp.OK {
+			t.Fatalf("serve.status: %+v (%v)", resp, err)
+		}
+		return st
+	}
+	if out := callJarvis(t, args, runListCall); len(out) != 1 || strings.Contains(out[0], "isError") {
+		t.Fatalf("first call: %q", out)
+	}
+	first := status()
+	if out := callJarvis(t, args, runListCall); len(out) != 1 || strings.Contains(out[0], "isError") {
+		t.Fatalf("second call: %q", out)
+	}
+	if again := status(); again.OwnerID != first.OwnerID {
+		t.Fatalf("the second client got another daemon: %s then %s", first.OwnerID, again.OwnerID)
+	}
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Lstat(sock); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the daemon did not exit when idle")
+		}
+	}
+}
+
+// The workbench's own stdio host is the one an agent on that root reaches.
+func TestMCPReachesAStdioHost(t *testing.T) {
+	if !mcpserver.SocketsSupported() {
+		t.Skip("needs authenticated unix sockets")
+	}
+	origShutdown := shutdownGusset
+	shutdownGusset = func(time.Duration) error { return nil }
+	t.Cleanup(func() { shutdownGusset = origShutdown })
+	root := t.TempDir()
+	sock, err := mcpserver.AgentSocketPath("", root, app.AgentModeDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, w := io.Pipe()
+	var stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- runServe(context.Background(), &serveFlags{rootFlags: rootFlags{root: root}}, nil, in, io.Discard, &stderr)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Lstat(sock); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no agent socket at %s: %s", sock, stderr.String())
+		}
+	}
+	// JARVIS_TEST_AS_CLI is unset: a daemon started here would be this test
+	// binary refusing serve's flags, and the call would fail.
+	if out := callJarvis(t, []string{"--root", root}, runListCall); len(out) != 1 || strings.Contains(out[0], "isError") {
+		t.Fatalf("call: %q (host: %s)", out, stderr.String())
+	}
+	// The person's plane is ungated; the agents' socket on the same App is not.
+	resps := dialAndRequest(t, sock,
+		serve.Request{ID: "h", Op: serve.OpHello, Params: json.RawMessage(`{"protocol":1,"host":"t"}`)},
+		serve.Request{ID: "p", Op: "jarvis.catalog.promote", Params: json.RawMessage(`{}`)})
+	if resps[1].OK || resps[1].Error.Code != app.ErrAgentRefused {
+		t.Fatalf("promote over the agent socket: %+v", resps[1])
+	}
+	_ = w.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(sock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the agent socket outlived its host: %v", err)
+	}
+}
+
+func TestMCPHTTPServesTheGateway(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	token := filepath.Join(t.TempDir(), "mcp.token")
+	var stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- runMCP(ctx, &mcpFlags{rootFlags: rootFlags{root: t.TempDir()}, idleExit: time.Minute, http: "127.0.0.1:0", tokenFile: token}, nil, strings.NewReader(""), io.Discard, &stderr)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(stderr.String(), "listening on"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("gateway did not start: %s", stderr.String())
+		}
+	}
+	raw, err := os.ReadFile(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr.String(), strings.TrimSpace(string(raw))) {
+		t.Fatal("the bearer token is in the log")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(token); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("token file outlived the gateway: %v", err)
+	}
+}
+
+// Manvi's own loader reads the manifest, so a change it would skip fails here.
+func TestPluginManifestIsWhatManviLoads(t *testing.T) {
+	plugins, skipped, err := mcp.DiscoverPlugins(filepath.Join("..", "..", "plugins"))
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("skipped %+v, err %v", skipped, err)
+	}
+	var servers []mcp.ServerConfig
+	for _, p := range plugins {
+		// plugin.json only describes the plugin; mcp.json has what to run.
+		if cfg, err := p.ToServerConfig(); err == nil {
+			servers = append(servers, cfg)
+		}
+	}
+	if len(servers) != 1 {
+		t.Fatalf("servers = %+v", servers)
+	}
+	server := servers[0]
+	if server.Name != "jarvis" || server.Command != "jarvis" || !slices.Equal(server.Args, []string{"mcp"}) || filepath.Base(server.Cwd) != "jarvis" {
+		t.Fatalf("server = %+v", server)
+	}
+	if _, _, err := lookupCommand(server.Args); err != nil {
+		t.Fatal(err)
+	}
+	// The manifest names no root: the command finds the checkout above it.
+	t.Chdir(filepath.Join("..", "..", "plugins", "jarvis"))
+	root, err := resolveMCPRoot(".")
+	if err != nil || !isJarvisRoot(root) {
+		t.Fatalf("root = %q (%v)", root, err)
+	}
 }

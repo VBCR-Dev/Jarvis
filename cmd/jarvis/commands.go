@@ -241,14 +241,19 @@ type serveFlags struct {
 	listen      string
 	idleExit    time.Duration
 	idleExitSet bool
+
+	mcpListen    string
+	mcpTokenFile string
 }
 
 type mcpFlags struct {
 	rootFlags
 	hostBinaryFlags
-	socket   string
-	idleExit time.Duration
-	yolo     bool
+	socket    string
+	idleExit  time.Duration
+	yolo      bool
+	http      string
+	tokenFile string
 }
 
 type opsFlags struct {
@@ -497,14 +502,16 @@ var commandRegistry = []*commandSpec{
 		tokens:      []string{"serve"},
 		group:       groupHost,
 		summary:     "Run the JSON-RPC host plane on stdio or a persistent Unix socket",
-		usage:       "jarvis serve [--listen PATH [--idle-exit D]] [flags]",
+		usage:       "jarvis serve [--listen PATH [--idle-exit D]] [--mcp-listen 127.0.0.1:PORT] [flags]",
 		serveLogged: true,
 		flags: func(fs *flag.FlagSet) any {
 			o := &serveFlags{idleExit: defaultServeIdleExit}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
-			fs.StringVar(&o.listen, "listen", "", "absolute Unix socket path for persistent daemon mode (0600 socket, peer-UID checked)")
+			fs.StringVar(&o.listen, "listen", "", "serve agents on this absolute Unix socket `path` instead of stdio, admitting only what the agent gate admits (0600 socket, peer UID checked)")
 			fs.Var(optionalDurationFlag{value: &o.idleExit, set: &o.idleExitSet}, "idle-exit", "with --listen: exit after this `duration` with no client and no active run or job (default 5m)")
+			fs.StringVar(&o.mcpListen, "mcp-listen", "", "also serve MCP over HTTP and WebSocket on `127.0.0.1:PORT`, behind a per-launch bearer token")
+			fs.StringVar(&o.mcpTokenFile, "mcp-token-file", "", "with --mcp-listen: absolute `path` for the 0600 bearer token file (default: mcp-PORT.token in the private state directory)")
 			return o
 		},
 		run: runServe,
@@ -513,15 +520,17 @@ var commandRegistry = []*commandSpec{
 		name:    "mcp",
 		tokens:  []string{"mcp"},
 		group:   groupHost,
-		summary: "Run the stdio MCP bridge backed by a persistent jarvis serve --listen daemon",
-		usage:   "jarvis mcp [--socket PATH] [--idle-exit D] [--root DIR] [--yolo] [flags]",
+		summary: "Serve Jarvis operations to an MCP client, on stdio or loopback HTTP",
+		usage:   "jarvis mcp [--http 127.0.0.1:PORT] [--socket PATH] [--root DIR] [--yolo] [flags]",
 		flags: func(fs *flag.FlagSet) any {
 			o := &mcpFlags{idleExit: defaultServeIdleExit}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
-			fs.StringVar(&o.socket, "socket", "", "Unix socket path of jarvis serve --listen daemon (default: per-root runtime socket; also JARVIS_MCP_SOCKET)")
-			fs.DurationVar(&o.idleExit, "idle-exit", defaultServeIdleExit, "idle-exit duration passed when lazily starting jarvis serve --listen")
+			fs.StringVar(&o.socket, "socket", "", "agent socket `path` of the jarvis serve host (default: one per user, root and mode; also JARVIS_MCP_SOCKET)")
+			fs.DurationVar(&o.idleExit, "idle-exit", defaultServeIdleExit, "--idle-exit `duration` for a host this command has to start")
 			fs.BoolVar(&o.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit human-only ops except jarvis.inputs.get")
+			fs.StringVar(&o.http, "http", "", "serve HTTP and WebSocket on `127.0.0.1:PORT` behind a per-launch bearer token, instead of stdio")
+			fs.StringVar(&o.tokenFile, "token-file", "", "with --http: absolute `path` for the 0600 bearer token file (default: mcp-PORT.token in the private state directory)")
 			return o
 		},
 		run: runMCP,

@@ -10,13 +10,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/mcpserver"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -173,45 +173,86 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 
 const defaultServeIdleExit = 5 * time.Minute
 
+// serveGateway puts the MCP gateway in front of a in this process.
+func serveGateway(ctx context.Context, a *app.App, mode app.AgentMode, opts *serveFlags, stderr io.Writer) (stop func() error, err error) {
+	caller, err := mcpserver.NewAppCaller(ctx, a, mode)
+	if err != nil {
+		return nil, err
+	}
+	server, err := mcpserver.NewServer(mcpserver.ServerConfig{App: a, Caller: caller, Mode: mode, Version: buildVersion()})
+	if err != nil {
+		return nil, errors.Join(err, caller.Close())
+	}
+	gateway, err := mcpserver.Start(mcpserver.Config{ListenAddr: opts.mcpListen, TokenFile: opts.mcpTokenFile, Server: server, Log: stderr})
+	if err != nil {
+		return nil, errors.Join(err, caller.Close())
+	}
+	return func() error { return errors.Join(closeGateway(gateway), caller.Close()) }, nil
+}
+
 func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
 	if opts.idleExitSet && opts.listen == "" {
-		return &exitError{code: exitUsage, err: errors.New("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")}
+		return usageErrorf("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")
 	}
-	var listenPath string
 	if opts.listen != "" {
-		if !filepath.IsAbs(opts.listen) || strings.ContainsRune(opts.listen, '\x00') {
-			return &exitError{code: exitUsage, err: errors.New("--listen needs an absolute socket path")}
+		if !validSocketFlag(opts.listen) {
+			return usageErrorf("--listen needs an absolute socket path")
 		}
-		if opts.idleExit <= 0 || opts.idleExit > serve.MaxIdleExit {
-			return &exitError{code: exitUsage, err: fmt.Errorf("--idle-exit needs a duration between 1ns and %s, not %s", serve.MaxIdleExit, opts.idleExit)}
+		if err := checkIdleExit(opts.idleExit); err != nil {
+			return err
 		}
-		listenPath = filepath.Clean(opts.listen)
+	}
+	if err := checkGateway("--mcp-listen", opts.mcpListen, "--mcp-token-file", opts.mcpTokenFile); err != nil {
+		return err
+	}
+	// The mode agent transports are gated under. The stdio plane is a person's
+	// and has no mode.
+	mode := app.AgentModeDefault
+	if opts.listen != "" || opts.mcpListen != "" {
+		var err error
+		if mode, err = resolveAgentMode(false); err != nil {
+			return &exitError{code: exitUsage, err: err}
+		}
 	}
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
 	}
+	ctx, stop := untilTerminated(ctx)
+	defer stop()
 	a, err := app.New(ctx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank})
 	if err != nil {
 		return err
 	}
+	var stopGateway func() error
 	var closeOnce sync.Once
-	closeApp := func() error {
-		var closeErr error
+	closeApp := func() (err error) {
 		closeOnce.Do(func() {
-			closeErr = a.Close()
+			if stopGateway != nil {
+				err = stopGateway()
+			}
+			err = errors.Join(err, a.Close())
 		})
-		return closeErr
+		return err
 	}
 	defer func() { _ = closeApp() }()
-	if listenPath != "" {
-		stopSignals := ignoreDetachedSignals()
-		defer stopSignals()
+
+	activity := a.ActiveCount
+	if opts.mcpListen != "" {
+		if stopGateway, err = serveGateway(ctx, a, mode, opts, stderr); err != nil {
+			return err
+		}
+		// Someone asked for this gateway, and its clients never touch the
+		// socket: it keeps the host up until the host is stopped.
+		activity = func() int { return a.ActiveCount() + 1 }
+	}
+	if opts.listen != "" {
+		defer ignoreDetachedSignals()()
 		server, listenErr := serve.ListenSocket(ctx, serve.SocketConfig{
-			Path:               listenPath,
-			Options:            serve.Options{HardRules: true, Modules: []serve.Module{a}},
-			BackgroundActivity: a.ActiveCount,
+			Path:               filepath.Clean(opts.listen),
+			Options:            serve.Options{HardRules: true, Modules: []serve.Module{a.AgentModule(mode)}},
+			BackgroundActivity: activity,
 			OnShutdown:         closeApp,
 			IdleExit:           opts.idleExit,
 			Log:                stderr,
@@ -219,10 +260,12 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		if listenErr != nil {
 			return listenErr
 		}
-		_, _ = fmt.Fprintf(stderr, "jarvis serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), opts.idleExit)
+		_, _ = fmt.Fprintf(stderr, "jarvis serve: listening on %s (owner %s, pid %d, agent mode %s); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), mode, opts.idleExit)
 		err = server.Serve(ctx)
 	} else {
+		stopAgents := hostAgentSocket(ctx, a, absRoot, stderr)
 		err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+		stopAgents()
 	}
 	err = errors.Join(err, closeApp())
 	// The policy plane's engine handle, when this build links one. Bounded,

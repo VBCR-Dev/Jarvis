@@ -85,22 +85,22 @@ var mcpToolDefs = map[string]mcpToolDef{
 		schema:      emptyObjectSchema,
 	},
 	"jarvis.run.start": {
-		description: "Start a deterministic workflow replay run on the persistent Jarvis daemon.",
-		schema:      `{"type":"object","properties":{"capability_path":{"type":"string","description":"Path to capability artifact."},"contract_path":{"type":"string","description":"Path to independent acceptance contract."},"tenant":{"type":"string","description":"Target tenant (north or south)."},"inputs":{"type":"object","description":"Typed workflow inputs."},"pid":{"type":"integer","description":"Optional existing bank process PID."},"fault":{"type":"string","description":"Optional seeded bank fault."},"variant":{"type":"string","description":"Optional bank UI variant."},"assisted":{"type":"boolean","description":"Enable explicitly requested safe model recovery."},"timeout_ms":{"type":"integer","description":"Optional run timeout in milliseconds."}},"required":["capability_path","tenant"],"additionalProperties":false}`,
+		description: "Start a deterministic workflow replay run on the Jarvis host.",
+		schema:      `{"type":"object","properties":{"capability_path":{"type":"string","description":"Path to a capability JSON file inside the product root (outside .local/)."},"contract_path":{"type":"string","description":"Path to the independent acceptance contract inside the product root (outside .local/)."},"tenant":{"type":"string","enum":["north","south"],"description":"Target tenant."},"inputs":{"type":"object","description":"Typed workflow inputs."},"pid":{"type":"integer","minimum":0,"description":"Optional existing bank process PID."},"fault":{"type":"string","description":"Optional seeded bank fault."},"variant":{"type":"string","description":"Optional bank UI variant."},"assisted":{"type":"boolean","description":"Enable explicitly requested safe model recovery."},"timeout_ms":{"type":"integer","minimum":0,"description":"Optional run timeout in milliseconds."}},"required":["capability_path","contract_path","tenant"],"additionalProperties":false}`,
 	},
 	"jarvis.run.list": {
-		description: "List active and completed runs hosted by the persistent Jarvis daemon.",
+		description: "List active and completed runs held by the Jarvis host.",
 		readOnly:    true,
 		schema:      emptyObjectSchema,
 	},
 	"jarvis.run.get": {
-		description: "Inspect state, records, and observations for a run hosted by the persistent Jarvis daemon.",
+		description: "Inspect state, records, and observations for a run held by the Jarvis host.",
 		readOnly:    true,
-		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Run identifier."},"cursor_records":{"type":"integer","description":"Incremental record cursor."},"known_observation_id":{"type":"string","description":"Last observation ID already held by caller."},"omit_screenshot":{"type":"boolean","description":"Omit base64 screenshot payload."},"query":{"type":"string","description":"Optional text filter across timeline records."},"kind":{"type":"string","description":"Optional record kind filter."},"stage":{"type":"string","description":"Optional stage filter."},"actor":{"type":"string","description":"Optional actor filter."},"epoch":{"type":"integer","description":"Optional epoch filter."},"refusals_only":{"type":"boolean","description":"Return only refusal records."},"offset":{"type":"integer","description":"Pagination offset."},"limit":{"type":"integer","description":"Pagination limit."}},"required":["run_id"],"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Run identifier."},"cursor_records":{"type":"integer","minimum":0,"description":"Incremental record cursor."},"known_observation_id":{"type":"string","description":"Last observation ID already held by caller."},"omit_screenshot":{"type":"boolean","description":"Omit base64 screenshot payload."},"query":{"type":"string","description":"Optional text filter across timeline records."},"kind":{"type":"string","description":"Optional record kind filter."},"stage":{"type":"string","description":"Optional stage filter."},"actor":{"type":"string","description":"Optional actor filter."},"epoch":{"type":"integer","minimum":0,"description":"Optional epoch filter."},"refusals_only":{"type":"boolean","description":"Return only refusal records."},"offset":{"type":"integer","minimum":0,"description":"Pagination offset."},"limit":{"type":"integer","minimum":0,"description":"Pagination limit."}},"required":["run_id"],"additionalProperties":false}`,
 	},
 	"jarvis.run.control": {
 		description: "Send a control to a live run. Outside yolo mode only safe controls (deny, cancel, pause, refresh, focus) are permitted.",
-		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Run identifier."},"control":{"type":"object","properties":{"kind":{"type":"string","description":"Control kind (deny, cancel, pause, refresh, focus; approve/resume require human or yolo mode)."},"epoch":{"type":"integer","description":"Target run epoch."},"action_id":{"type":"string","description":"Pending action ID for approve/deny."},"observation_id":{"type":"string","description":"Observation ID for approve/deny."}},"required":["kind"]}},"required":["run_id","control"],"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Run identifier."},"control":{"type":"object","properties":{"kind":{"type":"string","description":"Control kind (deny, cancel, pause, refresh, focus; approve/resume require human or yolo mode)."},"epoch":{"type":"integer","minimum":0,"description":"Target run epoch."},"action_id":{"type":"string","description":"Pending action ID for approve/deny."},"observation_id":{"type":"string","description":"Observation ID for approve/deny."}},"required":["kind"]}},"required":["run_id","control"],"additionalProperties":false}`,
 	},
 	"jarvis.intervention.list": {
 		description: "List intervention requests for a live or finished run.",
@@ -109,10 +109,10 @@ var mcpToolDefs = map[string]mcpToolDef{
 	},
 	"jarvis.anchor.create": {
 		description: "Create a bounded visual anchor from the current trusted masked observation of an active run.",
-		schema:      `{"type":"object","properties":{"run_id":{"type":"string"},"observation_id":{"type":"string"},"epoch":{"type":"integer"},"crop":{"type":"object"},"search":{"type":"object"},"click":{"type":"object"}},"required":["run_id","observation_id","epoch","crop","search","click"],"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"run_id":{"type":"string"},"observation_id":{"type":"string"},"epoch":{"type":"integer","minimum":0},"crop":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},"search":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["x","y","width","height"],"additionalProperties":false},"click":{"type":"object","properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0}},"required":["x","y"],"additionalProperties":false}},"required":["run_id","observation_id","epoch","crop","search","click"],"additionalProperties":false}`,
 	},
 	"jarvis.frame.get": {
-		description: "Fetch a recorded observation frame and screenshot for a run.",
+		description: "Fetch a recorded observation frame for a run: its metadata as JSON text and its screenshot as an image.",
 		readOnly:    true,
 		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Run identifier."},"observation_id":{"type":"string","description":"Observation identifier."}},"required":["run_id","observation_id"],"additionalProperties":false}`,
 	},
@@ -131,13 +131,13 @@ var mcpToolDefs = map[string]mcpToolDef{
 		schema:      jobIDSchema,
 	},
 	"jarvis.discovery.start": {
-		description: "Start a guided desktop capability discovery run on the persistent Jarvis daemon.",
-		schema:      `{"type":"object","properties":{"tenant":{"type":"string","description":"Target tenant (north or south)."},"task":{"type":"string","description":"Discovery task description."},"inputs":{"type":"object","description":"Typed workflow inputs."},"pid":{"type":"integer","description":"Optional existing bank PID."},"resume_session":{"type":"string","description":"Optional saved discovery session path."},"provider":{"type":"string","description":"Discovery provider (gemini or fixture)."},"fixture":{"type":"string","description":"Optional fixture transcript path."},"timeout_ms":{"type":"integer","description":"Optional discovery timeout in milliseconds."}},"required":["tenant","task"],"additionalProperties":false}`,
+		description: "Start a guided desktop capability discovery run on the Jarvis host.",
+		schema:      `{"type":"object","properties":{"tenant":{"type":"string","enum":["north","south"],"description":"Target tenant."},"task":{"type":"string","description":"Discovery task description."},"inputs":{"type":"object","description":"Typed workflow inputs."},"pid":{"type":"integer","minimum":0,"description":"Optional existing bank PID."},"resume_session":{"type":"string","description":"Optional discovery session file inside the product root (outside .local/)."},"provider":{"type":"string","enum":["gemini","fixture"],"description":"Discovery provider (default gemini)."},"fixture":{"type":"string","description":"Optional fixture transcript inside the product root (outside .local/); omit for the embedded one."},"timeout_ms":{"type":"integer","minimum":0,"description":"Optional discovery timeout in milliseconds."}},"required":["tenant","task"],"additionalProperties":false}`,
 	},
 	"jarvis.discovery.get": {
 		description: "Inspect state and progress of a discovery run.",
 		readOnly:    true,
-		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Discovery run identifier."},"cursor_records":{"type":"integer"},"known_observation_id":{"type":"string"},"omit_screenshot":{"type":"boolean"}},"required":["run_id"],"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"run_id":{"type":"string","description":"Discovery run identifier."},"cursor_records":{"type":"integer","minimum":0},"known_observation_id":{"type":"string"},"omit_screenshot":{"type":"boolean"}},"required":["run_id"],"additionalProperties":false}`,
 	},
 	"jarvis.catalog.promote": {
 		description: "Promote a registered capability revision (human-only; requires yolo mode over MCP).",
@@ -145,7 +145,7 @@ var mcpToolDefs = map[string]mcpToolDef{
 	},
 	"jarvis.inputs.put": {
 		description: "Store a sensitive input value for an inputs profile (human-only; requires yolo mode over MCP).",
-		schema:      `{"type":"object","properties":{"application":{"type":"string"},"key":{"type":"string"},"value":{"type":"object"}},"required":["application","key","value"],"additionalProperties":false}`,
+		schema:      `{"type":"object","properties":{"application":{"type":"string"},"key":{"type":"string"},"value":{"type":"object","description":"A typed workflow value, for example {\"type\":\"string\",\"text\":\"...\"}.","properties":{"type":{"type":"string"},"text":{"type":"string"},"integer":{"type":"integer"},"boolean":{"type":"boolean"},"currency":{"type":"string"}},"required":["type"],"additionalProperties":false}},"required":["application","key","value"],"additionalProperties":false}`,
 	},
 	"jarvis.inputs.delete": {
 		description: "Delete a stored sensitive input value (human-only; requires yolo mode over MCP).",
@@ -185,8 +185,8 @@ var mcpToolDefs = map[string]mcpToolDef{
 	},
 }
 
-// MCPTools returns the typed MCP tool definitions exposed in mode when backed
-// by a persistent `jarvis serve --listen` daemon, sorted by name.
+// MCPTools returns the typed MCP tool definitions exposed in mode, sorted by
+// name. It decides what tools/list advertises; AdmitAgentLive decides what runs.
 //
 // In default mode, OpAgent and OpProcessScoped operations are exposed.
 // In yolo mode, yolo-admitted OpHumanOnly operations are also exposed.
