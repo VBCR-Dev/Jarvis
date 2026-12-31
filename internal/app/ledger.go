@@ -13,26 +13,33 @@ import (
 // campaignPriceRevision names the rate table below in the discovery record.
 const campaignPriceRevision = "google-standard-2027-conservative-2026-09-09"
 
-// campaignLedgerPrices are the conservative Gemini standard rates used for
-// assisted recovery and discovery campaign accounting, in nano-USD per token.
-// Cached input is charged at the full input rate and reasoning is added on top
-// of output, so a charge can only be over-stated.
+// campaignLedgerPrices are the conservative fallback Gemini standard rates used
+// for uncatalogued models in assisted recovery and discovery campaign
+// accounting, in nano-USD per token. CacheRead is discounted to 25% of Input.
 var campaignLedgerPrices = budget.Prices{Rates: budget.Rates{
 	Input:      1500,
 	Output:     7500,
 	CacheWrite: 1500,
-	CacheRead:  1500,
+	CacheRead:  375,
 }}
 
 const campaignLedgerSoftCap = 25_000_000_000
 
-// campaignGemini is the Gemini adapter with the campaign's price table. Manvi's
-// budget.Provider takes prices from the provider it meters, and the adapter
-// publishes none.
+// campaignGemini is the Gemini adapter with campaign pricing. It delegates to
+// gemini.Adapter.PriceOf for catalogued models (which includes discounted
+// CacheRead rates) and falls back to campaignLedgerPrices for uncatalogued
+// models so live calls never fail closed.
 type campaignGemini struct{ *gemini.Adapter }
 
 // PriceOf answers budget.Pricer for every model the campaign may use.
-func (*campaignGemini) PriceOf(string) (budget.Prices, bool) { return campaignLedgerPrices, true }
+func (c *campaignGemini) PriceOf(model string) (budget.Prices, bool) {
+	if c != nil && c.Adapter != nil {
+		if p, ok := c.Adapter.PriceOf(model); ok {
+			return p, true
+		}
+	}
+	return campaignLedgerPrices, true
+}
 
 func campaignLedgerPath(root string) string {
 	return filepath.Join(root, ".local", "gemini-campaign.json")

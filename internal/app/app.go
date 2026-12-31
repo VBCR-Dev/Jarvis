@@ -184,11 +184,12 @@ func (v *RunView) UnmarshalJSON(data []byte) error {
 
 // DiscoveryUsage holds cumulative token counts observed during discovery.
 type DiscoveryUsage struct {
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	InputTokens      int     `json:"input_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens  int     `json:"reasoning_tokens,omitempty"`
+	CacheHitRate     float64 `json:"cache_hit_rate,omitempty"`
 }
 
 // DiscoveryBudgetSummary summarizes campaign ledger spend against the soft cap.

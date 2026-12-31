@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/axdiff"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -206,6 +207,10 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		provider = &budget.Provider{Inner: gemini.New("", func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }), Ledger: ledger}
 	}
 	b := bus.New()
+	if err = attachAssistCacheDiscipline(b); err != nil {
+		failure = err
+		return
+	}
 	registry := tools.NewRegistry(b)
 	admitting := false
 	if err = registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: "safe_recovery", Description: "Press one currently observed Back or Dismiss button. This cannot approve or change an account.", InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","enum":["Back","Dismiss"]}},"required":["name"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, c tools.Call) tools.Result {
@@ -272,13 +277,8 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = err
 		return
 	}
-	observation.Screenshot.Base64 = ""
-	text, err := json.Marshal(observation)
-	if err != nil {
-		failure = err
-		return
-	}
-	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: string(text)}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
+	text := axdiff.EncodeCompact(*observation)
+	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: text}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
 	if err != nil {
 		failure = err
 	}
@@ -294,4 +294,12 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 			failure = err
 		}
 	}
+}
+
+func attachAssistCacheDiscipline(b *bus.Bus) error {
+	_, err := bus.OnWaterfall(b, func(ev agent.LLMRequest, next bus.Next[agent.LLMRequest]) agent.LLMRequest {
+		ev.Request.OneShot = true
+		return next(ev)
+	})
+	return err
 }

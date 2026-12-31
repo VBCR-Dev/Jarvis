@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/axdiff"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -244,6 +245,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
+	if err = attachDiscoveryCacheHints(b, e.view.RunID); err != nil {
+		failure = err
+		return
+	}
 	registry := tools.NewRegistry(b)
 	registry.SetScrubber(clean)
 	targets := map[string]workflow.Selector{}
@@ -278,17 +283,14 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		return computer.Observation{}, last
 	}
+	axEncoder := axdiff.NewEncoder()
 	observedResult := func(o computer.Observation) tools.Result {
 		png, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		o.Screenshot.Base64 = ""
-		raw, err := json.Marshal(o)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: png}}}
+		encoded := axEncoder.Encode(o)
+		return tools.Result{Content: llm.Content{llm.TextBlock{Text: encoded.Text}, llm.ImageBlock{MediaType: "image/png", Data: png}}}
 	}
 	register := func(name, description, schema string, fn tools.Handler) error {
 		return registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: name, Description: description, InputSchema: json.RawMessage(schema)}, Handler: fn, Group: tools.GroupCore})
@@ -526,6 +528,14 @@ func finishDiscoveryView(view *RunView, failure error) {
 	}
 }
 
+func computeCacheHitRate(inputTokens, cacheReadTokens int) float64 {
+	total := inputTokens + cacheReadTokens
+	if total <= 0 || cacheReadTokens <= 0 {
+		return 0
+	}
+	return float64(cacheReadTokens) / float64(total)
+}
+
 func discoveryUsageFromLLM(u llm.Usage) DiscoveryUsage {
 	return DiscoveryUsage{
 		InputTokens:      u.InputTokens,
@@ -533,7 +543,29 @@ func discoveryUsageFromLLM(u llm.Usage) DiscoveryUsage {
 		CacheReadTokens:  u.CacheReadTokens,
 		CacheWriteTokens: u.CacheWriteTokens,
 		ReasoningTokens:  u.ReasoningTokens,
+		CacheHitRate:     computeCacheHitRate(u.InputTokens, u.CacheReadTokens),
 	}
+}
+
+func discoveryPromptCacheKey(runID string) string {
+	if runID == "" {
+		return "jarvis:discovery:" + DiscoveryPromptRevision
+	}
+	return "jarvis:discovery:" + DiscoveryPromptRevision + ":" + runID
+}
+
+func attachDiscoveryCacheHints(b *bus.Bus, runID string) error {
+	cacheKey := discoveryPromptCacheKey(runID)
+	_, err := bus.OnWaterfall(b, func(ev agent.LLMRequest, next bus.Next[agent.LLMRequest]) agent.LLMRequest {
+		if ev.Request.PromptCacheKey == "" {
+			ev.Request.PromptCacheKey = cacheKey
+		}
+		if ev.Request.CachePrefixBlocks == 0 && len(ev.Request.Messages) > 0 && len(ev.Request.Messages[0].Content) > 0 {
+			ev.Request.CachePrefixBlocks = len(ev.Request.Messages[0].Content)
+		}
+		return next(ev)
+	})
+	return err
 }
 
 func refreshDiscoveryBudget(ctx context.Context, ledger *budget.Ledger) (DiscoveryBudgetSummary, bool) {
@@ -618,6 +650,7 @@ func attachDiscoveryTelemetry(b *bus.Bus, log *session.Log, ledger *budget.Ledge
 				p.Usage.CacheReadTokens += data.Usage.CacheReadTokens
 				p.Usage.CacheWriteTokens += data.Usage.CacheWriteTokens
 				p.Usage.ReasoningTokens += data.Usage.ReasoningTokens
+				p.Usage.CacheHitRate = computeCacheHitRate(p.Usage.InputTokens, p.Usage.CacheReadTokens)
 				p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
 			}
 			e.mu.Unlock()
