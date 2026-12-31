@@ -150,9 +150,9 @@ func TestRunAuditReusesAdvisoryDBAndAggregatesAllFailures(t *testing.T) {
 
 	wantArgs := [][]string{
 		{"audit", "--file", filepath.Join(ws.desktop, "Cargo.lock")},
-		{"audit", "--no-fetch", "--file", filepath.Join(ws.manviNative, "Cargo.lock")},
-		{"audit", "--no-fetch", "--file", filepath.Join(ws.devCouncil, "Cargo.lock")},
-		{"audit", "--no-fetch", "--file", filepath.Join(ws.gussetEngine, "Cargo.lock")},
+		{"audit", "--file", filepath.Join(ws.manviNative, "Cargo.lock")},
+		{"audit", "--file", filepath.Join(ws.devCouncil, "Cargo.lock")},
+		{"audit", "--file", filepath.Join(ws.gussetEngine, "Cargo.lock")},
 	}
 	for i, want := range wantArgs {
 		if calls[i].dir != root || calls[i].name != "cargo" || !slices.Equal(calls[i].args, want) {
