@@ -52,6 +52,10 @@ Replace the PID and state path with those of that exact synthetic bank. This mod
 
 Fault campaigns use `--scenario denial`, `overlay`, `delay`, `missing-control`, `duplicate-control`, `commit-noop`, `false-ack`, or `crash-after-commit`. They never approve a business mutation. `fault_reached` requires observed evidence; a requested fault flag is not evidence it ran. In particular, denial before Confirm does not exercise commit-noop or crash-after-commit. Those post-commit cases require a separate human-approved test and reconciliation of the independent state oracle.
 
+Two scenarios need a person. `--interactive` first asks how approvals are given: `enable` starts an operator page on `127.0.0.1` behind a random bearer token printed to the terminal, and `terminal` keeps the typed approval command. `session-expired` pauses the run for a takeover, which only the operator page offers; a terminal campaign cancels a paused run. `visual-click` approves a click on a pixel anchor. The anchor in `examples/visual-click.json` is a generated placeholder, so the scenario is refused until it is replaced by one captured on that host. `uncertain-delivery`, like `crash-after-commit`, counts only when the run also persisted a matching `reconciliation.json`. None of these has been run on a native desktop yet.
+
+`--compare a.json,b.json` re-summarizes finished reports from their trial results and prints the ones with no failed or blocked trial, or fails if none qualifies.
+
 ## Local Linux build prerequisites
 
 To build and run `go run ./cmd/dev test` on an Ubuntu/Debian Linux host with the same native development packages used by `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`, install:

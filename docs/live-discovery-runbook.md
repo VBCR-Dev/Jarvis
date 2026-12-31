@@ -115,12 +115,12 @@ Stage 1 and Stage 2 load a desktop profile (`kind: ""` — `kind: "inputs"` prof
   --run-id <REPLAY_RUN_ID> \
   --session-id <EXPECTED_SESSION_ID> \
   --epoch 1 \
-  [--verifier-sha256 <EXPECTED_VERIFIER_HASH>] \
+  --verifier-sha256 <EXPECTED_VERIFIER_HASH> \
   [--policy-sha256 <EXPECTED_POLICY_HASH>] \
   [--artifacts-root <ARTIFACTS_DIR>]
 ```
 
-Must prove: `verify` runs out-of-band without initializing the broker or bank, returning DevCouncil `dcverify evidence-check` verdict `passed` against independently supplied identities (and, when `--verifier-sha256` or `--policy-sha256` is provided, enforcing `VerifyAgainstHeldOutLock` SHA-256 locks and verdict soundness). Missing prerequisites remain `incomplete`, never a silent pass.
+Must prove: `verify` runs out-of-band without initializing the broker or bank, returning DevCouncil `dcverify evidence-check` verdict `passed` against independently supplied identities and enforces the `VerifyAgainstHeldOutLock` SHA-256 locks and verdict soundness (`--verifier-sha256` is required; `--policy-sha256` is optional). Missing prerequisites remain `incomplete`, never a silent pass.
 
 ## Stage 6 — Sanitize into `evidence/discovery/<RUN_ID>`
 
