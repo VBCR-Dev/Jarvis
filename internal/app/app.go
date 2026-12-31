@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -47,6 +48,7 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	modelProfile   ModelProfile
+	rejectedKeys   authLatch
 	assistProvider func() llm.Provider
 	assistDecider  func() *DeciderRouter
 }
@@ -280,18 +282,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 	resolver := credentials.NewResolver()
-	resolver.Require(credentials.Requirement{
-		Provider: ProviderOpenRouter,
-		EnvVars:  []string{"OPENROUTER_API_KEY"},
-		Doc:      "https://openrouter.ai/keys",
-		Optional: true,
-	})
-	resolver.Require(credentials.Requirement{
-		Provider: ProviderOpenAICompat,
-		EnvVars:  []string{"OPENAI_API_KEY"},
-		Doc:      "API key for an OpenAI-compatible endpoint",
-		Optional: true,
-	})
+	llmrouter.RegisterCredentials(resolver)
 	ctx, cancel := context.WithCancel(ctx)
 	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: resolver, modelProfile: profile}, nil
 }
@@ -312,6 +303,7 @@ func (a *App) SetModelProfile(p ModelProfile) error {
 	a.mu.Lock()
 	a.modelProfile = saved
 	a.mu.Unlock()
+	a.rejectedKeys.clear()
 	return nil
 }
 func (a *App) Close() error {
@@ -1349,13 +1341,16 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform                string                        `json:"platform"`
-	Architecture            string                        `json:"architecture"`
-	Broker                  json.RawMessage               `json:"broker,omitempty"`
-	Error                   string                        `json:"error,omitempty"`
-	GeminiConfigured        bool                          `json:"gemini_configured"`
-	ModelProfile            *ModelProfileSummary          `json:"model_profile,omitempty"`
-	ProviderCredentials     map[string]bool               `json:"provider_credentials,omitempty"`
+	Platform            string               `json:"platform"`
+	Architecture        string               `json:"architecture"`
+	Broker              json.RawMessage      `json:"broker,omitempty"`
+	Error               string               `json:"error,omitempty"`
+	GeminiConfigured    bool                 `json:"gemini_configured"`
+	ModelProfile        *ModelProfileSummary `json:"model_profile,omitempty"`
+	ProviderCredentials map[string]bool      `json:"provider_credentials,omitempty"`
+	// ProvidersConfigured lists every provider whose own host has a key, whether
+	// or not the profile uses it.
+	ProvidersConfigured     []string                      `json:"providers_configured,omitempty"`
 	ProfileCredentialsReady bool                          `json:"profile_credentials_ready,omitempty"`
 	Binaries                map[string]bool               `json:"binaries"`
 	BinaryCompat            map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
@@ -1379,6 +1374,35 @@ func gussetStatus(err error) string {
 	default:
 		return "failed: " + err.Error()
 	}
+}
+
+// credentialStatus reports, for every provider the profile uses, whether the key
+// bound to each configured host is present.
+func (a *App) credentialStatus(profile ModelProfile) (status map[string]bool, ready bool) {
+	status, ready = map[string]bool{}, true
+	check := func(provider string, t llmrouter.Target) {
+		ok := provider == DeciderKindLappi
+		if !ok {
+			_, err := llmrouter.Credential(a.credentials, t)
+			ok = err == nil
+		}
+		if seen, known := status[provider]; known {
+			ok = ok && seen
+		}
+		status[provider] = ok
+		ready = ready && ok
+	}
+	if profile.Planner.Provider != ProviderFixture {
+		check(profile.Planner.Provider, profile.Planner.target())
+	}
+	backends := profile.Decider.EffectiveBackends()
+	if profile.Decider.Shadow != nil {
+		backends = append(backends, *profile.Decider.Shadow)
+	}
+	for _, b := range backends {
+		check(b.Provider, b.target())
+	}
+	return status, ready
 }
 
 func (a *App) Doctor(ctx context.Context) Diagnostic {
@@ -1407,28 +1431,15 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
 	cancelGusset()
-	_, err := a.credentials.Resolve("gemini")
-	d.GeminiConfigured = err == nil
+	d.GeminiConfigured = llmrouter.Configured(a.credentials, ProviderGemini)
 	profile := a.ModelProfile()
 	summary := profile.Summary()
 	d.ModelProfile = &summary
-	referenced := profile.ReferencedProviders()
-	if len(referenced) > 0 {
-		d.ProviderCredentials = make(map[string]bool, len(referenced))
-		allReady := true
-		for _, prov := range referenced {
-			if !providerRequiresCredential(prov) {
-				d.ProviderCredentials[prov] = true
-				continue
-			}
-			_, perr := a.credentials.Resolve(prov)
-			ok := perr == nil
-			d.ProviderCredentials[prov] = ok
-			if !ok {
-				allReady = false
-			}
+	d.ProviderCredentials, d.ProfileCredentialsReady = a.credentialStatus(profile)
+	for _, provider := range llmrouter.Providers() {
+		if !llmrouter.IsLocal(provider) && llmrouter.Configured(a.credentials, provider) {
+			d.ProvidersConfigured = append(d.ProvidersConfigured, provider)
 		}
-		d.ProfileCredentialsReady = allReady
 	}
 	c, err := a.broker()
 	if err != nil {

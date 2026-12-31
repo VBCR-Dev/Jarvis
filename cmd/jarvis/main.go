@@ -416,6 +416,7 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		PID:           uint32(opts.pid),
 		ResumeSession: opts.resumeSession,
 		Provider:      opts.provider,
+		Model:         opts.model,
 		Fixture:       opts.fixture,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
 	})

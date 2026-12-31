@@ -4,26 +4,22 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
 const (
 	DiscoveryProviderGemini  = "gemini"
 	DiscoveryProviderFixture = "fixture"
+	// discoveryProviderCatalog marks a run answered by an approved catalog
+	// capability, without a model.
+	discoveryProviderCatalog = "catalog"
 	DiscoveryEvidenceLive    = "live"
 	DiscoveryEvidenceNotLive = "not live"
 )
@@ -42,19 +38,6 @@ const (
 var defaultDiscoveryFixture []byte
 
 const defaultDiscoveryFixtureName = "embedded:balance-tool-transcript.json"
-
-func normalizeDiscoveryProvider(name string) (string, error) {
-	p, _ := splitProviderModel(name, "")
-	switch p {
-	case "", DiscoveryProviderGemini:
-		return DiscoveryProviderGemini, nil
-	case ProviderAnthropic, ProviderBedrock, ProviderXAI, ProviderLocal, ProviderOpenAICompat, DiscoveryProviderFixture:
-		return p, nil
-	default:
-		return "", fmt.Errorf("provider must be one of %s, %s, %s, %s, %s, %s, or %s",
-			ProviderGemini, ProviderAnthropic, ProviderBedrock, ProviderXAI, ProviderLocal, ProviderOpenAICompat, DiscoveryProviderFixture)
-	}
-}
 
 func discoveryEvidenceClass(provider string) string {
 	if provider == DiscoveryProviderFixture {
@@ -83,187 +66,62 @@ func resolveDiscoveryFixture(path string) (string, error) {
 	return abs, nil
 }
 
-// resolveBoundCredential resolves the credential for provider while enforcing
-// strict host-to-key binding: default vendor environment keys are never sent
-// to an unrelated custom endpoint.
-func resolveBoundCredential(resolver *credentials.Resolver, provider, endpoint, keyEnv string) func() (credentials.Secret, error) {
-	return func() (credentials.Secret, error) {
-		if keyEnv != "" {
-			if raw := strings.TrimSpace(os.Getenv(keyEnv)); raw != "" {
-				if strings.ContainsAny(raw, "\r\n") {
-					return credentials.Secret{}, fmt.Errorf("credential in %s contains invalid line breaks", keyEnv)
-				}
-				return credentials.NewSecret(raw, keyEnv), nil
-			}
-			return credentials.Secret{}, fmt.Errorf("credential environment variable %s is not set", keyEnv)
-		}
-		if resolver == nil {
-			return credentials.Secret{}, fmt.Errorf("%s credential unavailable", provider)
-		}
-		sec, err := resolver.Resolve(provider)
-		if err != nil {
-			return credentials.Secret{}, err
-		}
-		if !hostAllowsEnvKey(provider, endpoint, sec.Source()) {
-			return credentials.Secret{}, fmt.Errorf("refusing to send %s credential from %s to non-canonical endpoint %q; set an explicit key via jarvis.key.set or key_env", provider, sec.Source(), endpoint)
-		}
-		return sec, nil
-	}
+// plannerProvider is the model a discovery run talks to, and how the evidence
+// names it.
+type plannerProvider struct {
+	Provider      llm.Provider
+	Fixture       string
+	PriceRevision string
 }
 
-// newManviLLMProvider builds any Manvi llm.Provider adapter with endpoint
-// validation, strict host-to-key binding, and catalog-backed budget metering.
-func newManviLLMProvider(cfg PlannerConfig, resolver *credentials.Resolver, ledger *budget.Ledger) (llm.Provider, string, error) {
-	norm, err := cfg.normalizeAndValidate()
+// openPlannerProvider opens the planner's model, or the replay transcript. The
+// fixture needs no key and spends nothing.
+func openPlannerProvider(cfg PlannerConfig, fixturePath string, creds *credentials.Resolver, auth budget.Authorizer, clean func(string) string) (plannerProvider, error) {
+	if cfg.Provider != ProviderFixture {
+		opened, err := llmrouter.Open(cfg.target(), creds, auth, clean)
+		if err != nil {
+			return plannerProvider{}, err
+		}
+		return plannerProvider{Provider: opened.Provider, PriceRevision: opened.PriceRevision}, nil
+	}
+	if fixturePath == "" {
+		inner, err := replay.Decode(defaultDiscoveryFixture, defaultDiscoveryFixtureName)
+		if err != nil {
+			return plannerProvider{}, err
+		}
+		return plannerProvider{Provider: inner, Fixture: defaultDiscoveryFixtureName, PriceRevision: llmrouter.FixturePriceRevision}, nil
+	}
+	path, err := resolveDiscoveryFixture(fixturePath)
 	if err != nil {
-		return nil, "", err
+		return plannerProvider{}, err
 	}
-	prices, priceRevision, zeroCost := resolveModelPricing(norm.Provider, norm.Model, norm.InputUSDPerMTok, norm.OutputUSDPerMTok)
-	credFn := resolveBoundCredential(resolver, norm.Provider, norm.Endpoint, norm.KeyEnv)
-
-	var inner llm.Provider
-	switch norm.Provider {
-	case ProviderGemini:
-		inner = gemini.New(norm.Endpoint, credFn)
-	case ProviderAnthropic:
-		inner = anthropic.New(norm.Endpoint, credFn)
-	case ProviderBedrock:
-		inner = bedrock.New(bedrock.Config{
-			Region:   norm.Region,
-			Endpoint: norm.Endpoint,
-			Resolver: resolver,
-		}, credFn)
-	case ProviderXAI:
-		inner = xai.New(norm.Endpoint, credFn)
-	case ProviderLocal:
-		inner = local.New(local.Config{
-			BaseURL:           norm.Endpoint,
-			SupportsTools:     true,
-			AssumeModelServed: true,
-		}, credFn)
-	case ProviderOpenAICompat:
-		inner = &openAICompatProvider{
-			Adapter: openaicompat.New(openaicompat.Options{
-				Name:             ProviderOpenAICompat,
-				BaseURL:          norm.Endpoint,
-				DefaultMaxTokens: 4096,
-				Validate: func(req llm.Request) error {
-					if strings.TrimSpace(req.Model) == "" {
-						return errors.New("openaicompat: model is required")
-					}
-					return nil
-				},
-				Header: func() (http.Header, error) {
-					h := http.Header{}
-					sec, err := credFn()
-					if err != nil {
-						return nil, err
-					}
-					val, err := sec.Reveal()
-					if err != nil {
-						return nil, err
-					}
-					if val != "" {
-						h.Set("Authorization", "Bearer "+val)
-					}
-					return h, nil
-				},
-			}),
-			model: norm.Model,
-		}
-	default:
-		return nil, "", fmt.Errorf("unsupported llm provider %q", norm.Provider)
-	}
-
-	if zeroCost || ledger == nil {
-		return &pricedProvider{inner: inner, prices: prices, priceRevision: priceRevision}, priceRevision, nil
-	}
-	return &budget.Provider{
-		Inner:  &pricedProvider{inner: inner, prices: prices, priceRevision: priceRevision},
-		Ledger: ledger,
-	}, priceRevision, nil
-}
-
-func newPlannerLLMProvider(cfg PlannerConfig, fixturePath string, resolver *credentials.Resolver, ledger *budget.Ledger) (llm.Provider, string, string, error) {
-	kind, err := normalizeDiscoveryProvider(cfg.Provider)
+	inner, err := replay.Load(path)
 	if err != nil {
-		return nil, "", "", err
+		return plannerProvider{}, err
 	}
-	if kind == DiscoveryProviderFixture {
-		if fixturePath == "" {
-			inner, err := replay.Decode(defaultDiscoveryFixture, defaultDiscoveryFixtureName)
-			if err != nil {
-				return nil, "", "", err
-			}
-			// Replay fixtures are not AttemptGated; budget wrapping belongs only to live HTTP.
-			return inner, defaultDiscoveryFixtureName, fixturePriceRevision, nil
-		}
-		path, err := resolveDiscoveryFixture(fixturePath)
-		if err != nil {
-			return nil, "", "", err
-		}
-		inner, err := replay.Load(path)
-		if err != nil {
-			return nil, "", "", err
-		}
-		return inner, path, fixturePriceRevision, nil
-	}
-	cfg.Provider = kind
-	p, priceRev, err := newManviLLMProvider(cfg, resolver, ledger)
+	return plannerProvider{Provider: inner, Fixture: path, PriceRevision: llmrouter.FixturePriceRevision}, nil
+}
+
+// planner is the planner configuration for one request: the profile's, with the
+// request's provider, model and base URL applied.
+func (a *App) planner(req DiscoveryRequest) (PlannerConfig, error) {
+	cfg := a.ModelProfile().Planner
+	target, err := overrideTarget(cfg.target(), req.Provider, req.Model, req.BaseURL)
 	if err != nil {
-		return nil, "", "", err
+		return PlannerConfig{}, err
 	}
-	return p, "", priceRev, nil
-}
-
-func newDiscoveryLLMProvider(provider, fixturePath string, resolveGemini func() (credentials.Secret, error), ledger *budget.Ledger) (llm.Provider, string, error) {
-	kind, err := normalizeDiscoveryProvider(provider)
-	if err != nil {
-		return nil, "", err
-	}
-	switch kind {
-	case DiscoveryProviderFixture:
-		if fixturePath == "" {
-			inner, err := replay.Decode(defaultDiscoveryFixture, defaultDiscoveryFixtureName)
-			if err != nil {
-				return nil, "", err
-			}
-			// Replay fixtures are not AttemptGated; budget wrapping belongs only to live Gemini HTTP.
-			return inner, defaultDiscoveryFixtureName, nil
+	cfg = cfg.withTarget(target)
+	if cfg.Provider == ProviderFixture {
+		if req.BaseURL != "" {
+			return PlannerConfig{}, errors.New("base_url does not apply to the fixture provider")
 		}
-		path, err := resolveDiscoveryFixture(fixturePath)
-		if err != nil {
-			return nil, "", err
+	} else {
+		if req.Fixture != "" {
+			return PlannerConfig{}, errors.New("fixture requires provider fixture")
 		}
-		inner, err := replay.Load(path)
-		if err != nil {
-			return nil, "", err
+		if t, err := target.Normalize(); err == nil && llmrouter.PriceOf(t).ZeroCost {
+			cfg.DailyCapUSD = 0 // the profile's cap was for the model this replaces
 		}
-		return inner, path, nil
-	default:
-		return &budget.Provider{Inner: &campaignGemini{Adapter: gemini.New("", resolveGemini)}, Ledger: ledger}, "", nil
 	}
-}
-
-type openAICompatProvider struct {
-	*openaicompat.Adapter
-	model string
-}
-
-func (p *openAICompatProvider) Capability(model string) (llm.Capability, bool) {
-	if strings.TrimSpace(model) == "" {
-		return llm.Capability{}, false
-	}
-	if p.model != "" && model != p.model {
-		return llm.Capability{}, false
-	}
-	return llm.Capability{
-		Provider:          ProviderOpenAICompat,
-		Model:             model,
-		ContextWindow:     128_000,
-		MaxOutputTokens:   4096,
-		SupportsTools:     true,
-		SupportsStreaming: true,
-		SupportsImages:    true,
-	}, true
+	return cfg.normalizeAndValidate()
 }

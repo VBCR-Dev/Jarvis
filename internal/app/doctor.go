@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 )
 
 const (
@@ -449,37 +451,27 @@ func checkProfileCredentials(d Diagnostic) []DiagnosticCheck {
 			checks = append(checks, checkGeminiCredential(d))
 			continue
 		}
-		configured := d.ProviderCredentials[prov]
-		label, envHint := providerCredentialMeta(prov)
-		id := sanitizeLedgerKey(prov) + "_credential"
-		if !providerRequiresCredential(prov) {
-			checks = append(checks, DiagnosticCheck{
-				ID:     id,
-				Label:  label + " credential",
-				Scope:  DiagnosticScopeDiscovery,
-				Status: DiagnosticStatusPass,
-				Detail: fmt.Sprintf("%s does not require a remote API credential.", label),
-			})
-			continue
+		label := llmrouter.Label(prov)
+		check := DiagnosticCheck{
+			ID:     sanitizeLedgerKey(prov) + "_credential",
+			Label:  label + " credential",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
 		}
-		if configured {
-			checks = append(checks, DiagnosticCheck{
-				ID:     id,
-				Label:  label + " credential",
-				Scope:  DiagnosticScopeDiscovery,
-				Status: DiagnosticStatusPass,
-				Detail: fmt.Sprintf("%s credential is configured for the active model profile.", label),
-			})
-			continue
+		switch {
+		case !d.ProviderCredentials[prov]:
+			check.Status = DiagnosticStatusWarn
+			check.Detail = fmt.Sprintf("%s credential is not configured for the endpoint in the model profile.", label)
+			check.Remediation = fmt.Sprintf("Call jarvis.key.set with provider=%q (and endpoint, when it is not the vendor's own), or name a key_env in the profile.", prov)
+			if hint := llmrouter.EnvHint(prov); hint != "" {
+				check.Remediation += fmt.Sprintf(" The vendor's own host also accepts %s.", hint)
+			}
+		case llmrouter.IsLocal(prov) || prov == DeciderKindLappi:
+			check.Detail = fmt.Sprintf("%s runs on this machine and needs no credential.", label)
+		default:
+			check.Detail = fmt.Sprintf("%s credential is configured.", label)
 		}
-		checks = append(checks, DiagnosticCheck{
-			ID:          id,
-			Label:       label + " credential",
-			Scope:       DiagnosticScopeDiscovery,
-			Status:      DiagnosticStatusWarn,
-			Detail:      fmt.Sprintf("%s credential is not configured.", label),
-			Remediation: fmt.Sprintf("Set %s in the environment or call jarvis.key.set with provider=%q.", envHint, prov),
-		})
+		checks = append(checks, check)
 	}
 	return checks
 }

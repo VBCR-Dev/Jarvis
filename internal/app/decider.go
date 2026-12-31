@@ -11,21 +11,20 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -140,6 +139,7 @@ type llmDeciderBackend struct {
 	priceRevision string
 	provider      llm.Provider
 	scrubber      *credentials.Scrubber
+	timeout       time.Duration
 }
 
 func (b *llmDeciderBackend) Name() string          { return b.name }
@@ -212,17 +212,32 @@ func (b *llmDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (Deci
 	if len(q.ImagePNG) > 0 {
 		blocks = append(blocks, llm.ImageBlock{MediaType: "image/png", Data: q.ImagePNG})
 	}
-	_, runErr := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: blocks})
-	public, _ := log.PublicEvents()
+	runCtx := ctx
+	if b.timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, b.timeout)
+		defer cancel()
+	}
+	_, runErr := loop.Run(runCtx, llm.Message{Role: llm.RoleUser, Content: blocks})
+	public, publicErr := log.PublicEvents()
+	if publicErr != nil && runErr == nil {
+		runErr = publicErr
+	}
 	if runErr != nil {
-		detail := "error"
-		if ctx.Err() != nil {
-			detail = "deadline"
-		} else if strings.Contains(strings.ToLower(runErr.Error()), "budget") {
+		if errors.Is(runErr, budget.ErrExhausted) {
 			return DeciderBackendResult{
 				Reading:      DeciderSlotReading{Reading: DeciderNotAsked, Detail: "budget"},
 				PublicEvents: public,
 			}, nil
+		}
+		detail := "error"
+		if runCtx.Err() != nil {
+			detail = "deadline"
+		} else if authRejected(runErr) {
+			detail = "auth"
+			runErr = fmt.Errorf("%w: %w", ErrDeciderAuth, runErr)
+		} else if errors.Is(runErr, llmrouter.ErrNoCredential) {
+			detail = "no_key"
 		}
 		return DeciderBackendResult{
 			Reading:      DeciderSlotReading{Reading: DeciderUnavailable, Detail: detail},
@@ -243,136 +258,91 @@ func (b *llmDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (Deci
 
 // --- 2. Jev / Decisions API HTTP Backend (OpenRouter, local /v1/systemone, Gemini /v1beta/decisions) ---
 
+// authRejected reports a provider's refusal of the key or the account behind it.
+func authRejected(err error) bool {
+	var te *transport.Error
+	return errors.As(err, &te) && (te.Status == 401 || te.Status == 402 || te.Status == 403)
+}
+
 type jevDeciderBackend struct {
-	name          string
-	providerName  string
-	endpoint      string
-	model         string
-	wire          string
-	keyFn         func() (string, error)
-	spend         *DailySpendTracker
-	spendKey      string
-	inputPerMTok  float64
-	priceRevision string
-	timeout       time.Duration
-	maxAttempts   int
-	httpClient    *http.Client
-	disabled      atomic.Bool
+	name    string
+	target  llmrouter.Target
+	wire    string
+	price   llmrouter.Price
+	auth    budget.Authorizer
+	timeout time.Duration
+	client  *transport.Client
 }
 
 const (
 	jevDefaultTimeout     = 15 * time.Second
 	jevDefaultMaxAttempts = 2
 	jevMaxResponseBytes   = 1 << 20
+	// jevOutputAllowance is the output a decision may be billed for: one choice
+	// and its probabilities.
+	jevOutputAllowance = 1024
 )
 
-func newJevDeciderBackend(cfg DeciderBackendConfig, resolver *credentials.Resolver, spend *DailySpendTracker) (*jevDeciderBackend, error) {
+// newJevDeciderBackend builds a decisions-API client. It spends through auth, as
+// the LLM backends do; only a free loopback server may have none.
+func newJevDeciderBackend(cfg DeciderBackendConfig, resolver *credentials.Resolver, auth budget.Authorizer) (*jevDeciderBackend, error) {
+	cfg.Kind = DeciderKindJev
 	norm, err := cfg.normalizeAndValidate("jev")
 	if err != nil {
 		return nil, err
 	}
-	u, err := validateEndpointURL(norm.Endpoint)
-	if err != nil {
-		return nil, err
+	target := norm.target()
+	price := llmrouter.PriceOf(target)
+	if !price.ZeroCost && auth == nil {
+		return nil, fmt.Errorf("decider %q requires a budget ledger", norm.Name)
 	}
+	header := "Authorization"
+	prefix := "Bearer "
+	if norm.Wire == DeciderWireGemini {
+		header, prefix = "x-goog-api-key", ""
+	}
+	client := transport.New(norm.Provider, target.Endpoint, func() (http.Header, error) {
+		secret, err := llmrouter.Credential(resolver, target)
+		if err != nil {
+			return nil, err
+		}
+		h := http.Header{}
+		if secret.Present() {
+			key, err := secret.Reveal()
+			if err != nil {
+				return nil, err
+			}
+			h.Set(header, prefix+key)
+		}
+		return h, nil
+	})
+	client.Retry.MaxAttempts = jevDefaultMaxAttempts
+	client.Retry.BaseDelay = 100 * time.Millisecond
+	client.Retry.MaxRetryAfter = 5 * time.Second
 	timeout := jevDefaultTimeout
 	if norm.TimeoutMS > 0 {
 		timeout = time.Duration(norm.TimeoutMS) * time.Millisecond
 	}
-	_, priceRev, _ := resolveModelPricing(norm.Provider, norm.Model, norm.InputUSDPerMTok, norm.OutputUSDPerMTok)
-	if norm.InputUSDPerMTok > 0 {
-		priceRev = customPriceRevision
-	} else if isLoopbackHost(u.Hostname()) {
-		priceRev = localPriceRevision
-	} else if priceRev == campaignPriceRevision && strings.EqualFold(u.Hostname(), openRouterCanonicalHost) {
-		priceRev = "openrouter-reported-cost"
-	}
-
-	isOpenRouter := strings.EqualFold(u.Hostname(), openRouterCanonicalHost)
-	keyFn := func() (string, error) {
-		if norm.KeyEnv != "" {
-			v := strings.TrimSpace(os.Getenv(norm.KeyEnv))
-			if strings.ContainsAny(v, "\r\n") {
-				return "", fmt.Errorf("jev: key in %s contains line breaks", norm.KeyEnv)
-			}
-			return v, nil
-		}
-		if resolver != nil {
-			// Check explicit backend-named credential first, then provider slot.
-			if sec, err := resolver.Resolve(norm.Name); err == nil {
-				if hostAllowsEnvKey(norm.Provider, norm.Endpoint, sec.Source()) {
-					v, rerr := sec.Reveal()
-					if rerr == nil && v != "" {
-						return strings.TrimSpace(v), nil
-					}
-				}
-			}
-			if sec, err := resolver.Resolve(norm.Provider); err == nil {
-				if hostAllowsEnvKey(norm.Provider, norm.Endpoint, sec.Source()) {
-					v, rerr := sec.Reveal()
-					if rerr == nil && v != "" {
-						return strings.TrimSpace(v), nil
-					}
-				}
-			}
-		}
-		if isOpenRouter {
-			v := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
-			if v == "" {
-				return "", errors.New("jev: OPENROUTER_API_KEY is not set for openrouter.ai")
-			}
-			if strings.ContainsAny(v, "\r\n") {
-				return "", errors.New("jev: OPENROUTER_API_KEY contains line breaks")
-			}
-			return v, nil
-		}
-		// Non-OpenRouter endpoint without explicit key: never forward OPENROUTER_API_KEY.
-		return "", nil
-	}
-
 	return &jevDeciderBackend{
-		name:          norm.Name,
-		providerName:  norm.Provider,
-		endpoint:      u.String(),
-		model:         norm.Model,
-		wire:          norm.Wire,
-		keyFn:         keyFn,
-		spend:         spend,
-		spendKey:      sanitizeLedgerKey(norm.Name),
-		inputPerMTok:  norm.InputUSDPerMTok,
-		priceRevision: priceRev,
-		timeout:       timeout,
-		maxAttempts:   jevDefaultMaxAttempts,
-		httpClient:    &http.Client{Timeout: timeout},
+		name: norm.Name, target: target, wire: norm.Wire, price: price,
+		auth: auth, timeout: timeout, client: client,
 	}, nil
 }
 
 func (b *jevDeciderBackend) Name() string          { return b.name }
-func (b *jevDeciderBackend) Provider() string      { return b.providerName }
-func (b *jevDeciderBackend) Model() string         { return b.model }
-func (b *jevDeciderBackend) PriceRevision() string { return b.priceRevision }
-func (b *jevDeciderBackend) AuthDisabled() bool    { return b.disabled.Load() }
+func (b *jevDeciderBackend) Provider() string      { return b.target.Provider }
+func (b *jevDeciderBackend) Model() string         { return b.target.Model }
+func (b *jevDeciderBackend) PriceRevision() string { return b.price.Revision }
+
+func (b *jevDeciderBackend) charge(inputTokens, outputTokens int64) int64 {
+	r := b.price.Prices.Rates
+	return inputTokens*r.Input + outputTokens*r.Output
+}
 
 func (b *jevDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (DeciderBackendResult, error) {
 	if len(q.Options) == 0 {
 		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderRefused, Detail: "no_options"}}, nil
 	}
-	if b.disabled.Load() {
-		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "auth"}}, ErrDeciderAuth
-	}
-	if b.spend != nil {
-		if err := b.spend.Allow(ctx, b.spendKey); err != nil {
-			if errors.Is(err, ErrDailyBudgetExhausted) {
-				return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderNotAsked, Detail: "budget"}}, nil
-			}
-			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "spend_error"}}, err
-		}
-	}
-	key, err := b.keyFn()
-	if err != nil {
-		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "no_key"}}, err
-	}
-
 	reqBody, err := b.marshalRequest(q)
 	if err != nil {
 		return DeciderBackendResult{}, err
@@ -380,18 +350,62 @@ func (b *jevDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (Deci
 	callCtx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 
-	raw, status, err := b.send(callCtx, reqBody, key)
-	if err != nil {
-		detail := "transport"
-		if errors.Is(err, ErrDeciderAuth) {
-			b.disabled.Store(true)
-			detail = "auth"
-		} else if callCtx.Err() != nil {
-			detail = "deadline"
-		}
-		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: detail}}, err
+	// One reservation per HTTP attempt, sized so no tokenizer can exceed it: a
+	// token is at least one byte. accepted is the attempt still to be settled.
+	reserve := b.charge(int64(len(reqBody)), jevOutputAllowance)
+	var accepted uint64
+	held := false
+	if !b.price.ZeroCost {
+		callCtx = transport.WithAttemptGate(callCtx, func(ctx context.Context, _ transport.AttemptInfo) (func(transport.AttemptResult) error, error) {
+			id, err := b.auth.Reserve(ctx, budget.ReserveRequest{
+				Provider: b.target.Provider, Model: b.target.Model, AmountNanoUSD: reserve,
+				PromptTokens: len(reqBody), OutputTokens: jevOutputAllowance,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return func(r transport.AttemptResult) error {
+				err := b.auth.TransportResult(ctx, id, r, llmrouter.RejectionUnbilled(b.target.Provider, r.Status))
+				if r.State == transport.AttemptAccepted {
+					accepted, held = id, true
+				}
+				return err
+			}, nil
+		})
 	}
-	if status == http.StatusBadRequest && b.wire == DeciderWireGemini {
+	// retain keeps the whole reservation of an attempt whose cost is unknown.
+	retain := func() error {
+		if !held {
+			return nil
+		}
+		held = false
+		return b.auth.Retain(ctx, budget.RetainRequest{
+			AttemptID: accepted, Provider: b.target.Provider, Model: b.target.Model, BoundNanoUSD: -1,
+		})
+	}
+	unavailable := func(detail string, err error) (DeciderBackendResult, error) {
+		res := DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: detail}}
+		if held {
+			res.CostUSD = float64(reserve) / nanoUSDPerUSD
+		}
+		return res, errors.Join(err, retain())
+	}
+
+	raw, refused, err := b.send(callCtx, reqBody)
+	if err != nil {
+		switch {
+		case errors.Is(err, budget.ErrExhausted):
+			return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderNotAsked, Detail: "budget"}}, nil
+		case errors.Is(err, ErrDeciderAuth):
+			return unavailable("auth", err)
+		case errors.Is(err, llmrouter.ErrNoCredential):
+			return unavailable("no_key", err)
+		case callCtx.Err() != nil:
+			return unavailable("deadline", err)
+		}
+		return unavailable("transport", err)
+	}
+	if refused {
 		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderRefused, Detail: "safety"}}, nil
 	}
 
@@ -402,28 +416,53 @@ func (b *jevDeciderBackend) Decide(ctx context.Context, q DeciderQuestion) (Deci
 			Probabilities map[string]float64 `json:"probabilities"`
 		} `json:"answers"`
 		Usage struct {
-			Cost        float64 `json:"cost"`
-			InputTokens int64   `json:"input_tokens"`
-			TotalInput  int64   `json:"total_input_tokens"`
+			Cost         float64 `json:"cost"`
+			InputTokens  int64   `json:"input_tokens"`
+			TotalInput   int64   `json:"total_input_tokens"`
+			OutputTokens int64   `json:"output_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderFailed, Detail: "bad_response"}}, nil
+		res := DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderFailed, Detail: "bad_response"}}
+		if held {
+			res.CostUSD = float64(reserve) / nanoUSDPerUSD
+		}
+		if err := retain(); err != nil {
+			return unavailable("accounting", err)
+		}
+		return res, nil
 	}
 
-	cost := resp.Usage.Cost
-	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
-		cost = 0
-	}
-	tokens := resp.Usage.InputTokens
-	if tokens <= 0 {
-		tokens = resp.Usage.TotalInput
-	}
-	if cost == 0 && b.inputPerMTok > 0 && tokens > 0 {
-		cost = float64(tokens) * b.inputPerMTok / 1e6
-	}
-	if cost > 0 && b.spend != nil {
-		_ = b.spend.Charge(context.WithoutCancel(ctx), b.spendKey, cost)
+	// The server's own figure settles the attempt, then its token count at the
+	// price table; with neither, the reservation stands.
+	cost := cleanDeciderCost(resp.Usage.Cost)
+	if held {
+		tokens := max(resp.Usage.InputTokens, resp.Usage.TotalInput)
+		charge := int64(-1)
+		switch {
+		case cost > 0 && cost <= maxDailyCapUSD:
+			charge = int64(math.Ceil(cost * nanoUSDPerUSD))
+		case tokens > 0 && tokens <= jevMaxResponseBytes*16 && resp.Usage.OutputTokens >= 0 && resp.Usage.OutputTokens <= jevMaxResponseBytes:
+			charge = b.charge(tokens, resp.Usage.OutputTokens)
+		}
+		if charge < 0 {
+			cost = float64(reserve) / nanoUSDPerUSD
+			err = retain()
+		} else {
+			held = false
+			cost = float64(charge) / nanoUSDPerUSD
+			_, err = b.auth.Settle(ctx, budget.SettleRequest{
+				AttemptID: accepted, Provider: b.target.Provider, Model: b.target.Model,
+				Usage:         llm.Usage{InputTokens: int(tokens), OutputTokens: int(max(resp.Usage.OutputTokens, 0))},
+				ChargeNanoUSD: charge,
+			})
+		}
+		if err != nil {
+			// A decision whose cost could not be recorded is not used.
+			res, err := unavailable("accounting", err)
+			res.CostUSD = cost
+			return res, err
+		}
 	}
 
 	slot, ok := resp.Answers["action"]
@@ -480,81 +519,46 @@ func (b *jevDeciderBackend) marshalRequest(q DeciderQuestion) ([]byte, error) {
 		}
 		return json.Marshal(map[string]any{
 			"input":     input,
-			"model":     b.model,
+			"model":     b.target.Model,
 			"questions": questions,
 		})
 	}
 	return json.Marshal(map[string]any{
-		"model":     b.model,
+		"model":     b.target.Model,
 		"questions": questions,
 		"state":     map[string]string{"text": q.ContextText},
 	})
 }
 
-func (b *jevDeciderBackend) send(ctx context.Context, body []byte, key string) ([]byte, int, error) {
-	var lastErr error
-	for attempt := 0; attempt < b.maxAttempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, 0, errors.New("jev: build request failed")
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if key != "" {
-			if b.wire == DeciderWireGemini {
-				req.Header.Set("x-goog-api-key", key)
-			} else {
-				req.Header.Set("Authorization", "Bearer "+key)
+// send posts one decision request. refused reports the Gemini wire's HTTP 400,
+// which is a safety refusal and not a fault.
+func (b *jevDeciderBackend) send(ctx context.Context, body []byte) (raw []byte, refused bool, err error) {
+	resp, err := b.client.Post(ctx, "", json.RawMessage(body))
+	if err != nil {
+		var te *transport.Error
+		if errors.As(err, &te) {
+			if authRejected(err) {
+				return nil, false, fmt.Errorf("%w: HTTP %d", ErrDeciderAuth, te.Status)
+			}
+			if te.Status == http.StatusBadRequest && b.wire == DeciderWireGemini {
+				return nil, true, nil
+			}
+			if te.Status != 0 {
+				// The body is the server's text and may echo the request.
+				return nil, false, fmt.Errorf("jev: HTTP %d", te.Status)
 			}
 		}
-		resp, err := b.httpClient.Do(req)
-		if err != nil {
-			msg := err.Error()
-			if key != "" {
-				msg = strings.ReplaceAll(msg, key, "[redacted]")
-			}
-			lastErr = errors.New("jev: transport: " + msg)
-		} else {
-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, jevMaxResponseBytes+1))
-			_ = resp.Body.Close()
-			if rerr != nil {
-				lastErr = fmt.Errorf("jev: read response: %w", rerr)
-			} else if len(raw) > jevMaxResponseBytes {
-				return nil, resp.StatusCode, errors.New("jev: response too large")
-			} else {
-				switch {
-				case resp.StatusCode == http.StatusOK:
-					return raw, resp.StatusCode, nil
-				case resp.StatusCode == 401 || resp.StatusCode == 402 || resp.StatusCode == 403:
-					return nil, resp.StatusCode, fmt.Errorf("%w: HTTP %d", ErrDeciderAuth, resp.StatusCode)
-				case resp.StatusCode == http.StatusBadRequest && b.wire == DeciderWireGemini:
-					return raw, resp.StatusCode, nil
-				case resp.StatusCode != 429 && resp.StatusCode < 500:
-					return nil, resp.StatusCode, fmt.Errorf("jev: HTTP %d", resp.StatusCode)
-				default:
-					lastErr = fmt.Errorf("jev: HTTP %d", resp.StatusCode)
-				}
-			}
-		}
-		if ctx.Err() != nil || attempt == b.maxAttempts-1 {
-			break
-		}
-		wait := 100 * time.Millisecond
-		if resp != nil {
-			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-				if secs, perr := strconv.Atoi(ra); perr == nil && secs > 0 && secs <= 5 {
-					wait = time.Duration(secs) * time.Second
-				}
-			}
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
-			return nil, 0, ctx.Err()
-		}
+		return nil, false, fmt.Errorf("jev: %w", err)
 	}
-	return nil, 0, lastErr
+	defer func() { _ = resp.Body.Close() }()
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, jevMaxResponseBytes+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("jev: read response: %w", err)
+	}
+	if len(raw) > jevMaxResponseBytes {
+		return nil, false, errors.New("jev: response too large")
+	}
+	return raw, false, nil
 }
 
 // --- 3. Lappi Unix-Socket Decider Backend ---
@@ -726,58 +730,38 @@ func (a *App) buildDeciderBackend(ctx context.Context, cfg DeciderBackendConfig,
 	if err != nil {
 		return nil, err
 	}
-	switch norm.Kind {
-	case DeciderKindLappi:
+	if norm.Kind == DeciderKindLappi {
 		return newLappiDeciderBackend(norm)
-	case DeciderKindJev:
-		var spend *DailySpendTracker
-		if norm.DailyCapUSD > 0 {
-			spendPath := filepath.Join(a.cfg.Root, ".local", "spend", "decider-daily.json")
-			spend, err = NewDailySpendTracker(spendPath, norm.DailyCapUSD)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return newJevDeciderBackend(norm, a.credentials, spend)
-	default: // DeciderKindLLM
-		plannerCfg := PlannerConfig{
-			Provider:         norm.Provider,
-			Model:            norm.Model,
-			Endpoint:         norm.Endpoint,
-			Region:           norm.Region,
-			KeyEnv:           norm.KeyEnv,
-			DailyCapUSD:      norm.DailyCapUSD,
-			InputUSDPerMTok:  norm.InputUSDPerMTok,
-			OutputUSDPerMTok: norm.OutputUSDPerMTok,
-		}
-		_, _, zeroCost := resolveModelPricing(norm.Provider, norm.Model, norm.InputUSDPerMTok, norm.OutputUSDPerMTok)
-		var ledger *budget.Ledger
-		if !zeroCost {
-			ledger, err = openBackendLedger(ctx, a.cfg.Root, RoleDecider, norm.Name, norm.DailyCapUSD)
-			if err != nil {
-				return nil, err
-			}
-		}
-		prov, priceRev, err := newManviLLMProvider(plannerCfg, a.credentials, ledger)
+	}
+	var clean func(string) string
+	if scrubber != nil {
+		llmrouter.WatchKeyEnv(scrubber, norm.KeyEnv)
+		clean = scrubber.Clean
+	}
+	var auth budget.Authorizer
+	if !llmrouter.PriceOf(norm.target()).ZeroCost {
+		campaign, err := openCampaignLedger(ctx, a.cfg.Root)
 		if err != nil {
 			return nil, err
 		}
-		return &llmDeciderBackend{
-			name:          norm.Name,
-			providerName:  norm.Provider,
-			model:         norm.Model,
-			priceRevision: priceRev,
-			provider:      prov,
-			scrubber:      scrubber,
-		}, nil
+		if auth, err = roleAuthorizer(ctx, a.cfg.Root, RoleDecider, norm.Name, norm.DailyCapUSD, campaign); err != nil {
+			return nil, err
+		}
 	}
-}
-
-// endpointHost returns the parsed host of an endpoint URL, or "" if invalid.
-func endpointHost(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	if norm.Kind == DeciderKindJev {
+		return newJevDeciderBackend(norm, a.credentials, auth)
+	}
+	opened, err := llmrouter.Open(norm.target(), a.credentials, auth, clean)
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	return u.Hostname()
+	return &llmDeciderBackend{
+		name:          norm.Name,
+		providerName:  opened.Target.Provider,
+		model:         opened.Target.Model,
+		priceRevision: opened.PriceRevision,
+		provider:      opened.Provider,
+		scrubber:      scrubber,
+		timeout:       time.Duration(norm.TimeoutMS) * time.Millisecond,
+	}, nil
 }

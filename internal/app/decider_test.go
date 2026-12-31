@@ -53,19 +53,14 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		spend, err := NewDailySpendTracker(filepath.Join(t.TempDir(), "spend.json"), 0.01)
-		if err != nil {
-			t.Fatalf("NewDailySpendTracker: %v", err)
-		}
 		b, err := newJevDeciderBackend(DeciderBackendConfig{
-			Name:        "local-jev",
-			Kind:        DeciderKindJev,
-			Provider:    ProviderLocal,
-			Model:       "qwen2.5-vl",
-			Endpoint:    srv.URL + "/v1/systemone",
-			Wire:        DeciderWireSystemOne,
-			DailyCapUSD: 0.01,
-		}, nil, spend)
+			Name:     "local-jev",
+			Kind:     DeciderKindJev,
+			Provider: ProviderLocal,
+			Model:    "qwen2.5-vl",
+			Endpoint: srv.URL + "/v1/systemone",
+			Wire:     DeciderWireSystemOne,
+		}, nil, nil)
 		if err != nil {
 			t.Fatalf("newJevDeciderBackend: %v", err)
 		}
@@ -110,6 +105,10 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 		defer srv.Close()
 
 		t.Setenv("TEST_JEV_GEMINI_KEY", "test-key-xyz")
+		ledger, err := openCampaignLedger(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 		b, err := newJevDeciderBackend(DeciderBackendConfig{
 			Name:     "gemini-jev",
 			Kind:     DeciderKindJev,
@@ -118,7 +117,7 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 			Endpoint: srv.URL + "/v1beta/decisions",
 			Wire:     DeciderWireGemini,
 			KeyEnv:   "TEST_JEV_GEMINI_KEY",
-		}, nil, nil)
+		}, nil, ledger)
 		if err != nil {
 			t.Fatalf("newJevDeciderBackend(gemini): %v", err)
 		}
@@ -253,34 +252,59 @@ func TestDeciderRouterFallbackAndAuthDisable(t *testing.T) {
 	}
 }
 
+// A daily cap stops the backend it belongs to and nobody else, and every charge
+// it allows still lands in the campaign ledger.
 func TestPerBackendDailySpendCapIsolation(t *testing.T) {
 	ctx := context.Background()
-	spendDir := t.TempDir()
-	trackerA, err := NewDailySpendTracker(filepath.Join(spendDir, "a.json"), 0.01)
+	root := t.TempDir()
+	calls := atomic.Int32{}
+	paid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"Back","confidence":0.9}},"usage":{"cost":0.009}}`))
+	}))
+	defer paid.Close()
+	campaign, err := openCampaignLedger(ctx, root)
 	if err != nil {
-		t.Fatalf("NewDailySpendTracker A: %v", err)
+		t.Fatal(err)
 	}
-	trackerB, err := NewDailySpendTracker(filepath.Join(spendDir, "b.json"), 1.00)
+	backend := func(name string, capUSD float64) *jevDeciderBackend {
+		t.Helper()
+		auth, err := roleAuthorizer(ctx, root, RoleDecider, name, capUSD, campaign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := newJevDeciderBackend(DeciderBackendConfig{
+			Name: name, Kind: DeciderKindJev, Provider: ProviderLocal, Model: "m", Endpoint: paid.URL + "/v1/systemone",
+			InputUSDPerMTok: 1, OutputUSDPerMTok: 1, DailyCapUSD: capUSD,
+		}, nil, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	q := DeciderQuestion{Prompt: "Recover", Options: []string{"Back"}}
+	a, b := backend("a", 0.01), backend("b", 1)
+	if res, err := a.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderAnswered || res.CostUSD != 0.009 {
+		t.Fatalf("first decision = %+v, %v", res, err)
+	}
+	if res, err := a.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderNotAsked || res.Reading.Detail != "budget" {
+		t.Fatalf("decision over the daily cap = %+v, %v", res, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("the capped backend sent %d requests, want 1", calls.Load())
+	}
+	if res, err := b.Decide(ctx, q); err != nil || res.Reading.Reading != DeciderAnswered {
+		t.Fatalf("unrelated backend blocked: %+v, %v", res, err)
+	}
+	report, err := InspectCampaignBudget(ctx, root)
 	if err != nil {
-		t.Fatalf("NewDailySpendTracker B: %v", err)
+		t.Fatal(err)
+	}
+	if report.SpentNanoUSD != 18_000_000 || report.InFlightNanoUSD != 0 || len(report.Backends) != 2 {
+		t.Fatalf("campaign report = %+v", report)
 	}
 
-	if err := trackerA.Allow(ctx, "decider-a"); err != nil {
-		t.Fatalf("trackerA initial Allow: %v", err)
-	}
-	if err := trackerA.Charge(ctx, "decider-a", 0.01); err != nil {
-		t.Fatalf("trackerA Charge: %v", err)
-	}
-	// Backend A is now exhausted.
-	if err := trackerA.Allow(ctx, "decider-a"); !errors.Is(err, ErrDailyBudgetExhausted) {
-		t.Fatalf("trackerA exhausted Allow = %v, want ErrDailyBudgetExhausted", err)
-	}
-	// Unrelated backend B must remain unaffected.
-	if err := trackerB.Allow(ctx, "decider-b"); err != nil {
-		t.Fatalf("trackerB Allow blocked by backend A: %v", err)
-	}
-
-	// A zero-cost local jev backend (no spend tracker) must also remain unaffected.
+	// A zero-cost local jev backend (no ledger) must also remain unaffected.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"answers":{"action":{"choice":"Back","confidence":0.9}}}`))

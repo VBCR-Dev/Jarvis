@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -20,6 +21,9 @@ type assistSender interface {
 	Observation() *computer.Observation
 	Send(context.Context, computer.Control) error
 }
+
+// assistTimeout bounds one assisted recovery from observation to dispatch.
+const assistTimeout = 65 * time.Second
 
 var safeRecoveryTargets = []string{"Back", "Dismiss"}
 
@@ -90,9 +94,6 @@ func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *
 		r.BlockingReasons = append(r.BlockingReasons, "assisted recovery is already running")
 	}
 	if !deciderConfigured {
-		if missingReason == "" {
-			missingReason = "Gemini credential unavailable"
-		}
 		r.BlockingReasons = append(r.BlockingReasons, missingReason)
 	}
 	freshObservation := observation != nil && observation.Complete && observation.Epoch == state.Epoch
@@ -108,49 +109,30 @@ func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *
 	return r
 }
 
-func (a *App) geminiConfigured() bool {
-	if a.credentials == nil {
-		return false
-	}
-	_, err := a.credentials.Resolve("gemini")
-	return err == nil
-}
-
 // deciderConfigured reports whether at least one backend in the active decider
-// chain has its required credential configured (local/lappi backends need none).
+// chain can be asked: it has the key bound to its host, or needs none, and its
+// provider has not rejected that key.
 func (a *App) deciderConfigured() (bool, string) {
-	profile := a.ModelProfile()
-	backends := profile.Decider.EffectiveBackends()
-	if len(backends) == 0 {
-		return false, "no decider backend configured"
-	}
-	var firstMissing string
-	for _, b := range backends {
-		if b.Kind == DeciderKindLappi || !providerRequiresCredential(b.Provider) {
-			return true, ""
-		}
-		if b.Kind == DeciderKindJev && !stringsEqualHost(b.Endpoint, openRouterCanonicalHost) && b.KeyEnv == "" && b.Wire != DeciderWireGemini {
-			// Local or custom systemone server without a configured key_env does not require a remote key.
-			if isLoopbackHost(endpointHost(b.Endpoint)) {
-				return true, ""
+	missing := ""
+	for _, b := range a.ModelProfile().Decider.EffectiveBackends() {
+		reason := ""
+		switch {
+		case b.Kind == DeciderKindLappi:
+		case a.rejectedKeys.has(authKey(b.Name, b.Provider, b.Model)):
+			reason = llmrouter.Label(b.Provider) + " rejected the configured credential; set it again"
+		default:
+			if _, err := llmrouter.Credential(a.credentials, b.target()); err != nil {
+				reason = llmrouter.Label(b.Provider) + " credential unavailable"
 			}
 		}
-		if _, err := resolveBoundCredential(a.credentials, b.Provider, b.Endpoint, b.KeyEnv)(); err == nil {
+		if reason == "" {
 			return true, ""
 		}
-		if firstMissing == "" {
-			label, _ := providerCredentialMeta(b.Provider)
-			firstMissing = fmt.Sprintf("%s credential unavailable", label)
+		if missing == "" {
+			missing = reason
 		}
 	}
-	if firstMissing == "" {
-		firstMissing = "Gemini credential unavailable"
-	}
-	return false, firstMissing
-}
-
-func stringsEqualHost(endpoint, host string) bool {
-	return endpointHost(endpoint) == host
+	return false, missing
 }
 
 func (a *App) Assist(id string) error {
@@ -201,54 +183,60 @@ func (a *App) buildAssistRouter(ctx context.Context, scrubber *credentials.Scrub
 	if a.assistDecider != nil {
 		return a.assistDecider(), nil
 	}
-	deciderCfg := a.ModelProfile().Decider
+	cfg := a.ModelProfile().Decider
 	var primaries []DeciderBackend
 	if a.assistProvider != nil {
 		p := a.assistProvider()
-		model := deciderCfg.EffectiveBackends()[0].Model
-		if model == "" {
-			model = DiscoveryModel
-		}
-		_, priceRev, _ := resolveModelPricing(p.Name(), model, 0, 0)
-		primaries = []DeciderBackend{
-			&llmDeciderBackend{
-				name:          p.Name(),
-				providerName:  p.Name(),
-				model:         model,
-				priceRevision: priceRev,
-				provider:      p,
-				scrubber:      scrubber,
-			},
-		}
+		target := llmrouter.Target{Provider: p.Name(), Model: cfg.EffectiveBackends()[0].Model}
+		primaries = []DeciderBackend{&llmDeciderBackend{
+			name: p.Name(), providerName: p.Name(), model: target.Model,
+			priceRevision: llmrouter.PriceOf(target).Revision,
+			provider:      p, scrubber: scrubber,
+		}}
 	} else {
-		for _, cfg := range deciderCfg.EffectiveBackends() {
-			b, err := a.buildDeciderBackend(ctx, cfg, scrubber)
+		for _, bc := range cfg.EffectiveBackends() {
+			b, err := a.buildDeciderBackend(ctx, bc, scrubber)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("decider %q: %w", bc.Name, err)
 			}
 			primaries = append(primaries, b)
 		}
 	}
 	router := NewDeciderRouter(primaries...)
-	if deciderCfg.TimeoutMS > 0 {
-		router.Timeout = time.Duration(deciderCfg.TimeoutMS) * time.Millisecond
-	}
-	if deciderCfg.ShadowGraceMS > 0 {
-		router.ShadowGrace = time.Duration(deciderCfg.ShadowGraceMS) * time.Millisecond
-	}
-	if deciderCfg.Shadow != nil {
-		shadowBackend, err := a.buildDeciderBackend(ctx, *deciderCfg.Shadow, scrubber)
-		if err == nil {
-			router.Shadow = shadowBackend
+	router.rejected = &a.rejectedKeys
+	router.Timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
+	router.ShadowGrace = time.Duration(cfg.ShadowGraceMS) * time.Millisecond
+	if cfg.Shadow != nil {
+		shadow, err := a.buildDeciderBackend(ctx, *cfg.Shadow, scrubber)
+		if err != nil {
+			// A shadow cannot stop the primary; its absence is recorded instead.
+			shadow = &failedDeciderBackend{cfg: *cfg.Shadow, err: err}
 		}
+		router.Shadow = shadow
 	}
 	return router, nil
+}
+
+// failedDeciderBackend stands in for a shadow that could not be built, so the
+// evidence says it was unavailable.
+type failedDeciderBackend struct {
+	cfg DeciderBackendConfig
+	err error
+}
+
+func (b *failedDeciderBackend) Name() string          { return b.cfg.Name }
+func (b *failedDeciderBackend) Provider() string      { return b.cfg.Provider }
+func (b *failedDeciderBackend) Model() string         { return b.cfg.Model }
+func (b *failedDeciderBackend) PriceRevision() string { return "" }
+func (b *failedDeciderBackend) Decide(context.Context, DeciderQuestion) (DeciderBackendResult, error) {
+	return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "config"}}, b.err
 }
 
 func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.CancelFunc) {
 	var failure error
 	admitted := false
-	ctx, cancel := context.WithTimeout(childCtx, 65*time.Second)
+	clean := func(s string) string { return s }
+	ctx, cancel := context.WithTimeout(childCtx, assistTimeout)
 	defer func() {
 		cancel()
 		childCancel()
@@ -261,7 +249,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		case childCtx.Err() != nil:
 			e.view.Assistance = "canceled"
 		case failure != nil:
-			e.view.Assistance = "failed: " + failure.Error()
+			e.view.Assistance = "failed: " + clean(failure.Error())
 		default:
 			e.view.Assistance = "failed: model did not admit a safe recovery action"
 		}
@@ -303,6 +291,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
+	clean = scrubber.Clean
 	router, err := a.buildAssistRouter(ctx, scrubber)
 	if err != nil {
 		failure = err

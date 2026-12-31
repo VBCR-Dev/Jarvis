@@ -10,14 +10,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
@@ -74,6 +73,11 @@ type Promotion struct {
 	// against a signed human approval token.
 	ApproverKeyID string `json:"approver_key_id,omitempty"`
 	TokenSHA256   string `json:"token_sha256,omitempty"`
+}
+
+type keySetResult struct {
+	Configured bool   `json:"configured"`
+	Provider   string `json:"provider,omitempty"`
 }
 
 func (a *App) Configure(r *serve.Router) error {
@@ -214,40 +218,29 @@ func (a *App) Configure(r *serve.Router) error {
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
 			Provider string `json:"provider,omitempty"`
+			// Endpoint binds the key to one host other than the vendor's own.
+			Endpoint string `json:"endpoint,omitempty"`
 			Key      string `json:"key"`
-		}) (struct {
-			Configured bool   `json:"configured"`
-			Provider   string `json:"provider,omitempty"`
-		}, error) {
-			type keySetResp struct {
-				Configured bool   `json:"configured"`
-				Provider   string `json:"provider,omitempty"`
+		}) (keySetResult, error) {
+			provider, model, err := llmrouter.ParseProvider(p.Provider)
+			if err != nil {
+				return keySetResult{}, err
 			}
-			explicitProvider := strings.TrimSpace(p.Provider)
-			provider := strings.ToLower(explicitProvider)
+			if model != "" {
+				return keySetResult{}, errors.New("a key belongs to a provider, not to one model")
+			}
+			result := keySetResult{Configured: true, Provider: provider}
 			if provider == "" {
 				provider = ProviderGemini
 			}
-			if !validKeySetProvider(provider) && !slices.Contains(a.ModelProfile().ReferencedProviders(), provider) {
-				return keySetResp{}, fmt.Errorf("unsupported credential provider %q", provider)
+			// SetKey resolves the key it stored, so one that could not be sealed
+			// (credentials.ErrLockedMemory) is refused now rather than reported
+			// unavailable by the next discovery or assist run.
+			if _, err := llmrouter.SetKey(a.credentials, provider, p.Endpoint, p.Key); err != nil {
+				return keySetResult{}, fmt.Errorf("%s credential was not configured: %w", llmrouter.Label(provider), err)
 			}
-			if len(p.Key) < 16 || len(p.Key) > 4096 || strings.ContainsAny(p.Key, "\r\n") {
-				return keySetResp{}, errors.New("credential length is invalid")
-			}
-			// NewSecret has no error to return: a key it could not seal
-			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
-			// reports it. Asking here refuses the key now, rather than letting
-			// the next discovery or assist run call it unavailable.
-			a.credentials.Set(provider, credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve(provider); err != nil {
-				label, _ := providerCredentialMeta(provider)
-				return keySetResp{}, fmt.Errorf("%s credential was not configured: %w", label, err)
-			}
-			resp := keySetResp{Configured: true}
-			if explicitProvider != "" {
-				resp.Provider = provider
-			}
-			return resp, nil
+			a.rejectedKeys.clear()
+			return result, nil
 		}),
 		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
 			e, err := a.entry(p.RunID)

@@ -24,6 +24,41 @@ type DeciderRouterAnswer struct {
 	PublicEvents  []session.Event      `json:"-"`
 }
 
+// authLatch remembers the backends whose key a provider rejected, so Jarvis asks
+// each of them only once per key. The App owns one for the whole process and
+// clears it when a key or the profile changes.
+type authLatch struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (l *authLatch) set(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seen == nil {
+		l.seen = map[string]bool{}
+	}
+	l.seen[key] = true
+}
+
+func (l *authLatch) has(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.seen[key]
+}
+
+func (l *authLatch) clear() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seen = nil
+}
+
+func authKey(name, provider, model string) string {
+	return name + "\x00" + provider + "\x00" + model
+}
+
+func backendAuthKey(b DeciderBackend) string { return authKey(b.Name(), b.Provider(), b.Model()) }
+
 // DeciderRouter asks primary backends in order (falling back on unavailable,
 // failed, refused, abstained, or budget-exhausted readings) and optionally
 // evaluates a non-acting shadow backend concurrently.
@@ -40,8 +75,7 @@ type DeciderRouter struct {
 	OnDisagree  func(primary, shadow DeciderSlotReading)
 
 	backends     []DeciderBackend
-	mu           sync.Mutex
-	disabled     map[int]bool
+	rejected     *authLatch
 	shadowErrors atomic.Int64
 }
 
@@ -49,25 +83,13 @@ type DeciderRouter struct {
 func NewDeciderRouter(backends ...DeciderBackend) *DeciderRouter {
 	return &DeciderRouter{
 		backends: append([]DeciderBackend(nil), backends...),
-		disabled: map[int]bool{},
+		rejected: &authLatch{},
 	}
 }
 
 // ShadowErrors returns the count of shadow evaluations that failed or timed out.
 func (r *DeciderRouter) ShadowErrors() int64 {
 	return r.shadowErrors.Load()
-}
-
-func (r *DeciderRouter) isDisabled(i int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.disabled[i]
-}
-
-func (r *DeciderRouter) disable(i int) {
-	r.mu.Lock()
-	r.disabled[i] = true
-	r.mu.Unlock()
 }
 
 func callDeciderBackend(ctx context.Context, b DeciderBackend, q DeciderQuestion) (res DeciderBackendResult, err error) {
@@ -106,7 +128,7 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		shadowCh     chan shadowOutcome
 		shadowCancel context.CancelFunc
 	)
-	if r.Shadow != nil {
+	if r.Shadow != nil && !r.rejected.has(backendAuthKey(r.Shadow)) {
 		var shadowCtx context.Context
 		shadowCtx, shadowCancel = context.WithCancel(ctx)
 		defer shadowCancel()
@@ -125,11 +147,11 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		publicEvents []session.Event
 	)
 
-	for i, b := range r.backends {
+	for _, b := range r.backends {
 		if ctx.Err() != nil {
 			break
 		}
-		if r.isDisabled(i) {
+		if r.rejected.has(backendAuthKey(b)) {
 			rd := sanitizeDeciderReading(q.Options, DeciderSlotReading{Reading: DeciderNotAsked, Detail: "auth"}, b.Name(), b.Provider(), b.Model(), b.PriceRevision())
 			attempts = append(attempts, rd)
 			if !havePrimary {
@@ -145,7 +167,7 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		}
 		if err != nil {
 			if errors.Is(err, ErrDeciderAuth) {
-				r.disable(i)
+				r.rejected.set(backendAuthKey(b))
 			}
 			detail := res.Reading.Detail
 			if detail == "" {
@@ -192,6 +214,9 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 
 	if shadowCh != nil {
 		r.collectShadow(ctx, q, &out, shadowCh, shadowCancel)
+	} else if r.Shadow != nil {
+		rd := sanitizeDeciderReading(q.Options, DeciderSlotReading{Reading: DeciderNotAsked, Detail: "auth"}, r.Shadow.Name(), r.Shadow.Provider(), r.Shadow.Model(), r.Shadow.PriceRevision())
+		out.Shadow = &rd
 	}
 	return out, nil
 }
@@ -228,6 +253,9 @@ func (r *DeciderRouter) collectShadow(ctx context.Context, q DeciderQuestion, ou
 	out.ShadowCostUSD = cleanDeciderCost(res.res.CostUSD)
 	if res.err != nil {
 		r.shadowErrors.Add(1)
+		if errors.Is(res.err, ErrDeciderAuth) {
+			r.rejected.set(backendAuthKey(r.Shadow))
+		}
 		detail := res.res.Reading.Detail
 		if detail == "" {
 			detail = "error"

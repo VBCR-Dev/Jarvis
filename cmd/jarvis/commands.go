@@ -146,6 +146,7 @@ type discoverFlags struct {
 	inputs        string
 	task          string
 	provider      string
+	model         string
 	fixture       string
 	resumeSession string
 }
@@ -289,7 +290,8 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "", "discovery planner provider override: gemini, anthropic, bedrock, xai, local, openaicompat, or fixture (default: active model profile planner, which defaults to gemini)")
+			fs.StringVar(&o.provider, "provider", "", "discovery planner provider, optionally provider:model: gemini, anthropic, bedrock, openai, xai, openrouter, openaicompat, local, ollama, lmstudio, vllm, or fixture (recorded transcript; evidence labelled not live). Default: .local/model-profile.json, else gemini")
+			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
 			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved discovery journal for continuation (same-provider required when replay/reasoning blocks exist)")
 			addRunWatchFlags(fs, &o.runWatchFlags)

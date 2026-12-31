@@ -4,13 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -26,16 +26,16 @@ const (
 	RoleDecider ModelRole = "decider"
 )
 
-// Supported planner and decider provider/backend identifiers.
+// Provider names, from the one provider layer.
 const (
-	ProviderGemini       = "gemini"
-	ProviderAnthropic    = "anthropic"
-	ProviderBedrock      = "bedrock"
-	ProviderXAI          = "xai"
-	ProviderLocal        = "local"
-	ProviderOpenAICompat = "openaicompat"
-	ProviderOpenRouter   = "openrouter"
-	ProviderFixture      = "fixture"
+	ProviderGemini       = llmrouter.Gemini
+	ProviderAnthropic    = llmrouter.Anthropic
+	ProviderBedrock      = llmrouter.Bedrock
+	ProviderXAI          = llmrouter.XAI
+	ProviderLocal        = llmrouter.Local
+	ProviderOpenAICompat = llmrouter.OpenAICompat
+	ProviderOpenRouter   = llmrouter.OpenRouter
+	ProviderFixture      = llmrouter.Fixture
 
 	DeciderKindLLM   = "llm"
 	DeciderKindJev   = "jev"
@@ -46,7 +46,6 @@ const (
 
 	defaultOpenRouterDecisionsEndpoint = "https://openrouter.ai/api/alpha/decisions"
 	defaultOpenRouterDecisionsModel    = "typesafe/jev-1.13"
-	openRouterCanonicalHost            = "openrouter.ai"
 )
 
 // ModelProfile separates Jarvis's model layer into independent planner
@@ -69,6 +68,8 @@ type PlannerConfig struct {
 	DailyCapUSD      float64 `json:"daily_cap_usd,omitempty"`
 	InputUSDPerMTok  float64 `json:"input_usd_per_mtok,omitempty"`
 	OutputUSDPerMTok float64 `json:"output_usd_per_mtok,omitempty"`
+	ContextWindow    int     `json:"context_window,omitempty"`
+	MaxOutputTokens  int     `json:"max_output_tokens,omitempty"`
 }
 
 // DeciderBackendConfig configures one bounded multiple-choice decider backend
@@ -87,6 +88,8 @@ type DeciderBackendConfig struct {
 	DailyCapUSD      float64 `json:"daily_cap_usd,omitempty"`
 	InputUSDPerMTok  float64 `json:"input_usd_per_mtok,omitempty"`
 	OutputUSDPerMTok float64 `json:"output_usd_per_mtok,omitempty"`
+	ContextWindow    int     `json:"context_window,omitempty"`
+	MaxOutputTokens  int     `json:"max_output_tokens,omitempty"`
 	TimeoutMS        int64   `json:"timeout_ms,omitempty"`
 }
 
@@ -168,16 +171,61 @@ func SaveModelProfile(root string, p ModelProfile) (ModelProfile, error) {
 	return normalized, nil
 }
 
-// splitProviderModel splits optional "provider:model" shorthand when model is empty.
-func splitProviderModel(provider, model string) (string, string) {
-	p := strings.TrimSpace(provider)
-	m := strings.TrimSpace(model)
-	if m == "" {
-		if lhs, rhs, ok := strings.Cut(p, ":"); ok && lhs != "" && rhs != "" {
-			return strings.ToLower(strings.TrimSpace(lhs)), strings.TrimSpace(rhs)
-		}
+func (c PlannerConfig) target() llmrouter.Target {
+	return llmrouter.Target{
+		Provider: c.Provider, Model: c.Model, Endpoint: c.Endpoint, Region: c.Region, KeyEnv: c.KeyEnv,
+		InputUSDPerMTok: c.InputUSDPerMTok, OutputUSDPerMTok: c.OutputUSDPerMTok,
+		ContextWindow: c.ContextWindow, MaxOutputTokens: c.MaxOutputTokens,
 	}
-	return strings.ToLower(p), m
+}
+
+func (c PlannerConfig) withTarget(t llmrouter.Target) PlannerConfig {
+	return PlannerConfig{
+		Provider: t.Provider, Model: t.Model, Endpoint: t.Endpoint, Region: t.Region, KeyEnv: t.KeyEnv,
+		InputUSDPerMTok: t.InputUSDPerMTok, OutputUSDPerMTok: t.OutputUSDPerMTok,
+		ContextWindow: t.ContextWindow, MaxOutputTokens: t.MaxOutputTokens,
+		DailyCapUSD: c.DailyCapUSD,
+	}
+}
+
+func (b DeciderBackendConfig) target() llmrouter.Target {
+	return llmrouter.Target{
+		Provider: b.Provider, Model: b.Model, Endpoint: b.Endpoint, Region: b.Region, KeyEnv: b.KeyEnv,
+		InputUSDPerMTok: b.InputUSDPerMTok, OutputUSDPerMTok: b.OutputUSDPerMTok,
+		ContextWindow: b.ContextWindow, MaxOutputTokens: b.MaxOutputTokens,
+	}
+}
+
+func (b DeciderBackendConfig) withTarget(t llmrouter.Target) DeciderBackendConfig {
+	b.Provider, b.Model, b.Endpoint, b.Region, b.KeyEnv = t.Provider, t.Model, t.Endpoint, t.Region, t.KeyEnv
+	b.InputUSDPerMTok, b.OutputUSDPerMTok = t.InputUSDPerMTok, t.OutputUSDPerMTok
+	b.ContextWindow, b.MaxOutputTokens = t.ContextWindow, t.MaxOutputTokens
+	return b
+}
+
+// overrideTarget applies one request's provider, model and endpoint to a
+// configured target. Settings that described what was replaced go with it: rates
+// belong to a model on a host, and key_env to a host.
+func overrideTarget(base llmrouter.Target, provider, model, endpoint string) (llmrouter.Target, error) {
+	p, m, err := llmrouter.ParseProvider(provider)
+	if err != nil {
+		return llmrouter.Target{}, err
+	}
+	if explicit := strings.TrimSpace(model); explicit != "" {
+		m = explicit
+	}
+	if p != "" && p != base.Provider {
+		base = llmrouter.Target{Provider: p}
+	}
+	if m != "" && m != base.Model {
+		base.Model = m
+		base.InputUSDPerMTok, base.OutputUSDPerMTok, base.ContextWindow, base.MaxOutputTokens = 0, 0, 0, 0
+	}
+	if ep := strings.TrimSpace(endpoint); ep != "" && strings.TrimRight(ep, "/") != base.Endpoint {
+		base.Endpoint, base.KeyEnv = ep, ""
+		base.InputUSDPerMTok, base.OutputUSDPerMTok, base.ContextWindow, base.MaxOutputTokens = 0, 0, 0, 0
+	}
+	return base, nil
 }
 
 // NormalizeAndValidate applies defaults and validates every planner and decider
@@ -205,45 +253,38 @@ func (p ModelProfile) NormalizeAndValidate() (ModelProfile, error) {
 }
 
 func (c PlannerConfig) normalizeAndValidate() (PlannerConfig, error) {
-	c.Provider, c.Model = splitProviderModel(c.Provider, c.Model)
-	if c.Provider == "" {
-		c.Provider = ProviderGemini
+	provider, model, err := llmrouter.ParseProvider(c.Provider)
+	if err != nil {
+		return PlannerConfig{}, err
 	}
-	switch c.Provider {
-	case ProviderGemini, ProviderAnthropic, ProviderBedrock, ProviderXAI, ProviderLocal, ProviderOpenAICompat, ProviderFixture:
-	default:
-		return PlannerConfig{}, fmt.Errorf("unsupported planner provider %q", c.Provider)
-	}
-	if c.Model == "" {
-		if c.Provider == ProviderGemini || c.Provider == ProviderFixture {
+	if provider == ProviderFixture {
+		if strings.TrimSpace(c.Model) == "" {
+			c.Model = model
+		}
+		if c.Model == "" {
 			c.Model = DiscoveryModel
-		} else {
-			return PlannerConfig{}, fmt.Errorf("model is required for planner provider %q", c.Provider)
 		}
+		return PlannerConfig{Provider: ProviderFixture, Model: c.Model}, nil
 	}
-	if c.Endpoint != "" {
-		u, err := validateEndpointURL(c.Endpoint)
-		if err != nil {
-			return PlannerConfig{}, err
-		}
-		c.Endpoint = u.String()
-	} else if c.Provider == ProviderOpenAICompat {
-		return PlannerConfig{}, errors.New("endpoint is required for openaicompat provider")
+	t, err := c.target().Normalize()
+	if err != nil {
+		return PlannerConfig{}, err
 	}
-	if err := validateSpendBounds(c.DailyCapUSD, c.InputUSDPerMTok, c.OutputUSDPerMTok); err != nil {
+	c = c.withTarget(t)
+	if err := validateDailyCap(c.DailyCapUSD, llmrouter.PriceOf(t).ZeroCost); err != nil {
 		return PlannerConfig{}, err
 	}
 	return c, nil
 }
 
 func (c DeciderConfig) normalizeAndValidate() (DeciderConfig, error) {
-	if c.TimeoutMS < 0 {
-		return DeciderConfig{}, errors.New("timeout_ms must be non-negative")
-	}
-	if c.ShadowGraceMS < 0 {
-		return DeciderConfig{}, errors.New("shadow_grace_ms must be non-negative")
+	if c.TimeoutMS < 0 || c.TimeoutMS > maxDeciderTimeoutMS || c.ShadowGraceMS < 0 || c.ShadowGraceMS > maxDeciderTimeoutMS {
+		return DeciderConfig{}, fmt.Errorf("timeout_ms and shadow_grace_ms must be within [0, %d]", maxDeciderTimeoutMS)
 	}
 	if len(c.Backends) > 0 {
+		if c.DeciderBackendConfig != (DeciderBackendConfig{}) {
+			return DeciderConfig{}, errors.New("set either backends or one inline backend, not both")
+		}
 		out := make([]DeciderBackendConfig, len(c.Backends))
 		seen := map[string]bool{}
 		for i, b := range c.Backends {
@@ -259,10 +300,7 @@ func (c DeciderConfig) normalizeAndValidate() (DeciderConfig, error) {
 		}
 		c.Backends = out
 	} else {
-		// Single inline backend shorthand; defaults to gemini / gemini-3.8-flash.
-		if c.DeciderBackendConfig.Kind == "" && c.DeciderBackendConfig.Provider == "" && c.DeciderBackendConfig.Model == "" && c.DeciderBackendConfig.Endpoint == "" && c.DeciderBackendConfig.Socket == "" {
-			c.DeciderBackendConfig = DefaultModelProfile().Decider.DeciderBackendConfig
-		}
+		// Single inline backend shorthand; empty means gemini / gemini-3.8-flash.
 		nb, err := c.DeciderBackendConfig.normalizeAndValidate("primary")
 		if err != nil {
 			return DeciderConfig{}, err
@@ -280,118 +318,147 @@ func (c DeciderConfig) normalizeAndValidate() (DeciderConfig, error) {
 }
 
 func (b DeciderBackendConfig) normalizeAndValidate(defaultName string) (DeciderBackendConfig, error) {
-	b.Provider, b.Model = splitProviderModel(b.Provider, b.Model)
 	b.Kind = strings.ToLower(strings.TrimSpace(b.Kind))
 	b.Wire = strings.ToLower(strings.TrimSpace(b.Wire))
+	b.Socket = strings.TrimSpace(b.Socket)
 	if b.Kind == "" {
-		switch {
+		switch name, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(b.Provider)), ":"); {
 		case b.Socket != "":
 			b.Kind = DeciderKindLappi
-		case b.Provider == ProviderOpenRouter:
+		case name == ProviderOpenRouter:
 			b.Kind = DeciderKindJev
 		default:
 			b.Kind = DeciderKindLLM
 		}
 	}
+	if b.Kind != DeciderKindLappi && b.Socket != "" {
+		return DeciderBackendConfig{}, errors.New("socket is only valid for a lappi decider")
+	}
+	if b.Kind != DeciderKindJev && b.Wire != "" {
+		return DeciderBackendConfig{}, errors.New("wire is only valid for a jev decider")
+	}
+	zeroCost := false
 	switch b.Kind {
 	case DeciderKindLLM:
-		if b.Provider == "" {
-			b.Provider = ProviderGemini
-		}
-		switch b.Provider {
-		case ProviderGemini, ProviderAnthropic, ProviderBedrock, ProviderXAI, ProviderLocal, ProviderOpenAICompat:
-		default:
-			return DeciderBackendConfig{}, fmt.Errorf("unsupported llm decider provider %q", b.Provider)
-		}
-		if b.Model == "" {
-			if b.Provider == ProviderGemini {
-				b.Model = DiscoveryModel
-			} else {
-				return DeciderBackendConfig{}, fmt.Errorf("model is required for decider provider %q", b.Provider)
-			}
-		}
-		if b.Endpoint != "" {
-			u, err := validateEndpointURL(b.Endpoint)
-			if err != nil {
-				return DeciderBackendConfig{}, err
-			}
-			b.Endpoint = u.String()
-		} else if b.Provider == ProviderOpenAICompat {
-			return DeciderBackendConfig{}, errors.New("endpoint is required for openaicompat decider")
-		}
-	case DeciderKindJev:
-		if b.Endpoint == "" {
-			b.Endpoint = defaultOpenRouterDecisionsEndpoint
-		}
-		u, err := validateEndpointURL(b.Endpoint)
+		t, err := b.target().Normalize()
 		if err != nil {
 			return DeciderBackendConfig{}, err
 		}
-		b.Endpoint = u.String()
-		if b.Model == "" {
-			b.Model = defaultOpenRouterDecisionsModel
-		}
-		if b.Wire != DeciderWireSystemOne && b.Wire != "systemone" && b.Wire != DeciderWireGemini {
-			return DeciderBackendConfig{}, fmt.Errorf("unsupported jev wire %q", b.Wire)
+		b = b.withTarget(t)
+		zeroCost = llmrouter.PriceOf(t).ZeroCost
+	case DeciderKindJev:
+		t, err := b.normalizeJev()
+		if err != nil {
+			return DeciderBackendConfig{}, err
 		}
 		if b.Wire == "systemone" {
 			b.Wire = DeciderWireSystemOne
 		}
-		if b.Provider == "" {
-			switch {
-			case b.Wire == DeciderWireGemini:
-				b.Provider = ProviderGemini
-			case strings.EqualFold(u.Hostname(), openRouterCanonicalHost):
-				b.Provider = ProviderOpenRouter
-			case isLoopbackHost(u.Hostname()):
-				b.Provider = ProviderLocal
-			default:
-				b.Provider = ProviderOpenAICompat
-			}
-		}
+		b = b.withTarget(t)
+		zeroCost = llmrouter.PriceOf(t).ZeroCost
 	case DeciderKindLappi:
-		b.Socket = strings.TrimSpace(b.Socket)
-		if b.Socket == "" {
+		if !filepath.IsAbs(b.Socket) {
 			return DeciderBackendConfig{}, errors.New("lappi decider requires an absolute Unix socket path")
 		}
-		if !filepath.IsAbs(b.Socket) {
-			return DeciderBackendConfig{}, fmt.Errorf("lappi socket %q must be an absolute path", b.Socket)
+		if b.Endpoint != "" || b.KeyEnv != "" || b.Region != "" {
+			return DeciderBackendConfig{}, errors.New("a lappi decider talks to its socket only; remove endpoint, key_env and region")
 		}
-		if b.Provider == "" {
-			b.Provider = DeciderKindLappi
-		}
+		b.Provider = DeciderKindLappi
 		if b.Model == "" {
 			b.Model = "lappi"
 		}
+		zeroCost = true
 	default:
 		return DeciderBackendConfig{}, fmt.Errorf("unsupported decider kind %q (must be llm, jev, or lappi)", b.Kind)
 	}
-	if b.TimeoutMS < 0 {
-		return DeciderBackendConfig{}, errors.New("timeout_ms must be non-negative")
+	if b.TimeoutMS < 0 || b.TimeoutMS > maxDeciderTimeoutMS {
+		return DeciderBackendConfig{}, fmt.Errorf("timeout_ms must be within [0, %d]", maxDeciderTimeoutMS)
 	}
-	if err := validateSpendBounds(b.DailyCapUSD, b.InputUSDPerMTok, b.OutputUSDPerMTok); err != nil {
+	if err := validateDailyCap(b.DailyCapUSD, zeroCost); err != nil {
 		return DeciderBackendConfig{}, err
 	}
 	b.Name = strings.TrimSpace(b.Name)
 	if b.Name == "" {
-		if b.Provider != "" {
-			b.Name = b.Provider
-		} else {
-			b.Name = defaultName
-		}
+		b.Name = b.Provider
+	}
+	if b.Name == "" {
+		b.Name = defaultName
 	}
 	return b, nil
 }
 
-func validateSpendBounds(dailyCapUSD, inPerMTok, outPerMTok float64) error {
-	if math.IsNaN(dailyCapUSD) || math.IsInf(dailyCapUSD, 0) || dailyCapUSD < 0 {
-		return errors.New("daily_cap_usd must be a finite non-negative amount")
+// normalizeJev fills and checks a decisions-API target. Its endpoint is the full
+// URL of the decisions call, not an OpenAI-style base, and its models are in no
+// catalogue, so it takes the shared URL, key and rate checks one at a time.
+func (b DeciderBackendConfig) normalizeJev() (llmrouter.Target, error) {
+	if b.Wire != DeciderWireSystemOne && b.Wire != "systemone" && b.Wire != DeciderWireGemini {
+		return llmrouter.Target{}, fmt.Errorf("unsupported jev wire %q", b.Wire)
 	}
-	if math.IsNaN(inPerMTok) || math.IsInf(inPerMTok, 0) || inPerMTok < 0 || inPerMTok > 1000 {
-		return errors.New("input_usd_per_mtok must be within [0, 1000]")
+	provider, model, err := llmrouter.ParseProvider(b.Provider)
+	if err != nil {
+		return llmrouter.Target{}, err
 	}
-	if math.IsNaN(outPerMTok) || math.IsInf(outPerMTok, 0) || outPerMTok < 0 || outPerMTok > 1000 {
-		return errors.New("output_usd_per_mtok must be within [0, 1000]")
+	if strings.TrimSpace(b.Model) != "" {
+		model = strings.TrimSpace(b.Model)
+	}
+	if model == "" {
+		model = defaultOpenRouterDecisionsModel
+	}
+	endpoint := b.Endpoint
+	if endpoint == "" {
+		if provider != "" && provider != ProviderOpenRouter {
+			return llmrouter.Target{}, fmt.Errorf("endpoint is required for a jev decider on provider %q", provider)
+		}
+		endpoint = defaultOpenRouterDecisionsEndpoint
+	}
+	u, err := llmrouter.ParseEndpoint(endpoint)
+	if err != nil {
+		return llmrouter.Target{}, err
+	}
+	if provider == "" {
+		switch {
+		case b.Wire == DeciderWireGemini:
+			provider = ProviderGemini
+		case strings.EqualFold(u.Hostname(), "openrouter.ai"):
+			provider = ProviderOpenRouter
+		case llmrouter.IsLoopbackHost(u.Hostname()):
+			provider = ProviderLocal
+		default:
+			provider = ProviderOpenAICompat
+		}
+	}
+	if provider == ProviderFixture || provider == ProviderBedrock {
+		return llmrouter.Target{}, fmt.Errorf("provider %q has no decisions API", provider)
+	}
+	// Normalize as a generic endpoint: that applies the URL, key and rate rules
+	// without looking the model up in a catalogue.
+	generic := b.target()
+	generic.Provider, generic.Model, generic.Endpoint, generic.KeyEnv = ProviderOpenAICompat, model, endpoint, ""
+	t, err := generic.Normalize()
+	if err != nil {
+		return llmrouter.Target{}, err
+	}
+	if llmrouter.IsLocal(provider) && !llmrouter.IsLoopbackEndpoint(t.Endpoint) {
+		return llmrouter.Target{}, fmt.Errorf("provider %q only serves loopback endpoints; use %s for a remote server", provider, ProviderOpenAICompat)
+	}
+	if err := llmrouter.ValidateKeyEnv(b.KeyEnv, provider, t.Endpoint); err != nil {
+		return llmrouter.Target{}, err
+	}
+	t.Provider, t.KeyEnv = provider, b.KeyEnv
+	return t, nil
+}
+
+// maxDeciderTimeoutMS is the whole assisted-recovery deadline.
+const maxDeciderTimeoutMS = int64(assistTimeout / time.Millisecond)
+
+// validateDailyCap refuses a cap that could not be enforced: a local server
+// without rates costs nothing, so a cap on it would never fire.
+func validateDailyCap(capUSD float64, zeroCost bool) error {
+	if math.IsNaN(capUSD) || capUSD < 0 || capUSD > maxDailyCapUSD {
+		return fmt.Errorf("daily_cap_usd must be within [0, %d]", maxDailyCapUSD)
+	}
+	if capUSD > 0 && zeroCost {
+		return errors.New("daily_cap_usd needs input_usd_per_mtok and output_usd_per_mtok on a server that is otherwise free")
 	}
 	return nil
 }
@@ -445,132 +512,4 @@ func (p ModelProfile) ReferencedProviders() []string {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// providerRequiresCredential reports whether provider requires a configured API
-// credential for live operation. Local servers, Lappi sockets, and replay
-// fixtures operate without a remote API key.
-func providerRequiresCredential(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderLocal, DeciderKindLappi, ProviderFixture, "":
-		return false
-	default:
-		return true
-	}
-}
-
-// providerCredentialLabel returns a human-friendly label and remediation env var
-// hint for jarvis doctor and readiness errors.
-func providerCredentialMeta(provider string) (label, envHint string) {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderGemini:
-		return "Gemini", "GEMINI_API_KEY"
-	case ProviderAnthropic:
-		return "Anthropic", "ANTHROPIC_API_KEY"
-	case ProviderBedrock:
-		return "Amazon Bedrock", "AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY"
-	case ProviderXAI:
-		return "xAI", "XAI_API_KEY"
-	case ProviderOpenRouter:
-		return "OpenRouter", "OPENROUTER_API_KEY"
-	case ProviderOpenAICompat:
-		return "OpenAI-compatible", "OPENAI_API_KEY"
-	case ProviderLocal:
-		return "Local model", "LOCAL_API_KEY (optional)"
-	case DeciderKindLappi:
-		return "Lappi socket", "none (local Unix socket)"
-	default:
-		return provider, "jarvis.key.set"
-	}
-}
-
-// validateEndpointURL enforces loopback-only plain HTTP and forbids URL
-// credentials or fragments, matching vani/decide/jev/jev.go:checkEndpoint.
-func validateEndpointURL(endpoint string) (*url.URL, error) {
-	trimmed := strings.TrimSpace(endpoint)
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("endpoint %q is not a valid URL", endpoint)
-	}
-	switch {
-	case u.User != nil:
-		return nil, errors.New("endpoint must not carry credentials in the URL; use jarvis.key.set or key_env")
-	case !u.IsAbs() || u.Host == "" || u.Hostname() == "":
-		return nil, fmt.Errorf("endpoint %q must be an absolute http(s) URL with a host", endpoint)
-	case u.Fragment != "" || strings.Contains(trimmed, "#"):
-		return nil, fmt.Errorf("endpoint %q must not contain a fragment", endpoint)
-	case u.Scheme == "https":
-	case u.Scheme == "http" && isLoopbackHost(u.Hostname()):
-	case u.Scheme == "http":
-		return nil, fmt.Errorf("endpoint %q: plain http is only allowed on loopback (localhost, 127.0.0.0/8, ::1)", endpoint)
-	default:
-		return nil, fmt.Errorf("endpoint %q: scheme must be https (or http on loopback)", endpoint)
-	}
-	return u, nil
-}
-
-// isLoopbackHost is true for "localhost" and loopback IP literals only. It
-// never performs DNS resolution ("127.0.0.1.example.com" is not loopback).
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-// canonicalProviderHost returns the default vendor hostname for a hosted
-// provider so default environment keys are never silently forwarded to an
-// unrelated host.
-func canonicalProviderHost(provider string) string {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderGemini:
-		return "generativelanguage.googleapis.com"
-	case ProviderAnthropic:
-		return "api.anthropic.com"
-	case ProviderXAI:
-		return "api.x.ai"
-	case ProviderOpenRouter:
-		return openRouterCanonicalHost
-	default:
-		return ""
-	}
-}
-
-// hostAllowsEnvKey enforces strict host-to-key binding: a default vendor
-// environment key may only travel to that vendor's canonical host. Non-canonical
-// endpoints require an explicit per-backend credential (jarvis.key.set or
-// explicit key_env).
-func hostAllowsEnvKey(provider, endpoint, keySource string) bool {
-	if endpoint == "" {
-		return true
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	// Explicit workbench-memory or custom env var keys are bound by the operator.
-	if keySource == "workbench-memory" || keySource == "test" {
-		return true
-	}
-	if canonical := canonicalProviderHost(provider); canonical != "" {
-		return strings.EqualFold(host, canonical)
-	}
-	// For local servers, OPENAI_API_KEY is only allowed on loopback.
-	if provider == ProviderLocal && keySource == "OPENAI_API_KEY" {
-		return isLoopbackHost(host)
-	}
-	return true
-}
-
-// validKeySetProvider reports whether jarvis.key.set accepts provider as a
-// credential slot name.
-func validKeySetProvider(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderGemini, ProviderAnthropic, ProviderBedrock, ProviderXAI, ProviderLocal, ProviderOpenAICompat, ProviderOpenRouter:
-		return true
-	default:
-		return false
-	}
 }

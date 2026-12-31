@@ -5,14 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -90,143 +87,6 @@ func TestSaveAndLoadModelProfileWithShorthand(t *testing.T) {
 	sum := got.Summary()
 	if sum.PlannerProvider != ProviderAnthropic || len(sum.DeciderBackends) != 1 || sum.DeciderBackends[0] != "local:qwen2.5-vl" || sum.ShadowBackend != "openrouter:google/gemini-2.5-flash" {
 		t.Fatalf("Summary = %+v", sum)
-	}
-}
-
-func TestEndpointLoopbackAndHostKeyBinding(t *testing.T) {
-	valid := []string{
-		"http://localhost:8080/v1",
-		"http://127.0.0.1:11434/v1",
-		"http://127.0.0.42:9000",
-		"http://[::1]:8080/v1",
-		"https://openrouter.ai/api/v1",
-		"https://api.anthropic.com",
-	}
-	for _, u := range valid {
-		if _, err := validateEndpointURL(u); err != nil {
-			t.Errorf("validateEndpointURL(%q) unexpected error: %v", u, err)
-		}
-	}
-
-	invalid := []string{
-		"http://example.com/v1",
-		"http://192.168.1.5:8080/v1",
-		"http://127.0.0.1.nip.io:8080/v1",
-		"http://user:pass@127.0.0.1:8080/v1",
-		"https://openrouter.ai/api/v1#frag",
-		"ftp://127.0.0.1/v1",
-		"not-a-url",
-	}
-	for _, u := range invalid {
-		if _, err := validateEndpointURL(u); err == nil {
-			t.Errorf("validateEndpointURL(%q) = nil, want error", u)
-		}
-	}
-
-	// Host-to-key binding: env keys must not be sent to foreign hosts.
-	if hostAllowsEnvKey(ProviderGemini, "https://evil.example.com/v1", "env") {
-		t.Fatal("hostAllowsEnvKey allowed gemini env key to foreign host")
-	}
-	if !hostAllowsEnvKey(ProviderGemini, "https://generativelanguage.googleapis.com/v1beta", "env") {
-		t.Fatal("hostAllowsEnvKey rejected canonical gemini host")
-	}
-	if hostAllowsEnvKey(ProviderOpenRouter, "https://evil.example.com/v1", "env") {
-		t.Fatal("hostAllowsEnvKey allowed openrouter env key to foreign host")
-	}
-	if !hostAllowsEnvKey(ProviderOpenRouter, "https://openrouter.ai/api/v1", "env") {
-		t.Fatal("hostAllowsEnvKey rejected canonical openrouter host")
-	}
-	if !hostAllowsEnvKey(ProviderGemini, "https://custom-proxy.internal/v1", "workbench-memory") {
-		t.Fatal("hostAllowsEnvKey rejected explicit workbench-memory credential")
-	}
-
-	// End-to-end check on resolveBoundCredential with env credential.
-	t.Setenv("OPENROUTER_API_KEY", "sk-or-test-key-12345")
-	res := credentials.NewResolver()
-	res.Require(credentials.Requirement{Provider: ProviderOpenRouter, EnvVars: []string{"OPENROUTER_API_KEY"}, Optional: true})
-
-	foreignFn := resolveBoundCredential(res, ProviderOpenRouter, "https://evil.example.com/v1", "")
-	if _, err := foreignFn(); err == nil || !strings.Contains(err.Error(), "non-canonical endpoint") {
-		t.Fatalf("resolveBoundCredential(foreign) = %v, want non-canonical endpoint error", err)
-	}
-	canonicalFn := resolveBoundCredential(res, ProviderOpenRouter, "https://openrouter.ai/api/v1", "")
-	if sec, err := canonicalFn(); err != nil || sec.Source() == "" {
-		t.Fatalf("resolveBoundCredential(canonical) = (%q, %v), want valid secret", sec.Source(), err)
-	}
-}
-
-func TestNewManviLLMProviderAllAdapters(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "test-gemini-key")
-	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
-	t.Setenv("XAI_API_KEY", "test-xai-key")
-	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "test-bedrock-key")
-	t.Setenv("CUSTOM_COMPAT_KEY", "test-compat-key")
-
-	a, err := New(context.Background(), Config{Root: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = a.Close() })
-
-	cases := []struct {
-		name     string
-		cfg      PlannerConfig
-		wantName string
-		wantRev  string
-	}{
-		{
-			name:     "gemini",
-			cfg:      PlannerConfig{Provider: ProviderGemini, Model: "gemini-3.8-flash"},
-			wantName: "gemini",
-			wantRev:  campaignPriceRevision,
-		},
-		{
-			name:     "anthropic",
-			cfg:      PlannerConfig{Provider: ProviderAnthropic, Model: "claude-fable-5-1"},
-			wantName: "anthropic",
-			wantRev:  catalogPriceRevision,
-		},
-		{
-			name:     "bedrock",
-			cfg:      PlannerConfig{Provider: ProviderBedrock, Model: "us.anthropic.claude-sonnet-4-6-v1", Region: "us-east-1"},
-			wantName: "bedrock",
-		},
-		{
-			name:     "xai",
-			cfg:      PlannerConfig{Provider: ProviderXAI, Model: "grok-4"},
-			wantName: "xai",
-		},
-		{
-			name:     "local",
-			cfg:      PlannerConfig{Provider: ProviderLocal, Model: "qwen2.5-vl", Endpoint: "http://127.0.0.1:11434/v1"},
-			wantName: "local",
-			wantRev:  localPriceRevision,
-		},
-		{
-			name:     "openaicompat",
-			cfg:      PlannerConfig{Provider: ProviderOpenAICompat, Model: "custom-model", Endpoint: "http://127.0.0.1:8080/v1", KeyEnv: "CUSTOM_COMPAT_KEY"},
-			wantName: "openaicompat",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ledgerPath := filepath.Join(t.TempDir(), tc.name+".json")
-			ledger, err := budget.Open(context.Background(), ledgerPath, 5_000_000_000)
-			if err != nil {
-				t.Fatalf("budget.Open: %v", err)
-			}
-			prov, rev, err := newManviLLMProvider(tc.cfg, a.credentials, ledger)
-			if err != nil {
-				t.Fatalf("newManviLLMProvider(%s): %v", tc.name, err)
-			}
-			if prov.Name() != tc.wantName {
-				t.Fatalf("Name() = %q, want %q", prov.Name(), tc.wantName)
-			}
-			if tc.wantRev != "" && rev != tc.wantRev {
-				t.Fatalf("priceRevision = %q, want %q", rev, tc.wantRev)
-			}
-		})
 	}
 }
 
