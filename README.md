@@ -66,7 +66,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis call jarvis.doctor                    # background op: call polls it to the end
 ./build/jarvis replay --events --capability examples/balance.json --tenant north
 ./build/jarvis discover --events --provider fixture --tenant north --task '...'
-./build/jarvis verify --contract CONTRACT --bundle BUNDLE ...
+./build/jarvis verify --contract CONTRACT --bundle BUNDLE --verifier-sha256 HASH ...
 ./build/jarvis logs --tail 50                        # the durable log of `jarvis serve` (docs/logs.md)
 ```
 
@@ -213,7 +213,8 @@ Manvi owns the workflow/compiler/catalog, native broker/client, provider integra
 
 The build recorded in [`evidence/build-verification.json`](evidence/build-verification.json)
 (2026-09-09, Manvi `4818dc2`, DevCouncil `4ccadc6`) passed its automated suites; that
-run has not been re-recorded at the pins now in `upstream.lock.json`. The campaigns
+run has not been re-recorded at the pins now in `upstream.lock.json`; only the manifest's
+upstream revisions and lockfile digest follow the current pins. The campaigns
 below record their own executables, not those pins. The fresh macOS campaign on that build completed
 **23/40 read-only replays**, with **17 safe suspensions after input-counter changes**;
 all 40 independent saved-state checks passed. Those suspensions were attributed to
@@ -331,10 +332,10 @@ The structured editor edits parameters, targets, ordered steps, references and l
 
 ```sh
 ./build/jarvis trace replay --capability evidence/private/RUN_ID/capability.json --trace evidence/private/RUN_ID/trace.json
-./build/jarvis verify --contract CONTRACT --bundle BUNDLE --contract-sha256 EXPECTED_CONTRACT_HASH --capability-sha256 EXPECTED_CAPABILITY_HASH --run-id EXPECTED_RUN --session-id EXPECTED_SESSION --epoch 1 [--verifier-sha256 EXPECTED_VERIFIER_HASH] [--policy-sha256 EXPECTED_POLICY_HASH] [--artifacts-root DIR]
+./build/jarvis verify --contract CONTRACT --bundle BUNDLE --contract-sha256 EXPECTED_CONTRACT_HASH --capability-sha256 EXPECTED_CAPABILITY_HASH --run-id EXPECTED_RUN --session-id EXPECTED_SESSION --epoch 1 --verifier-sha256 EXPECTED_VERIFIER_HASH [--policy-sha256 EXPECTED_POLICY_HASH] [--artifacts-root DIR]
 ```
 
-`trace replay` uses the exported pure workflow reducer and has no desktop backend. `verify` runs out-of-band without initializing the broker or bank and requires independent expected identities (when `--verifier-sha256` or `--policy-sha256` is supplied, `VerifyAgainstHeldOutLock` enforces held-out verifier/contract/capability/policy SHA-256 locks and verdict soundness); it does not read a runner's `passed` flag. Missing prerequisites produce `incomplete`. Hashes identify exact bytes and detect inconsistency, not truthful observation by an untrusted coordinator. A separate qualification-only oracle checks saved bank state and is unavailable to discovery.
+`trace replay` uses the exported pure workflow reducer and has no desktop backend. `verify` runs out-of-band without initializing the broker or bank and requires independent expected identities, including the SHA-256 of the verifier binary: `VerifyAgainstHeldOutLock` enforces the verifier, contract, capability and optional policy digests and verdict soundness. `--allow-unlocked` skips that lock for local debugging; it does not read a runner's `passed` flag. Missing prerequisites produce `incomplete`. Hashes identify exact bytes and detect inconsistency, not truthful observation by an untrusted coordinator. A separate qualification-only oracle checks saved bank state and is unavailable to discovery.
 
 ## Validation
 
@@ -364,10 +365,21 @@ is the Go-Rust FFI runtime hardening layer linked with DevCouncil's `dc-glob`
 for its own self-test (`gusset-check` and `doctor`); Manvi's serve plane only drains and
 shuts it down. On Linux and macOS
 `dev build` links it into `build/jarvis` and runs `build/jarvis gusset-check`
-(parity and the panic firewall) before the build counts. A Windows build, or
-`--engine=false`, is cgo-off: `gusset-check` exits non-zero with "engine is not
-linked", and `doctor` reports `"gusset": "not_linked"`. To run the FFI runtime
-self-tests with the race detector:
+(parity, the panic firewall and the `jarvis.safety` engine below) before the build
+counts. A Windows build, or `--engine=false`, is cgo-off: `gusset-check` exits non-zero with "engine is not
+linked", and `doctor` reports `"gusset": "not_linked"`.
+
+The same archive carries Jarvis's own `jarvis-safety` crate
+(`desktop/crates/jarvis-safety`) under the opcode `jarvis.safety`; DevCouncil's
+engine does not contain it. `jarvis.run.act` scans text a person asks Jarvis to
+type and refuses destructive shell and PowerShell commands. Without the engine it
+cannot scan, so a cgo-off build, which includes every Windows build, refuses
+`set_value` and `type_text` human acts; `press` and `click` still work. The scan
+covers human acts only: workflow steps and model-assisted actions keep their own
+policy and approval gates. The crate's capture masking and typing chunker are
+library code with no caller in a capture or input path yet.
+
+To run the FFI runtime self-tests with the race detector:
 
 ```sh
 go run ./cmd/dev gusset --manvi /path/to/Manvi --devcouncil /path/to/DevCouncil
@@ -379,12 +391,13 @@ directives), so gusset must sit next to DevCouncil (`--gusset` defaults there, a
 `bootstrap` restores it from `upstream.lock.json`). The leg prints each
 source's revision against its pin first; on working checkouts the proof covers
 those checkouts, not the pins. The leg builds the umbrella
-archive through DevCouncil's `rust/gusset-engine/cgo-env.sh`, which keys Go's
-caches on the archive's hash — Go otherwise relinks a stale archive after a Rust
-rebuild — then race-tests `cmd/jarvis` and `internal/app`, runs Manvi's
+archive from `desktop/gusset-umbrella` (DevCouncil's engine plus `jarvis-safety`,
+at the versions in its checked-in `Cargo.lock`) into `build/gusset-umbrella`, and
+keys Go's caches on the archive's hash — Go otherwise relinks a stale archive after a Rust
+rebuild — then race-tests `cmd/jarvis`, `internal/app` and `internal/safety`, runs Manvi's
 `gussetcheck` and `serve` suites, and runs `jarvis gusset-check`: CPython
-fnmatch parity across the boundary, the batched match-any path, and a real Rust
-panic caught at the boundary. The panic line on stderr is that proof running.
+fnmatch parity across the boundary, the batched match-any path, a real Rust
+panic caught at the boundary, and the `jarvis.safety` opcode. The panic line on stderr is that proof running.
 
 Read-only qualification never approves a business change. The denial scenario records denied approval and checks that saved state stayed unchanged. Successful account-changing qualification requires real human approval on every OS/tenant combination. All-success 20/20 results have an approximately 86.1% one-sided 95% exact-binomial lower bound under independence; repeated desktop runs are regression evidence, not proof of independent reliability. [Exact-binomial method](https://itl.nist.gov/div898/software/dataplot/refman2/auxillar/exacbino.htm)
 

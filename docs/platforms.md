@@ -50,7 +50,8 @@ The historical campaigns below remain bound to their original binary hashes.
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
 | Linux X11 (`amd64` Xvfb harness and `arm64` guest) | ARM cross-check, real guest native/bank/verifier builds, and `amd64` workspace builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input, in Ubuntu/Xfce (`arm64`) and headless Xvfb/Openbox (`amd64`) | Retained `arm64` guest campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior. `amd64` Xvfb: 40/40 balance; faults 38/40 expected, see [Current evidence](#current-evidence) |
-| Windows (x64 CI / ARM64 cross-check) | `windows-latest` CI leg configured (`dev test`, including `treefile`/`winpath`/`safefile`, and `dev build --engine=false` with `CGO_ENABLED=0`); Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Implemented, unqualified (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
+| Linux Wayland | Workbench and bank UI build with `eframe`'s Wayland and X11 features | Not supported: the pinned Manvi broker is X11-only and refuses Wayland sessions with `unsupported_session` | Refused: `cmd/qualify` needs a broker that reports an available `xdg_portal_pipewire` backend, and the pinned one does not |
+| Windows (x64 CI / ARM64 cross-check) | `windows-latest` CI leg configured (`dev test`, including `treefile`/`winpath`/`safefile`, and `dev build --engine=false` with `CGO_ENABLED=0`); Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Implemented, unqualified: the pinned broker captures with GDI `PrintWindow` and reports `not_tested` (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
@@ -79,6 +80,10 @@ Replace the PID and state path with those of that exact synthetic bank. This mod
 
 Fault campaigns use `--scenario denial`, `overlay`, `delay`, `missing-control`, `duplicate-control`, `commit-noop`, `false-ack`, or `crash-after-commit`. They never approve a business mutation. `fault_reached` requires observed evidence; a requested fault flag is not evidence it ran. In particular, denial before Confirm does not exercise commit-noop or crash-after-commit. Those post-commit cases require a separate human-approved test and reconciliation of the independent state oracle.
 
+Two scenarios need a person. `--interactive` first asks how approvals are given: `enable` starts an operator page on `127.0.0.1` behind a random bearer token printed to the terminal, and `terminal` keeps the typed approval command. `session-expired` pauses the run for a takeover, which only the operator page offers; a terminal campaign cancels a paused run. `visual-click` approves a click on a pixel anchor. The anchor in `examples/visual-click.json` is a generated placeholder, so the scenario is refused until it is replaced by one captured on that host. `uncertain-delivery`, like `crash-after-commit`, counts only when the run also persisted a matching `reconciliation.json`. None of these has been run on a native desktop yet.
+
+`--compare a.json,b.json` re-summarizes finished reports from their trial results and prints the ones with no failed or blocked trial, or fails if none qualifies.
+
 ## Local Linux build prerequisites
 
 To build and run `go run ./cmd/dev test` on an Ubuntu/Debian Linux host with the same native development packages used by `.github/workflows/ci.yml` and `tests/native-platform/prepare.go`, install:
@@ -99,7 +104,7 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   libegl1-mesa-dev
 ```
 
-These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
+These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, Wayland, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, `wayland`, and `x11`) and cgo builds.
 
 ### Headless Linux X11 CI / local qualification (`dev qualify-linux`)
 
@@ -164,6 +169,13 @@ go run ./cmd/qualify --n 20 --tenants north,south --scenario balance --out evide
 go run ./cmd/qualify --n 2 --tenants north,south --scenario denial --out evidence/windows-denial.json
 go run ./cmd/qualify --n 2 --tenants north,south --scenario overlay --out evidence/windows-overlay.json
 ```
+
+## Wayland and WGC brokers
+
+Wayland portal/PipeWire capture and Windows Graphics Capture (WGC/D3D11) are broker features. The Manvi revision pinned in `upstream.lock.json` has neither: its Linux adapter is X11 and AT-SPI only, and its Windows adapter uses `PrintWindow`. Jarvis only recognizes the names those backends would report:
+
+- `doctor` words its screen-capture check for `xdg_portal_pipewire` or `wgc_d3d11` when the broker probe names that backend. With the pinned broker a Wayland session reports capture unavailable, so doctor is not ready.
+- `cmd/qualify` accepts `XDG_SESSION_TYPE=wayland` only when the probe reports `xdg_portal_pipewire` as `available`, and otherwise refuses before the first trial. The report's `backend` field is copied from the probe and left out when the broker names none.
 
 Cross-check commands from the Manvi native workspace:
 

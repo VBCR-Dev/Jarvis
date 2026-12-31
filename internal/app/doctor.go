@@ -404,15 +404,54 @@ func accessibilityRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app (or your terminal for CLI runs), then click Re-check."
 	case "linux":
-		return "Enable AT-SPI accessibility in your X11 session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
+		return "Enable AT-SPI accessibility in your desktop session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
 	case "windows":
-		return "Run Jarvis in an interactive Windows desktop session with UI Automation enabled."
+		return "Run Jarvis in an interactive Windows desktop session with Windows UI Automation (UIA) enabled."
 	default:
 		return "Enable host accessibility support for Jarvis and re-run doctor."
 	}
 }
 
+// checkScreenCapture words the check for the backend the broker reports. The
+// portal/PipeWire and WGC branches run only for a broker that names those
+// backends itself; the pinned Manvi broker reports x11_get_image and
+// gdi_print_window and gets the messages for those.
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
+	plat := normalizedPlatform(platform)
+	if probeOK {
+		session := strings.ToLower(strings.TrimSpace(probe.Session))
+		backend := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.Backend))
+		if plat == "linux" && (session == "wayland" || backend == "xdg_portal_pipewire") {
+			waylandSpec := screenCaptureCheckSpec
+			waylandSpec.platforms = map[string]permissionPlatformRule{
+				"linux": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Wayland portal/PipeWire window capture is available.",
+					failDefault: "Wayland portal/PipeWire window capture is unavailable.",
+					failFormat:  "Wayland portal/PipeWire window capture state is %s.",
+				},
+			}
+			waylandSpec.remediation = func(string) string {
+				return "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
+			}
+			return evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+		if plat == "windows" && backend == "wgc_d3d11" {
+			wgcSpec := screenCaptureCheckSpec
+			wgcSpec.remediation = func(string) string {
+				return "Run Jarvis in an interactive Windows desktop session where Windows Graphics Capture (WGC/D3D11) is permitted."
+			}
+			wgcSpec.platforms = map[string]permissionPlatformRule{
+				"windows": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Windows Graphics Capture (WGC/D3D11) is available.",
+					failDefault: "Windows Graphics Capture (WGC/D3D11) is unavailable.",
+					failFormat:  "Windows Graphics Capture (WGC/D3D11) state is %s.",
+				},
+			}
+			return evaluatePermissionCheck(wgcSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+	}
 	return evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
 }
 
@@ -421,7 +460,7 @@ func screenCaptureRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Screen & System Audio Recording and enable JarvisWorkbench.app (or your terminal for CLI runs), restart the app if prompted, then click Re-check."
 	case "linux":
-		return "Run Jarvis inside an X11 desktop session with DISPLAY set (Wayland sessions are not supported for native window capture)."
+		return "Run Jarvis inside an X11 desktop session with DISPLAY set (the pinned native broker does not support window capture in Wayland sessions)."
 	case "windows":
 		return "Run Jarvis in an interactive Windows desktop session where window capture is permitted."
 	default:

@@ -359,6 +359,19 @@ func testSteps(root, manvi, manviGo, dc, host string, hostEnv []string) []testSt
 		testStep{id: "check-specs", dir: root, name: host, args: []string{"spec", "validate", "--all", "--strict"}, needs: []string{"devcouncil-host"}},
 		testStep{id: "cargo-dc-verify", dir: filepath.Join(dc, "rust"), name: "cargo", args: []string{"test", "--locked", "-p", "dc-evidence", "-p", "dc-verify", "-p", "dc-compat"}, env: []string{"DEVCOUNCIL_BIN=" + host}, needs: []string{"devcouncil-host"}},
 		testStep{id: "qualify-boundaries", dir: root, name: "go", args: []string{"run", "./cmd/qualify", "--check-boundaries"}},
+		testStep{
+			id:   "check-build-verification",
+			dir:  root,
+			name: "go",
+			args: []string{"check-build-verification"},
+			run: func(_ context.Context, w io.Writer) error {
+				if err := checkBuildVerificationFreshness(root); err != nil {
+					return err
+				}
+				_, err := fmt.Fprintln(w, "evidence/build-verification.json matches upstream.lock.json")
+				return err
+			},
+		},
 	)
 	if len(hostEnv) > 0 {
 		cgo := gussetSteps(root, manvi, manviGo, hostEnv)
@@ -379,7 +392,7 @@ const manviTestTimeout = "-timeout=20m"
 func gussetSteps(root, manvi, manviGo string, hostEnv []string) []testStep {
 	env := append([]string(nil), hostEnv...)
 	return []testStep{
-		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}, env: env},
+		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/safety"}, env: env},
 		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...)},
 		{id: "gusset-check", dir: root, name: "go", args: []string{"run", "./cmd/jarvis", "gusset-check"}, env: env},
 	}

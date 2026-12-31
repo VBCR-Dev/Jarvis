@@ -3,16 +3,25 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -52,7 +61,7 @@ type approveFunc func(context.Context, approvalPrompt) (bool, error)
 func (f approveFunc) Decide(ctx context.Context, p approvalPrompt) (bool, error) { return f(ctx, p) }
 
 func TestTerminalApprovalRequiresExactIdentityAndRejectsPipedInput(t *testing.T) {
-	prompt, err := makeApprovalPrompt(reviewedView(), "run-1", expectedForm{"north", "M-1001", "Qualification"})
+	prompt, err := makeApprovalPrompt(reviewedView(), "run-1", expectedForm{Tenant: "north", MemberID: "M-1001", SubaccountName: "Qualification"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,5 +195,367 @@ func TestApprovalEOFAndCancellationNeverGrantAndUseBoundedCleanup(t *testing.T) 
 		if !errors.Is(err, cause) || len(approvals.Granted) != 0 || len(h.controls) != 1 || h.controls[0].Kind != "cancel" {
 			t.Fatalf("failed approval was not cancelled: %+v %v", h.controls, err)
 		}
+	}
+}
+
+func testAnchorPNG(t *testing.T) (string, string) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(40 + x*10), G: uint8(80 + y*8), B: 200, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	h := sha256.Sum256(raw)
+	return base64.StdEncoding.EncodeToString(raw), hex.EncodeToString(h[:])
+}
+
+func visualClickTestView(t *testing.T) app.RunView {
+	t.Helper()
+	b64, sum := testAnchorPNG(t)
+	member, name, status := "[redacted]", "[redacted]", "Ready for confirmation"
+	return app.RunView{
+		RunID:           "run-vis",
+		PendingActionID: "run-vis:confirm",
+		State: workflow.State{
+			RunID:     "run-vis",
+			SessionID: "sess-vis",
+			Epoch:     2,
+			Phase:     workflow.AwaitingApproval,
+			Observation: workflow.Observation{
+				ID:         "obs-vis",
+				TargetID:   "vis-confirm-1",
+				Complete:   true,
+				Actionable: true,
+				Matches:    1,
+				Visual: &workflow.VisualMatch{
+					TargetID:     "vis-confirm-1",
+					AnchorSHA256: sum,
+					FrameSHA256:  strings.Repeat("a", 64),
+					Matched:      workflow.PixelRect{X: 300, Y: 400, Width: 16, Height: 16},
+					ScreenBounds: workflow.VisualBounds{X: 300, Y: 400, Width: 16, Height: 16},
+				},
+			},
+		},
+		Capability: workflow.Capability{
+			Application: app.BankApplication,
+			Targets: map[string]workflow.Selector{
+				"confirm": {
+					Visual: &workflow.VisualAnchor{
+						PNGBase64:    b64,
+						SHA256:       sum,
+						Width:        16,
+						Height:       16,
+						FrameWidth:   880,
+						FrameHeight:  700,
+						WindowWidth:  880,
+						WindowHeight: 700,
+						Scale:        1,
+						Search:       workflow.PixelRect{X: 0, Y: 0, Width: 880, Height: 700},
+						Click:        workflow.PixelPoint{X: 8, Y: 8},
+					},
+				},
+			},
+			Steps: []workflow.Step{{ID: "confirm", Target: "confirm", Kind: "click", Effect: "change"}},
+		},
+		Observation: &computer.Observation{
+			ID:       "obs-vis",
+			Epoch:    2,
+			Complete: true,
+			Window:   computer.Window{PID: 55, Title: "Jarvis Bank"},
+			Nodes: []computer.Node{
+				{ID: "member", Role: "text_field", Name: "Member ID", Value: &member},
+				{ID: "name", Role: "text_field", Name: "Subaccount name", Value: &name},
+				{ID: "status", Role: "text_field", Name: "Status", Value: &status},
+			},
+		},
+	}
+}
+
+func TestVisualClickApprovalDigestValidationAndMismatchRejection(t *testing.T) {
+	view := visualClickTestView(t)
+	prompt, err := makeApprovalPrompt(view, "run-vis", expectedForm{Tenant: "north", MemberID: "M-1001", SubaccountName: "Qualification"})
+	if err != nil {
+		t.Fatalf("visual click prompt failed: %v", err)
+	}
+	if prompt.Form.Visual == nil || prompt.Form.Visual.Matched.X != 300 || prompt.Form.Visual.Click.X != 8 {
+		t.Fatalf("visual metadata not bound into approval form: %+v", prompt.Form.Visual)
+	}
+
+	// Mutating visual matched bounds must change the approval digest.
+	shifted := visualClickTestView(t)
+	shifted.State.Observation.Visual.Matched.X = 305
+	shiftedPrompt, err := makeApprovalPrompt(shifted, "run-vis", expectedForm{Tenant: "north", MemberID: "M-1001", SubaccountName: "Qualification"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shiftedPrompt.Digest == prompt.Digest {
+		t.Fatal("visual matched bounds were not bound into approval digest")
+	}
+
+	// Missing visual match or mismatched anchor SHA256 must be rejected.
+	for _, mutate := range []func(*app.RunView){
+		func(v *app.RunView) { v.State.Observation.Visual = nil },
+		func(v *app.RunView) { v.State.Observation.Visual.AnchorSHA256 = strings.Repeat("f", 64) },
+		func(v *app.RunView) { v.State.Observation.Visual.TargetID = "other-target" },
+		func(v *app.RunView) { v.Capability.Steps[0].Effect = "read" },
+	} {
+		bad := visualClickTestView(t)
+		mutate(&bad)
+		if _, err := makeApprovalPrompt(bad, "run-vis", expectedForm{}); err == nil {
+			t.Fatal("unsafe visual click binding was accepted")
+		}
+	}
+}
+
+type sessionExpiredBridgeHost struct {
+	mu       sync.Mutex
+	view     app.RunView
+	events   []string
+	controls []computer.Control
+}
+
+func (h *sessionExpiredBridgeHost) Get(string) (app.RunView, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.view, nil
+}
+func (h *sessionExpiredBridgeHost) ListRuns() app.RunList {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return app.RunList{DesktopOwner: h.view.RunID, TotalRuns: 1}
+}
+func (h *sessionExpiredBridgeHost) Control(_ context.Context, _ string, c computer.Control) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.controls = append(h.controls, c)
+	h.events = append(h.events, c.Kind)
+	if c.Kind == "approve" {
+		h.view.Finished = true
+		h.view.State.Phase = workflow.Completed
+	}
+	if c.Kind == "cancel" {
+		h.view.Finished = true
+		h.view.State.Phase = workflow.Cancelled
+	}
+	return nil
+}
+func (h *sessionExpiredBridgeHost) Wait(context.Context, string) (app.RunView, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.view, nil
+}
+func (h *sessionExpiredBridgeHost) Takeover(context.Context, string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = append(h.events, "takeover")
+	h.view.Controller = "human"
+	return nil
+}
+func (h *sessionExpiredBridgeHost) ActHuman(_ context.Context, _ string, spec string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = append(h.events, "human_act:"+spec)
+	return nil
+}
+func (h *sessionExpiredBridgeHost) Handback(context.Context, string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.events = append(h.events, "handback")
+	h.view.Controller = "automation"
+	// Transition from Paused -> AwaitingApproval after human resolves session expiry.
+	approvedView := reviewedView()
+	approvedView.RunID = h.view.RunID
+	approvedView.State.RunID = h.view.RunID
+	h.view = approvedView
+	return nil
+}
+
+func TestSessionExpiredBridgeTakeoverMultiWordHumanActHandbackAndApproval(t *testing.T) {
+	pass := ""
+	member := ""
+	host := &sessionExpiredBridgeHost{
+		view: app.RunView{
+			RunID: "run-se-1",
+			State: workflow.State{
+				RunID:     "run-se-1",
+				SessionID: "sess-se-1",
+				Epoch:     1,
+				Phase:     workflow.Paused,
+				Reason:    "session_expired",
+			},
+			Observation: &computer.Observation{
+				ID:       "obs-paused-1",
+				Epoch:    1,
+				Complete: true,
+				Window:   computer.Window{PID: 99, Title: "Jarvis Bank"},
+				Nodes: []computer.Node{
+					{ID: "ctrl-member", Role: "text_field", Name: "Member ID", Value: &member, Enabled: true, Editable: true},
+					{ID: "ctrl-passcode", Role: "text_field", Name: "Passcode", Value: &pass, Enabled: true, Editable: true},
+					{ID: "ctrl-continue", Role: "button", Name: "Continue", Enabled: true},
+				},
+			},
+		},
+	}
+
+	expected := expectedForm{Tenant: "north", MemberID: "M-1001", SubaccountName: "Qualification"}
+	bridge, err := qualifybridge.New(host, qualifybridge.Options{
+		RunID:    "run-se-1",
+		Expected: expected,
+		Getenv:   func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type waitResult struct {
+		view      app.RunView
+		approvals trialApprovals
+		err       error
+	}
+	done := make(chan waitResult, 1)
+	go func() {
+		v, a, e := waitTrialWithBridge(ctx, host, "run-se-1", nil, bridge, expected)
+		done <- waitResult{v, a, e}
+	}()
+
+	postControl := func(req qualifybridge.ControlRequest) {
+		t.Helper()
+		raw, _ := json.Marshal(req)
+		httpReq, _ := http.NewRequest(http.MethodPost, bridge.URL()+"/api/control", bytes.NewReader(raw))
+		httpReq.Header.Set("Authorization", "Bearer "+bridge.Token())
+		resp, err := http.DefaultClient.Do(httpReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("control %s failed (%d): %s", req.Kind, resp.StatusCode, string(body))
+		}
+	}
+
+	// Give waitTrialWithBridge a moment to observe workflow.Paused without canceling.
+	time.Sleep(150 * time.Millisecond)
+
+	postControl(qualifybridge.ControlRequest{Kind: "takeover", RunID: "run-se-1", Epoch: 1})
+	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, TargetID: "ctrl-member", ActionKind: "set_value", Text: "M-1001"})
+	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, Spec: `set_value Passcode BRANCH-7741`})
+	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, TargetID: "ctrl-continue", ActionKind: "press"})
+	postControl(qualifybridge.ControlRequest{Kind: "handback", RunID: "run-se-1", Epoch: 1})
+
+	// Fetch AwaitingApproval session and submit bound approval digest.
+	httpReq, _ := http.NewRequest(http.MethodGet, bridge.URL()+"/api/session", nil)
+	httpReq.Header.Set("Authorization", "Bearer "+bridge.Token())
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap qualifybridge.SessionSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if snap.Approval == nil {
+		t.Fatalf("expected approval prompt after handback, got phase=%s err=%s", snap.Phase, snap.ApprovalError)
+	}
+	postControl(qualifybridge.ControlRequest{
+		Kind:          "approve",
+		RunID:         snap.Approval.Form.RunID,
+		Epoch:         snap.Approval.Form.Epoch,
+		ActionID:      snap.Approval.Form.ActionID,
+		ObservationID: snap.Approval.Form.ObservationID,
+		Digest:        snap.Approval.Digest,
+	})
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("waitTrialWithBridge failed: %v", res.err)
+	}
+	if !res.view.Finished || res.view.State.Phase != workflow.Completed {
+		t.Fatalf("expected Completed run, got finished=%t phase=%s", res.view.Finished, res.view.State.Phase)
+	}
+	if res.approvals.Denied || len(res.approvals.Granted) != 1 || res.approvals.Granted[0] != "run-1:confirm" {
+		t.Fatalf("unexpected approvals: %+v", res.approvals)
+	}
+	wantEvents := []string{
+		"takeover",
+		`human_act:set_value "Member ID" "M-1001"`,
+		`human_act:set_value Passcode BRANCH-7741`,
+		`human_act:press "Continue"`,
+		"handback",
+		"approve",
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if strings.Join(host.events, "|") != strings.Join(wantEvents, "|") {
+		t.Fatalf("events mismatch:\ngot:  %v\nwant: %v", host.events, wantEvents)
+	}
+}
+
+func TestChooseBridgeStartsItOnlyOnEnable(t *testing.T) {
+	for _, tc := range []struct {
+		typed  []string
+		bridge bool
+		err    error
+	}{
+		{typed: []string{"enable"}, bridge: true},
+		{typed: []string{"yes", "", " Terminal "}},
+		{typed: []string{"cancel"}, err: context.Canceled},
+		{typed: []string{"yes"}, err: io.EOF},
+	} {
+		lines := make(chan inputLine, len(tc.typed))
+		for _, text := range tc.typed {
+			lines <- inputLine{text: text}
+		}
+		close(lines)
+		human := &terminalApprover{lines: lines, output: io.Discard}
+		bridge, err := human.chooseBridge(t.Context())
+		if bridge != tc.bridge || !errors.Is(err, tc.err) {
+			t.Errorf("%q: chooseBridge = %v, %v; want %v, %v", tc.typed, bridge, err, tc.bridge, tc.err)
+		}
+	}
+}
+
+func TestVisualClickCampaignRefusesThePlaceholderAnchor(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "examples", "visual-click.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requireCapturedAnchor(filepath.Join("..", "..")); err == nil || !strings.Contains(err.Error(), "placeholder anchor") {
+		t.Fatalf("checked-in capability: err = %v, want a placeholder refusal", err)
+	}
+
+	var capability workflow.Capability
+	if err := json.Unmarshal(source, &capability); err != nil {
+		t.Fatal(err)
+	}
+	visual := capability.Targets["confirm"].Strategies[0].Visual
+	visual.PNGBase64, visual.SHA256 = testAnchorPNG(t)
+	if visual.SHA256 == placeholderAnchorSHA256 {
+		t.Fatal("the test anchor is the placeholder")
+	}
+	raw, err := json.Marshal(capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "examples"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "examples", "visual-click.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireCapturedAnchor(root); err != nil {
+		t.Fatalf("captured anchor was refused: %v", err)
 	}
 }

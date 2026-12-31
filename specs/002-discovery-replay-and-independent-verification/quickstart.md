@@ -19,7 +19,7 @@ Run from the repository root `/Users/bharath/Code/devtools/Jarvis`.
    ```
 4. Verify a recorded bundle against an acceptance contract:
    ```bash
-   ./build/jarvis verify --contract scenarios/balance-m1001.contract.json --bundle <bundle>
+   ./build/jarvis verify --contract scenarios/balance-m1001.contract.json --bundle <bundle> --verifier-sha256 <hash of the dcverify you trust>
    ```
 5. Validate the specifications:
    ```bash

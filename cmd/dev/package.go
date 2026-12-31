@@ -743,3 +743,59 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 	}
 	return nil
 }
+
+// checkBuildVerificationFreshness validates that evidence/build-verification.json
+// matches upstream.lock.json (Manvi, DevCouncil, and Gusset revisions plus the
+// lockfile's SHA-256) without requiring full release archive generation.
+func checkBuildVerificationFreshness(root string) error {
+	pins, err := readPinsFrom(root)
+	if err != nil {
+		return fmt.Errorf("read upstream.lock.json: %w", err)
+	}
+	lockSHA, _, err := hashRegularFile(filepath.Join(root, "upstream.lock.json"))
+	if err != nil {
+		return fmt.Errorf("hash upstream.lock.json: %w", err)
+	}
+	manifestPath := filepath.Join(root, "evidence", "build-verification.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read evidence/build-verification.json: %w", err)
+	}
+	var manifest buildVerification
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("parse evidence/build-verification.json: %w", err)
+	}
+	if manifest.SchemaVersion != 1 {
+		return fmt.Errorf("evidence/build-verification.json schema_version=%d, want 1", manifest.SchemaVersion)
+	}
+	for _, check := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"manvi", manifest.Upstream.Manvi, pins.Manvi.Revision},
+		{"devcouncil", manifest.Upstream.DevCouncil, pins.DevCouncil.Revision},
+		{"gusset", manifest.Upstream.Gusset, pins.Gusset.Revision},
+	} {
+		if check.got == "" {
+			return fmt.Errorf("evidence/build-verification.json missing upstream.%s revision (want %s)", check.name, check.want)
+		}
+		if check.got != check.want {
+			return fmt.Errorf("evidence/build-verification.json upstream.%s=%s disagrees with upstream.lock.json=%s", check.name, check.got, check.want)
+		}
+	}
+	lockEntryFound := false
+	for _, f := range manifest.Files {
+		if f.Path == "upstream.lock.json" {
+			lockEntryFound = true
+			if f.SHA256 != lockSHA {
+				return fmt.Errorf("evidence/build-verification.json upstream.lock.json sha256=%s disagrees with on-disk sha256=%s", f.SHA256, lockSHA)
+			}
+			break
+		}
+	}
+	if !lockEntryFound {
+		return errors.New("evidence/build-verification.json missing files entry for upstream.lock.json")
+	}
+	return nil
+}

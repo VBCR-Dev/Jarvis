@@ -82,6 +82,11 @@ func TestValidateOptionsRejectsAmbiguousAttachmentAndDuplicateTenants(t *testing
 	if _, err := validateOptions(20, "north", "balance", 123, "state.json", time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	for _, scenario := range []string{"session-expired", "visual-click", "crash-after-commit", "uncertain-delivery"} {
+		if _, err := validateOptions(1, "north", scenario, 0, "", time.Minute); err != nil {
+			t.Fatalf("scenario %q was rejected: %v", scenario, err)
+		}
+	}
 }
 func TestUnexaminedOracleAndStatusCannotPass(t *testing.T) {
 	v := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Completed}}
@@ -182,5 +187,60 @@ func TestOracleDetectsSuccessfulUIWithChangedState(t *testing.T) {
 	}
 	if faultErr, _ := scenarioOracles(path, "north", "balance", false); faultErr == nil {
 		t.Fatal("changed backing state accepted independently of UI acknowledgment")
+	}
+}
+
+func TestValidateLinuxSessionAcceptsX11AndWaylandOnly(t *testing.T) {
+	for _, valid := range []string{"x11", "wayland", "Wayland", " X11 "} {
+		if err := validateLinuxSession("linux", valid); err != nil {
+			t.Fatalf("expected %q to be accepted on linux, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "tty", "mir", "headless"} {
+		if err := validateLinuxSession("linux", invalid); err == nil {
+			t.Fatalf("expected %q to be rejected on linux", invalid)
+		}
+	}
+	if err := validateLinuxSession("windows", ""); err != nil {
+		t.Fatalf("non-linux host should not require XDG_SESSION_TYPE: %v", err)
+	}
+	if err := validateLinuxSession("darwin", ""); err != nil {
+		t.Fatalf("darwin host should not require XDG_SESSION_TYPE: %v", err)
+	}
+}
+
+func TestQualificationBackendComesOnlyFromTheBrokerProbe(t *testing.T) {
+	probe := func(raw string) app.Diagnostic { return app.Diagnostic{Broker: json.RawMessage(raw)} }
+	for _, tc := range []struct {
+		name, raw, backend, state string
+	}{
+		{"wayland", `{"screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`, "xdg_portal_pipewire", "available"},
+		{"windows", `{"screen_capture":{"backend":"wgc_d3d11","state":"available"}}`, "wgc_d3d11", "available"},
+		{"pinned windows", `{"screen_capture":{"backend":"gdi_print_window","state":"not_tested"}}`, "gdi_print_window", "not_tested"},
+		{"no probe", "", "", ""},
+		{"malformed", "{", "", ""},
+	} {
+		if backend, state := brokerCapture(probe(tc.raw)); backend != tc.backend || state != tc.state {
+			t.Errorf("%s: brokerCapture = %q, %q; want %q, %q", tc.name, backend, state, tc.backend, tc.state)
+		}
+	}
+}
+
+func TestWaylandQualificationRequiresABrokerThatReportsThePortalBackend(t *testing.T) {
+	probe := func(raw string) app.Diagnostic { return app.Diagnostic{Broker: json.RawMessage(raw)} }
+	// What the pinned X11-only broker answers in a Wayland session.
+	pinned := probe(`{"session":"x11","screen_capture":{"backend":"x11_get_image","state":"unavailable"}}`)
+	portal := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`)
+	portalDown := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"unavailable"}}`)
+	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "portal down": portalDown, "no probe": {}} {
+		if err := requireSessionBackend("linux", "wayland", diag); err == nil {
+			t.Errorf("%s: Wayland qualification was admitted without an available portal backend", name)
+		}
+	}
+	if err := requireSessionBackend("linux", " Wayland ", portal); err != nil {
+		t.Errorf("available portal backend was refused: %v", err)
+	}
+	if err := requireSessionBackend("linux", "x11", pinned); err != nil {
+		t.Errorf("X11 session was refused: %v", err)
 	}
 }

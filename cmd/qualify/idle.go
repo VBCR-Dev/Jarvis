@@ -82,7 +82,7 @@ func printOperatorChecklist(out io.Writer, goos string, interactive bool) {
 	fmt.Fprintln(out, "Pre-campaign qualification checklist:")
 	switch {
 	case interactive:
-		fmt.Fprintln(out, "  1. Interactive mode enabled: only interact with the terminal approval prompt when requested.")
+		fmt.Fprintln(out, "  1. Interactive mode enabled: only interact with the terminal approval prompt, or the bridge page if you enable it, when requested.")
 	case goos == "darwin":
 		fmt.Fprintln(out, "  1. Keep keyboard, mouse buttons, scroll wheel, and drags idle; the hardware input guard strictly refuses state-changing input.")
 	default:

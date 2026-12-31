@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -147,15 +148,18 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 		Epoch:            opts.epoch,
 	}
 	var report evidence.Report
-	if opts.verifierSHA != "" || opts.policySHA != "" {
+	switch {
+	case opts.verifierSHA != "" || opts.policySHA != "":
 		report, err = evidence.VerifyAgainstHeldOutLock(ctx, req, evidence.HeldOutLock{
 			VerifierSHA256:   opts.verifierSHA,
 			ContractSHA256:   opts.contractSHA,
 			CapabilitySHA256: opts.capabilitySHA,
 			PolicySHA256:     opts.policySHA,
 		})
-	} else {
+	case opts.allowUnlocked:
 		report, err = evidence.Verify(ctx, req)
+	default:
+		return errors.New("held-out lock verification requires --verifier-sha256 (pass --allow-unlocked to allow unlocked verification)")
 	}
 	if err != nil {
 		return err
@@ -169,7 +173,7 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
@@ -180,6 +184,18 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return err
 	}
 	defer a.Close()
+	if opts.qualifyBridge {
+		// The bridge prints its bearer token. A pipe or a file on stderr is
+		// somebody's log, so the token goes to a terminal or nowhere.
+		if f, ok := stderr.(*os.File); !ok || !isTerminal(f) {
+			return errors.New("--qualify-bridge prints its bearer token to stderr and requires stderr to be a terminal")
+		}
+		_, stopBridge, err := startQualifyBridge(a, stderr, qualifybridge.Options{})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stopBridge() }()
+	}
 	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.

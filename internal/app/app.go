@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -27,6 +28,10 @@ import (
 
 type Config struct {
 	Root, Broker, Verifier, Bank string
+	// VerifierSHA256 optionally pins the expected lowercase hex SHA-256 digest
+	// of the dcverify binary. When empty, New computes and pins the digest of
+	// Verifier at startup if it exists as a regular file.
+	VerifierSHA256 string
 	// Operator is empty for a person or OperatorAgent for an agent in yolo
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
@@ -34,6 +39,7 @@ type Config struct {
 type App struct {
 	jobs           jobRegistry
 	cfg            Config
+	verifierSHA256 string
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
@@ -230,6 +236,7 @@ type runEntry struct {
 	cancel            context.CancelFunc
 	session           computer.Session
 	expected          evidence.Request
+	lock              evidence.HeldOutLock
 	done              chan struct{}
 	assisted          bool
 	assistanceRunning bool
@@ -261,8 +268,21 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Bank == "" {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
+	verifierSHA := cfg.VerifierSHA256
+	if verifierSHA != "" {
+		if !isLowerHex64(verifierSHA) {
+			return nil, errors.New("verifier_sha256 must be 64-character lowercase hex SHA-256")
+		}
+	} else {
+		sum, err := hashRegularFile(cfg.Verifier, 64<<20)
+		if err == nil {
+			verifierSHA = sum
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("hash verifier binary: %w", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, verifierSHA256: verifierSHA, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -505,7 +525,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 		return "", errors.New("tenant must be north or south")
 	}
 	switch req.Fault {
-	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
+	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "uncertain-delivery", "permission-denied", "session-expired":
 	default:
 		return "", errors.New("unsupported bank fault")
 	}
@@ -638,7 +658,26 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	}
 	e.mu.Lock()
 	e.session = session
-	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
+	contractDigest := digest(contract)
+	capabilityDigest := p.Digest()
+	e.expected = evidence.Request{
+		Binary:           a.cfg.Verifier,
+		ContractPath:     filepath.Join(e.view.EvidenceDir, "contract.json"),
+		BundlePath:       filepath.Join(e.view.EvidenceDir, "bundle.json"),
+		ArtifactsRoot:    e.view.EvidenceDir,
+		PolicyPath:       filepath.Join(e.view.EvidenceDir, "policy.json"),
+		ContractSHA256:   contractDigest,
+		CapabilitySHA256: capabilityDigest,
+		RunID:            session.RunID,
+		SessionID:        session.ID,
+		Epoch:            session.Epoch,
+	}
+	e.lock = evidence.HeldOutLock{
+		VerifierSHA256:   a.verifierSHA256,
+		ContractSHA256:   contractDigest,
+		CapabilitySHA256: capabilityDigest,
+		PolicySHA256:     binding.PolicySHA256,
+	}
 	e.mu.Unlock()
 	onRecord := a.replaySink(recorder, e)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
@@ -684,8 +723,9 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.view.State = result.State
 	e.view.Observation = run.Observation()
 	expected := e.expected
+	lock := e.lock
 	e.mu.Unlock()
-	report, err := evidence.Verify(ctx, expected)
+	report, err := evidence.VerifyAgainstHeldOutLock(ctx, expected, lock)
 	if err != nil {
 		failure = err
 	} else {

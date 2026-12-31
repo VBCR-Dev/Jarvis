@@ -143,9 +143,9 @@ func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) 
 		}
 	}
 
-	for _, id := range []string{"go-fmt", "go-vet", "cargo-desktop-fmt", "cargo-desktop-clippy", "check-specs"} {
+	for _, id := range []string{"go-fmt", "go-vet", "cargo-desktop-fmt", "cargo-desktop-clippy", "check-specs", "check-build-verification"} {
 		if _, ok := byID[id]; !ok {
-			t.Fatalf("testSteps missing lint step %q", id)
+			t.Fatalf("testSteps missing step %q", id)
 		}
 	}
 
@@ -297,7 +297,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		dir  string
 		args []string
 	}{
-		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}},
+		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/safety"}},
 		{"gusset-manvi", filepath.Join(manviGo, "manvi"), []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}},
 		{"gusset-check", root, []string{"run", "./cmd/jarvis", "gusset-check"}},
 	}

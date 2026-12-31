@@ -201,6 +201,7 @@ type verifyFlags struct {
 	verifierSHA   string
 	policySHA     string
 	artifactsRoot string
+	allowUnlocked bool
 }
 
 type catalogFlags struct {
@@ -238,6 +239,7 @@ type codegenFlags struct {
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	qualifyBridge bool
 }
 
 type opsFlags struct {
@@ -397,9 +399,10 @@ var commandRegistry = []*commandSpec{
 			fs.Uint64Var(&o.epoch, "epoch", 1, "independent admission epoch")
 			fs.StringVar(&o.contractSHA, "contract-sha256", "", "independently expected contract hash")
 			fs.StringVar(&o.capabilitySHA, "capability-sha256", "", "independently expected capability hash")
-			fs.StringVar(&o.verifierSHA, "verifier-sha256", "", "independently expected verifier binary SHA-256 (enables held-out lock comparator)")
+			fs.StringVar(&o.verifierSHA, "verifier-sha256", "", "independently expected verifier binary SHA-256 (required unless --allow-unlocked is set)")
 			fs.StringVar(&o.policySHA, "policy-sha256", "", "independently expected policy SHA-256 for held-out lock comparator")
 			fs.StringVar(&o.artifactsRoot, "artifacts-root", "", "evidence artifacts root directory (defaults to bundle parent directory)")
+			fs.BoolVar(&o.allowUnlocked, "allow-unlocked", false, "explicitly allow unlocked verification without --verifier-sha256 (local debugging only)")
 			return o
 		},
 		run: runVerify,
@@ -492,6 +495,7 @@ var commandRegistry = []*commandSpec{
 			o := &serveFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.BoolVar(&o.qualifyBridge, "qualify-bridge", false, "expose loopback-only (127.0.0.1) qualification operator endpoint with a per-session random bearer token")
 			return o
 		},
 		run: runServe,

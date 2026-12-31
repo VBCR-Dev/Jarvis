@@ -11,7 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Go 1.27.5: `go.mod`, the `go.work` that `cmd/dev` writes, and the README prerequisites move from 1.27.4 to 1.27.5, which fixes GO-2026-7038 (`encoding/json`), GO-2026-7049, GO-2026-7051 (`net/http`) and GO-2026-7052 (`net/http/internal/http2`), reported by the new `govulncheck` job.
 
+### Changed
+
+- `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
+- Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
+
 ### Added
+
+- `jarvis-safety` crate and `desktop/gusset-umbrella`: one archive holding DevCouncil's engine and the `jarvis.safety` opcode, built from a checked-in lockfile that `dev audit` covers.
+- Qualification operator bridge (`internal/qualifybridge`): a loopback page behind a bearer token for takeover, human acts, handback and digest-bound approval, used by `cmd/qualify --interactive` and `jarvis serve --qualify-bridge` (terminal only). New scenarios `session-expired`, `visual-click` and `uncertain-delivery`, and `--compare` for finished reports.
+- `dev test` fails when `evidence/build-verification.json` names other upstream revisions than `upstream.lock.json`.
+- `doctor` and `cmd/qualify` recognize a broker that reports Wayland portal/PipeWire or Windows Graphics Capture backends. The pinned Manvi broker has neither, so Wayland sessions are still refused.
 
 - Durable `jarvis serve` log (`docs/logs.md`): redacted, 7 days and 64 MiB, mirrors serve's stderr, never touches stdout. `jarvis logs [--path] [--tail N] [--json]` reads it and `jarvis doctor` reports its directory. Env: `JARVIS_LOG_DIR`, `JARVIS_FILE_LOG`, `JARVIS_LOG_LEVEL`.
 - Agent CLI (`docs/agent-cli.md`):

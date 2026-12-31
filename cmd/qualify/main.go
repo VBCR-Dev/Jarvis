@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -56,6 +58,7 @@ type report struct {
 	Platform               string                   `json:"platform"`
 	Architecture           string                   `json:"architecture"`
 	DesktopSession         string                   `json:"desktop_session"`
+	Backend                string                   `json:"backend,omitempty"`
 	StartedAt              string                   `json:"started_at"`
 	Mode                   string                   `json:"mode"`
 	Scenario               string                   `json:"scenario"`
@@ -94,6 +97,7 @@ func run() (returnErr error) {
 	tenants := flag.String("tenants", "north,south", "unique tenant list")
 	out := flag.String("out", "evidence/platform-stability.json", "new campaign report; existing path is refused")
 	boundaries := flag.Bool("check-boundaries", false, "check pure replay dependency boundary only")
+	compare := flag.String("compare", "", "comma-separated qualification report JSON paths to rank and filter via SelectAdmissibleFrontier")
 	scenario := flag.String("scenario", "balance", "balance, creation, denial, or injected fault")
 	interactive := flag.Bool("interactive", false, "request exact human approval from an attached terminal; default denies every risky action")
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
@@ -104,6 +108,9 @@ func run() (returnErr error) {
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
+	}
+	if *compare != "" {
+		return compareReports(*compare, os.Stdout)
 	}
 	tenantNames, err := validateOptions(*count, *tenants, *scenario, *pid, *oracleState, *timeout)
 	if err != nil {
@@ -122,11 +129,16 @@ func run() (returnErr error) {
 	if err := refuseAgentEnvironment(os.Getenv); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" && os.Getenv("XDG_SESSION_TYPE") != "x11" {
-		return errors.New("qualification requires the logged-in X11 desktop session")
+	if err := validateLinuxSession(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE")); err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if *scenario == "visual-click" {
+		if err := requireCapturedAnchor(*root); err != nil {
+			return err
+		}
+	}
 	var readIdle func(context.Context) (time.Duration, error)
 	if runtime.GOOS == "darwin" {
 		readIdle = readDarwinHIDIdleTime
@@ -141,10 +153,14 @@ func run() (returnErr error) {
 	}, os.Stderr, readIdle); err != nil {
 		return err
 	}
-	var human approver
+	var human *terminalApprover
+	useBridge := false
 	if *interactive && *scenario != "denial" {
 		human, err = newTerminalApprover(ctx, os.Stdin, os.Stderr)
 		if err != nil {
+			return err
+		}
+		if useBridge, err = human.chooseBridge(ctx); err != nil {
 			return err
 		}
 	}
@@ -152,17 +168,37 @@ func run() (returnErr error) {
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank})
+	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank, VerifierSHA256: provenance.Files["verifier"].SHA256})
 	if err != nil {
 		return err
 	}
 	defer a.Close()
+	var bridge *qualifybridge.Server
+	if useBridge {
+		bridge, err = qualifybridge.New(a, qualifybridge.Options{})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelClose()
+			_ = bridge.Close(closeCtx)
+		}()
+		fmt.Fprintf(os.Stderr, "Qualification workbench bridge listening on %s\nCampaign token (valid until this campaign ends): %s\nOpen %s/#token=%s in your local browser to inspect masked observations, visual click targets, and takeover controls.\n", bridge.URL(), bridge.Token(), bridge.URL(), bridge.Token())
+	}
 	for _, tenant := range tenantNames {
 		if err = a.RequireDesktopProfile(tenant); err != nil {
 			return err
 		}
 	}
-	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
+	diag := a.Doctor(ctx)
+	if err := requireSessionBackend(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE"), diag); err != nil {
+		return err
+	}
+	// Recorded from the broker, never inferred from the platform: a report must
+	// not name a backend that did not say it was there.
+	backend, _ := brokerCapture(diag)
+	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), Backend: backend, StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
 	if *pid != 0 {
 		r.Mode = "same_process"
 	}
@@ -187,12 +223,11 @@ func run() (returnErr error) {
 				r.Results = append(r.Results, item)
 				continue
 			}
-			req := app.StartRequest{CapabilityPath: "examples/balance.json", ContractPath: "scenarios/balance-m1001.contract.json", Tenant: tenant, PID: uint32(*pid), Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}, Fault: "none"}
+			capPath, contractPath := scenarioArtifacts(*scenario)
+			req := app.StartRequest{CapabilityPath: capPath, ContractPath: contractPath, Tenant: tenant, PID: uint32(*pid), Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}, Fault: "none"}
 			if *scenario != "balance" {
-				req.CapabilityPath = "examples/create-subaccount.json"
-				req.ContractPath = "scenarios/subaccount.contract.json"
 				req.Inputs["subaccount_name"] = workflow.Value{Type: "string", Text: "Qualification"}
-				if *scenario != "denial" && *scenario != "creation" {
+				if *scenario != "denial" && *scenario != "creation" && *scenario != "visual-click" {
 					req.Fault = *scenario
 				}
 			}
@@ -206,7 +241,15 @@ func run() (returnErr error) {
 				runCtx, cancel := context.WithTimeout(ctx, *timeout)
 				var waitErr error
 				var approvals trialApprovals
-				view, approvals, waitErr = waitTrialWithApproval(runCtx, a, item.RunID, human, expectedForm{tenant, "M-1001", "Qualification"})
+				expectedInput := expectedForm{Tenant: tenant, MemberID: "M-1001", SubaccountName: "Qualification"}
+				if bridge != nil {
+					bridge.SetTrial(item.RunID, expectedInput)
+				}
+				var termApprover approver
+				if human != nil {
+					termApprover = human
+				}
+				view, approvals, waitErr = waitTrialWithBridge(runCtx, a, item.RunID, termApprover, bridge, expectedInput)
 				item.ApprovalDenied = approvals.Denied
 				item.ApprovedActionIDs = approvals.Granted
 				cancel()
@@ -285,7 +328,7 @@ func validateOptions(count int, tenants, scenario string, pid uint, oracleState 
 		seen[name] = true
 	}
 	switch scenario {
-	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit":
+	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "session-expired", "visual-click", "uncertain-delivery":
 	default:
 		return nil, errors.New("unknown scenario")
 	}
@@ -364,6 +407,10 @@ func faultReached(scenario string, records []computer.Record, denied bool) bool 
 			if !denied && status == "Creation did not complete" {
 				return true
 			}
+		case "session-expired":
+			if names["Passcode"] > 0 && names["Continue"] > 0 {
+				return true
+			}
 		}
 	}
 	// A launch flag, an approval denial or a process exit cannot prove that a
@@ -435,7 +482,8 @@ func summarize(r *report) {
 	for _, name := range r.Tenants {
 		r.MatrixComplete = r.MatrixComplete && len(seen[name]) == r.RequestedPerTenant && r.ByTenant[name].Attempted == r.RequestedPerTenant
 	}
-	r.Qualified = r.MatrixComplete && r.RequestedPerTenant >= 20 && len(r.Tenants) == 2 && r.Mode == "fresh_process" && r.Scenario == "balance" && r.Failed == 0 && r.Blocked == 0
+	candidate := dominanceTupleForReport("campaign", *r)
+	r.Qualified = len(evidence.SelectAdmissibleFrontier([]evidence.DominanceTuple{candidate})) == 1
 	r.OneSided95LowerBound = lowerBound(r.Passed, len(r.Results))
 	r.CampaignPassed = valid && len(r.Results) == len(r.Tenants)*r.RequestedPerTenant && r.ExpectedBehaviorPasses == len(r.Results)
 }
@@ -523,6 +571,77 @@ func lowerBound(successes, total int) float64 {
 		}
 	}
 	return (lo + hi) / 2
+}
+
+// placeholderAnchorSHA256 is the generated gradient examples/visual-click.json
+// ships so that the capability compiles. It is not a picture of any control.
+const placeholderAnchorSHA256 = "d27e3bbb6b3fbecc39c6e47883e7c4a467c76532c2e90e96c87d20bfee379510"
+
+// requireCapturedAnchor refuses a visual-click campaign that could never match:
+// anchors are compared pixel for pixel, so each host has to capture its own.
+func requireCapturedAnchor(root string) error {
+	path := filepath.Join(root, "examples", "visual-click.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read visual-click capability: %w", err)
+	}
+	program, err := workflow.Compile(raw)
+	if err != nil {
+		return fmt.Errorf("compile visual-click capability: %w", err)
+	}
+	for name, target := range program.Capability().Targets {
+		for _, rung := range target.Ladder() {
+			if rung.Visual != nil && rung.Visual.SHA256 == placeholderAnchorSHA256 {
+				return fmt.Errorf("target %q in %s still has the placeholder anchor, which matches nothing; capture Confirm creation on this host with the workbench anchor tool and put it there first", name, path)
+			}
+		}
+	}
+	return nil
+}
+
+// validateLinuxSession accepts logged-in X11 and Wayland desktop sessions on
+// Linux and refuses headless or unidentified session types. Wayland is only
+// provisionally accepted here: requireSessionBackend has the final say.
+func validateLinuxSession(goos, sessionType string) error {
+	if goos != "linux" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(sessionType)) {
+	case "x11", "wayland":
+		return nil
+	default:
+		return errors.New("qualification requires a logged-in X11 or Wayland desktop session")
+	}
+}
+
+// brokerCapture is the capture backend a native broker probe names, with its
+// state. Both are empty when the probe did not answer.
+func brokerCapture(diag app.Diagnostic) (backend, state string) {
+	var probe struct {
+		ScreenCapture struct {
+			Backend string `json:"backend"`
+			State   string `json:"state"`
+		} `json:"screen_capture"`
+	}
+	if len(diag.Broker) == 0 || json.Unmarshal(diag.Broker, &probe) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(probe.ScreenCapture.Backend), strings.ToLower(strings.TrimSpace(probe.ScreenCapture.State))
+}
+
+// requireSessionBackend refuses a Wayland campaign unless the broker itself
+// reports an available portal/PipeWire backend. The session type alone proves
+// nothing: the pinned Manvi broker is X11-only and refuses Wayland sessions, so
+// this check, not XDG_SESSION_TYPE, decides whether Wayland can be qualified.
+func requireSessionBackend(goos, sessionType string, diag app.Diagnostic) error {
+	if goos != "linux" || !strings.EqualFold(strings.TrimSpace(sessionType), "wayland") {
+		return nil
+	}
+	backend, state := brokerCapture(diag)
+	if backend != "xdg_portal_pipewire" || state != "available" {
+		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_portal_pipewire backend; this broker reports backend=%q state=%q (use a logged-in X11 session)", backend, state)
+	}
+	return nil
 }
 
 // refuseAgentEnvironment keeps qualification out of an agent's hands. Every run
