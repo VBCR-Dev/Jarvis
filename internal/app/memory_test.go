@@ -428,3 +428,37 @@ func TestMemoryOpsAgentGateAndMaintenance(t *testing.T) {
 		t.Fatalf("Purge QuirksDeleted = %d, want 1", purged.QuirksDeleted)
 	}
 }
+
+func TestMemoryRemembersFailedRunsAndStaysClosed(t *testing.T) {
+	root := t.TempDir()
+	installBankProfile(t, root, "north")
+	a, err := New(context.Background(), Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := a.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "sk-watched-value"
+	e := &runEntry{startedAt: time.Now(), view: RunView{RunID: "run-failed"}, privacy: computer.PrivacyPolicy{Watched: []string{secret, "run"}}}
+	a.ingestFinishedRun(context.Background(), e, binding, "replay", nil, fmt.Errorf("attach refused %s: %w", secret, context.DeadlineExceeded))
+	store, err := a.MemoryStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := store.ListRuns(context.Background(), memory.RunFilter{})
+	if err != nil || len(list.Runs) != 1 {
+		t.Fatalf("runs = %+v, %v", list, err)
+	}
+	got := list.Runs[0]
+	if got.Phase != string(workflow.Failed) || !got.TimedOut || !strings.Contains(got.ErrorText, "attach refused") || strings.Contains(got.ErrorText, secret) {
+		t.Fatalf("failed run recorded as %+v", got)
+	}
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.MemoryStore(); err == nil {
+		t.Fatal("memory store reopened after Close")
+	}
+}

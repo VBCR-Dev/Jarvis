@@ -96,7 +96,7 @@ func (s *Store) UpsertProfile(ctx context.Context, p ProfileRecord, guard WriteG
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(timeLayout)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err = s.db.ExecContext(ctx, `
@@ -145,18 +145,25 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 	// Validate every payload BEFORE opening a transaction.
 	if in.Profile != nil {
 		for field, val := range map[string]string{
-			"profile.application":   in.Profile.Application,
-			"profile.tenant":        in.Profile.Tenant,
-			"profile.window_title":  in.Profile.WindowTitle,
-			"profile.policy_sha256": in.Profile.PolicySHA256,
+			"profile.application":  in.Profile.Application,
+			"profile.tenant":       in.Profile.Tenant,
+			"profile.window_title": in.Profile.WindowTitle,
 		} {
 			if err := in.Guard.ValidateText(field, val); err != nil {
 				return err
 			}
 		}
 	}
+	// Jarvis generates these; a short watched value may occur in one by chance.
 	for field, val := range map[string]string{
-		"run.run_id":              in.Run.RunID,
+		"run.run_id":       in.Run.RunID,
+		"run.evidence_dir": in.Run.EvidenceDir,
+	} {
+		if err := (WriteGuard{}).ValidateText(field, val); err != nil {
+			return err
+		}
+	}
+	for field, val := range map[string]string{
 		"run.application":         in.Run.Application,
 		"run.tenant":              in.Run.Tenant,
 		"run.kind":                in.Run.Kind,
@@ -166,7 +173,6 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		"run.outcome":             in.Run.Outcome,
 		"run.error_text":          in.Run.ErrorText,
 		"run.operator":            in.Run.Operator,
-		"run.evidence_dir":        in.Run.EvidenceDir,
 	} {
 		if err := in.Guard.ValidateText(field, val); err != nil {
 			return err
@@ -267,7 +273,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 				policy_sha256 = excluded.policy_sha256,
 				platforms_json = excluded.platforms_json,
 				updated_at = excluded.updated_at
-		`, in.Profile.Application, in.Profile.Tenant, in.Profile.WindowTitle, in.Profile.PolicySHA256, string(platformsJSON), now.Format(time.RFC3339Nano)); err != nil {
+		`, in.Profile.Application, in.Profile.Tenant, in.Profile.WindowTitle, in.Profile.PolicySHA256, string(platformsJSON), now.Format(timeLayout)); err != nil {
 			return fmt.Errorf("upsert app_profiles: %w", err)
 		}
 	}
@@ -291,7 +297,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		in.Run.CapabilityID, in.Run.CapabilityRevision, in.Run.Phase, in.Run.Outcome,
 		boolToInt(in.Run.Finished), boolToInt(in.Run.TimedOut), in.Run.ErrorText,
 		in.Run.Operator, in.Run.EvidenceDir, frameCount,
-		startedAt.UTC().Format(time.RFC3339Nano), finishedAt.UTC().Format(time.RFC3339Nano),
+		startedAt.UTC().Format(timeLayout), finishedAt.UTC().Format(timeLayout),
 	); err != nil {
 		return fmt.Errorf("upsert runs: %w", err)
 	}
@@ -307,7 +313,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		if err != nil {
 			return fmt.Errorf("prepare ui_nodes insert: %w", err)
 		}
-		seenAt := finishedAt.UTC().Format(time.RFC3339Nano)
+		seenAt := finishedAt.UTC().Format(timeLayout)
 		for _, f := range in.Frames {
 			paths, ancestors := buildNodePaths(f.Observation.Window.Title, f.Observation.Nodes)
 			for i, n := range f.Observation.Nodes {
@@ -336,7 +342,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 	}
 
 	if len(in.LocatorHits) > 0 {
-		seenAt := finishedAt.UTC().Format(time.RFC3339Nano)
+		seenAt := finishedAt.UTC().Format(timeLayout)
 		for _, h := range in.LocatorHits {
 			if h.Target == "" {
 				continue
@@ -445,11 +451,10 @@ func validateQuirk(q *QuirkRecord, guard WriteGuard) error {
 		q.DecayAt = now.Add(DefaultQuirkTTL)
 	}
 	for field, val := range map[string]string{
-		"quirk.application":   q.Application,
-		"quirk.tenant":        q.Tenant,
-		"quirk.cue":           q.Cue,
-		"quirk.description":   q.Description,
-		"quirk.source_run_id": q.SourceRunID,
+		"quirk.application": q.Application,
+		"quirk.tenant":      q.Tenant,
+		"quirk.cue":         q.Cue,
+		"quirk.description": q.Description,
 	} {
 		if err := guard.ValidateText(field, val); err != nil {
 			return err
@@ -459,9 +464,9 @@ func validateQuirk(q *QuirkRecord, guard WriteGuard) error {
 }
 
 func upsertQuirkTx(ctx context.Context, tx *sql.Tx, q QuirkRecord) (int64, error) {
-	created := q.CreatedAt.UTC().Format(time.RFC3339Nano)
-	updated := q.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	decay := q.DecayAt.UTC().Format(time.RFC3339Nano)
+	created := q.CreatedAt.UTC().Format(timeLayout)
+	updated := q.UpdatedAt.UTC().Format(timeLayout)
+	decay := q.DecayAt.UTC().Format(timeLayout)
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO app_quirks (
 			application, tenant, kind, cue, description,

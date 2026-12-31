@@ -25,6 +25,9 @@ const memoryOpTimeout = 3 * time.Second
 func (a *App) MemoryStore() (*memory.Store, error) {
 	a.memoryMu.Lock()
 	defer a.memoryMu.Unlock()
+	if a.memoryClosed {
+		return nil, errors.New("memory store is closed")
+	}
 	if a.memory != nil {
 		return a.memory, nil
 	}
@@ -40,6 +43,7 @@ func (a *App) closeMemoryStore() error {
 	a.memoryMu.Lock()
 	store := a.memory
 	a.memory = nil
+	a.memoryClosed = true
 	a.memoryMu.Unlock()
 	if store == nil {
 		return nil
@@ -91,6 +95,13 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 	sanitized.Screenshot.Base64 = ""
 	sanitized.Window.Title = clean(sanitized.Window.Title)
 	for i := range sanitized.Nodes {
+		// Identities are cleaned with the text: one that happens to contain a
+		// watched value would make the store refuse the whole run.
+		sanitized.Nodes[i].ID = clean(sanitized.Nodes[i].ID)
+		if sanitized.Nodes[i].Parent != nil {
+			v := clean(*sanitized.Nodes[i].Parent)
+			sanitized.Nodes[i].Parent = &v
+		}
 		sanitized.Nodes[i].Name = clean(sanitized.Nodes[i].Name)
 		if sanitized.Nodes[i].Identifier != nil {
 			v := clean(*sanitized.Nodes[i].Identifier)
@@ -148,12 +159,28 @@ func readFramesForMemory(dir string, privacy computer.PrivacyPolicy, clean func(
 	return frames
 }
 
+// truncateForMemory keeps an error inside the store's per-field bound.
+func truncateForMemory(s string) string {
+	if len(s) > 2048 {
+		return strings.ToValidUTF8(s[:2048], "") + "..."
+	}
+	return s
+}
+
 // ingestFinishedRun persists a finished replay or discovery run's redacted UI
 // nodes, locator hits, recoveries, and run summary into SQLite. It uses a
 // bounded timeout and never modifies evidence/private/<run_id>/ files.
-func (a *App) ingestFinishedRun(e *runEntry, binding tenantBinding, kind string, bundle *evidence.Bundle) {
+//
+// Memory is a convenience, never evidence: a failure to record is dropped so it
+// cannot change a run's result.
+func (a *App) ingestFinishedRun(runCtx context.Context, e *runEntry, binding tenantBinding, kind string, recorder *Recorder, failure error) {
 	if e == nil {
 		return
+	}
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
+	errorText := ""
+	if failure != nil {
+		errorText = failure.Error()
 	}
 	store, err := a.MemoryStore()
 	if err != nil {
@@ -186,7 +213,10 @@ func (a *App) ingestFinishedRun(e *runEntry, binding tenantBinding, kind string,
 	var hits []evidence.LocatorHit
 	var recoveries []evidence.RecoveryApplied
 	outcome := view.State.Outcome
-	if bundle != nil {
+	if recorder != nil {
+		recorder.mu.Lock()
+		bundle := recorder.bundle
+		recorder.mu.Unlock()
 		for _, h := range bundle.LocatorHits {
 			h.Target = clean(h.Target)
 			hits = append(hits, h)
@@ -196,9 +226,14 @@ func (a *App) ingestFinishedRun(e *runEntry, binding tenantBinding, kind string,
 			rec.StepID = clean(rec.StepID)
 			recoveries = append(recoveries, rec)
 		}
-		if bundle.Outcome != nil && bundle.Outcome.ID != "" {
+		if outcome == "" && bundle.Outcome != nil {
 			outcome = bundle.Outcome.ID
 		}
+	}
+
+	phase := string(view.State.Phase)
+	if failure != nil && view.State.Phase != workflow.Unknown && view.State.Phase != workflow.Cancelled {
+		phase = string(workflow.Failed)
 	}
 
 	var profileRec *memory.ProfileRecord
@@ -223,11 +258,11 @@ func (a *App) ingestFinishedRun(e *runEntry, binding tenantBinding, kind string,
 			Kind:               kind,
 			CapabilityID:       clean(view.Capability.ID),
 			CapabilityRevision: clean(view.Capability.Revision),
-			Phase:              string(view.State.Phase),
+			Phase:              phase,
 			Outcome:            clean(outcome),
 			Finished:           true,
-			TimedOut:           view.TimedOut,
-			ErrorText:          clean(view.Error),
+			TimedOut:           timedOut,
+			ErrorText:          clean(truncateForMemory(errorText)),
 			Operator:           view.Operator,
 			EvidenceDir:        view.EvidenceDir,
 			FrameCount:         len(frames),
@@ -414,6 +449,3 @@ func (a *App) configureMemory(r *serve.Router) error {
 	}
 	return nil
 }
-
-// Compile-time check that workflow is referenced if needed; keep imports clean.
-var _ = workflow.Completed

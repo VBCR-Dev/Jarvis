@@ -160,7 +160,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	recorder, err := newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.cfg.Operator)
+	var recorder *Recorder
+	defer func() { a.ingestFinishedRun(ctx, e, binding, "discovery", recorder, failure) }()
+	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.cfg.Operator)
 	if err != nil {
 		failure = err
 		return
@@ -565,7 +567,6 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	if _, err := session.RestoreLog(log.Events()); err != nil && failure == nil {
 		failure = err
 	}
-	a.ingestFinishedRun(e, binding, "discovery", nil)
 }
 
 func finishDiscoveryView(view *RunView, failure error) {

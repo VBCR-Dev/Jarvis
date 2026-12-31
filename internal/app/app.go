@@ -41,6 +41,7 @@ type App struct {
 	inputsMu       sync.Mutex
 	memoryMu       sync.Mutex
 	memory         *memory.Store
+	memoryClosed   bool
 	active         string
 	runs           map[string]*runEntry
 	client         *computer.Client
@@ -581,6 +582,10 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			}
 		})
 	}()
+	var recorder *Recorder
+	// Runs once the session is closed, on every exit, so failed runs are
+	// remembered with the error they ended on.
+	defer func() { a.ingestFinishedRun(ctx, e, binding, "replay", recorder, failure) }()
 	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
 		Application:     binding.Profile.Application,
@@ -613,7 +618,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		return s
 	})
 	client, session := as.client, as.session
-	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
+	recorder, err = NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err
 		return
@@ -709,11 +714,6 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
-	var bundleCopy evidence.Bundle
-	recorder.mu.Lock()
-	bundleCopy = recorder.bundle
-	recorder.mu.Unlock()
-	a.ingestFinishedRun(e, binding, "replay", &bundleCopy)
 }
 
 // An interrupted admission may have created a session whose identity never

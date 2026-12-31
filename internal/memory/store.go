@@ -45,6 +45,12 @@ const (
 	// DefaultQuirkTTL is the default decay horizon for auto-recorded quirks.
 	DefaultQuirkTTL = 30 * 24 * time.Hour
 
+	// maxQueryRows bounds any one list a caller can ask for.
+	maxQueryRows = 500
+
+	// timeLayout has a fixed width, so stored times compare as text.
+	timeLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
 	// maxWriteFieldBytes bounds any single text column to reject accidental blobs.
 	maxWriteFieldBytes = 8192
 )
@@ -125,6 +131,18 @@ func OpenPath(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(absPath), 0700); err != nil {
 		return nil, fmt.Errorf("create memory directory: %w", err)
 	}
+	if err := os.Chmod(filepath.Dir(absPath), 0700); err != nil {
+		return nil, fmt.Errorf("restrict memory directory: %w", err)
+	}
+	// Create the file owner-only before SQLite does: it would use the umask, and
+	// the WAL and shared-memory files copy the database file's mode.
+	f, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("create memory database: %w", err)
+	}
+	if err = errors.Join(f.Chmod(0600), f.Close()); err != nil {
+		return nil, fmt.Errorf("restrict memory database: %w", err)
+	}
 	dsn := sqliteDSN(absPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -141,8 +159,6 @@ func OpenPath(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	// Tighten file permissions on Unix; best-effort on platforms that ignore chmod.
-	_ = os.Chmod(absPath, 0600)
 	return s, nil
 }
 
@@ -157,6 +173,13 @@ func sqliteDSN(absPath string) string {
 	q.Add("_pragma", "synchronous(NORMAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "temp_store(MEMORY)")
+	// Per connection, so the pool cannot hold one without the size cap. Purged
+	// rows are overwritten instead of left in free pages.
+	q.Add("_pragma", fmt.Sprintf("max_page_count(%d)", DefaultMaxPages))
+	q.Add("_pragma", "secure_delete(ON)")
+	// A deferred transaction that reads before it writes fails at once when
+	// another process is writing; an immediate one waits for busy_timeout.
+	q.Add("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -182,9 +205,6 @@ func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 }
 
 func (s *Store) init(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA max_page_count = %d`, DefaultMaxPages)); err != nil {
-		return fmt.Errorf("set max_page_count: %w", err)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration tx: %w", err)
@@ -213,7 +233,7 @@ func (s *Store) init(ctx context.Context) error {
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)`,
-			time.Now().UTC().Format(time.RFC3339Nano),
+			time.Now().UTC().Format(timeLayout),
 		); err != nil {
 			return fmt.Errorf("record migration v1: %w", err)
 		}
