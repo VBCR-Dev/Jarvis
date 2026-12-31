@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -352,5 +354,66 @@ func TestHeldOutputKeepsTheEnd(t *testing.T) {
 	text := h.text()
 	if len(text) > 2*maxHeld+100 || !strings.HasSuffix(text, "the end\n") || !strings.Contains(text, "bytes of earlier output dropped") {
 		t.Fatalf("held %d bytes ending %q", len(text), text[len(text)-20:])
+	}
+}
+
+// Every step of Manvi's Go tests streams, is not cached, is bounded well inside
+// the CI job, and waits for the binaries its tests execute.
+func TestManviGoStepsAreStreamedAndBoundedInsideTheCIJob(t *testing.T) {
+	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
+	steps := testSteps(root, manvi, manviGo, dc, "/tmp/h/devcouncil", []string{"CGO_ENABLED=1"})
+	byID := map[string]testStep{}
+	for _, s := range steps {
+		byID[s.id] = s
+	}
+	for _, id := range []string{"go-manvi", "gusset-manvi"} {
+		s := byID[id]
+		if s.beat <= 0 || s.limit <= 0 || !slices.Contains(s.args, "-json") || !slices.Contains(s.args, "-count=1") || !slices.Contains(s.args, manviTestTimeout) {
+			t.Errorf("%s = %+v, want a streamed, uncached and bounded step", id, s)
+		}
+	}
+	if !slices.Contains(byID["go-manvi"].needs, "manvi-binaries") {
+		t.Error("go-manvi does not wait for manvi-binaries")
+	}
+	want := []string{"./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}
+	var got []string
+	for _, arg := range byID["go-manvi"].args[1:] {
+		if !strings.HasPrefix(arg, "-") {
+			got = append(got, arg)
+		} else if strings.HasPrefix(arg, "-run") || strings.HasPrefix(arg, "-skip") || arg == "-short" {
+			t.Errorf("go-manvi leaves tests out with %s", arg)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("go-manvi tests %q, want %q", got, want)
+	}
+	binaries := byID["manvi-binaries"]
+	if binaries.name != "cargo" || binaries.dir != filepath.Join(manviGo, "crates") || binaries.limit <= 0 || !slices.Equal(binaries.env, isolatedManviEnv(manvi)) {
+		t.Errorf("manvi-binaries = %+v, want a bounded cargo step in the isolated checkout with its environment", binaries)
+	}
+
+	// `dev gusset` runs ./serve too, without the rest of the plan.
+	alone := append([]testStep{manviBinaries(manvi, manviGo)}, gussetSteps(root, manvi, manviGo, nil)...)
+	if err := validateSteps(alone, true); err != nil {
+		t.Error(err)
+	}
+
+	for _, workflow := range []string{"ci.yml", "release.yml"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", workflow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, _, found := strings.Cut(string(raw), "./cmd/dev test")
+		bounds := regexp.MustCompile(`(?m)^    timeout-minutes: (\d+)`).FindAllStringSubmatch(job, -1)
+		if !found || len(bounds) == 0 {
+			t.Fatalf("%s has no bounded job that runs dev test", workflow)
+		}
+		minutes, err := strconv.Atoi(bounds[len(bounds)-1][1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total, most := binaries.limit+byID["go-manvi"].limit, time.Duration(minutes)*time.Minute*3/4; total > most {
+			t.Errorf("%s: the Manvi binaries and tests may take %s, want at most %s of a %d minute job", workflow, total, most, minutes)
+		}
 	}
 }

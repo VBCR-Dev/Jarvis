@@ -265,7 +265,7 @@ func run() (runErr error) {
 		if err != nil {
 			return err
 		}
-		return runSteps(ctx, gussetSteps(root, *manvi, manviGo, env), true, os.Stderr, execTestStep)
+		return runSteps(ctx, append([]testStep{manviBinaries(*manvi, manviGo)}, gussetSteps(root, *manvi, manviGo, env)...), true, os.Stderr, execTestStep)
 	case "qualify":
 		return command(root, "go", append([]string{"run", "./cmd/qualify"}, f.Args()...)...)
 	case "qualify-linux":
@@ -324,7 +324,8 @@ func lintSteps(root string) []testStep {
 // cargo-desktop and cargo-desktop-clippy wait for go-jarvis because go-jarvis
 // runs cargo itself: the cmd/dev tests build Rust fixtures. Left to overlap,
 // that is two cargo jobs at once, and on a host that gates cargo to one slot
-// the fixture build waits behind the whole desktop run.
+// the fixture build waits behind the whole desktop run. manvi-binaries waits
+// for it for the same reason, and go-manvi waits for manvi-binaries.
 //
 // dc-verify's json_contract audits DevCouncil's Go host and fails, by design,
 // when there is none, so the host is built from the pinned checkout first and
@@ -355,7 +356,8 @@ func testSteps(root, manvi, manviGo, dc, host string, hostEnv []string) []testSt
 	steps = append(steps, earlyLint...)
 	steps = append(steps,
 		testStep{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
-		testStep{id: "go-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}, env: isolatedManviEnv(manvi)},
+		manviBinaries(manvi, manviGo, "go-jarvis"),
+		testStep{id: "go-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", "-json", manviTestTimeout, manviTestCount, "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}, env: isolatedManviEnv(manvi), needs: []string{"manvi-binaries"}, limit: manviTestLimit, beat: manviTestBeat},
 		testStep{id: "go-safefile", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"test", "./safefile"}, env: []string{"GOWORK=off"}},
 		testStep{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
 		clippyStep,
@@ -391,6 +393,56 @@ func testSteps(root, manvi, manviGo, dc, host string, hostEnv []string) []testSt
 // other work.
 const manviTestTimeout = "-timeout=20m"
 
+// manviTestCount turns go test's result cache off, as Manvi's own CI does. It
+// loses nothing: the isolated checkout has a new path on every run, so a
+// result from an earlier one is never reused.
+//
+// The cache is also work no -timeout covers. With it on, the test binary logs
+// every file and variable it looks at, and once the tests have passed cmd/go
+// resolves each logged path again to key the result, printing nothing. ./serve
+// logs 2.8 million lines on Linux. That is the likely reason, not a proven one,
+// that this step was silent for 83 minutes after ./agent on a Windows runner,
+// where resolving a path costs far more, until the CI job's own limit.
+const manviTestCount = "-count=1"
+
+// manviTestLimit bounds a whole step of Manvi's Go tests, because
+// manviTestTimeout covers only a test binary that has started: not a compile,
+// a link, or what go test does after the tests. It leaves room for a package to
+// run into its own timeout and be reported by go test, and is half of the CI
+// job's limit, so a wedged step is stopped and reported by dev, not by CI.
+const manviTestLimit = 45 * time.Minute
+
+// manviBinariesLimit bounds the cold cargo build ahead of those tests.
+const manviBinariesLimit = 20 * time.Minute
+
+// manviTestBeat is how long a step of Manvi's Go tests may be quiet before it
+// says what is running.
+const manviTestBeat = 2 * time.Minute
+
+// manviBinaries builds the three Rust binaries Manvi's Go tests execute, so
+// that a cold compile has its own step and time and is not charged to the first
+// test that asks for one. The builds are the ones those tests make themselves
+// and that Manvi's CI makes ahead of them, one cargo invocation each: a single
+// one naming all three can resolve features differently, and the tests would
+// then compile again.
+func manviBinaries(manvi, manviGo string, needs ...string) testStep {
+	builds := [][]string{
+		{"build", "-p", "dc-store", "--bin", "dcstore"},
+		{"build", "-p", "dc-verify", "--bin", "dcverify"},
+		{"build", "-p", "dc-grep", "--bin", "dcgrep"},
+	}
+	step := testStep{id: "manvi-binaries", dir: filepath.Join(manviGo, "crates"), name: "cargo", args: []string{"build", "--bin", "dcstore", "--bin", "dcverify", "--bin", "dcgrep"}, env: isolatedManviEnv(manvi), needs: needs, limit: manviBinariesLimit}
+	step.run = func(ctx context.Context, w io.Writer) error {
+		for _, args := range builds {
+			if err := execTestStep(ctx, testStep{dir: step.dir, name: step.name, args: args, env: step.env}, w); err != nil {
+				return fmt.Errorf("cargo %s: %w", strings.Join(args, " "), err)
+			}
+		}
+		return nil
+	}
+	return step
+}
+
 // gussetSteps is the engine's test leg, run by `dev gusset` and, where the
 // engine is linked, at the end of `dev test`: the race detector over the
 // packages that call the engine, Manvi's own engine tests, and gusset-check.
@@ -398,7 +450,7 @@ func gussetSteps(root, manvi, manviGo string, hostEnv []string) []testStep {
 	env := append([]string(nil), hostEnv...)
 	return []testStep{
 		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/llmrouter", "./internal/mcpserver", "./internal/memory", "./internal/safety", "./internal/voice"}, env: env},
-		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...)},
+		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", "-json", manviTestTimeout, manviTestCount, "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...), limit: manviTestLimit, beat: manviTestBeat},
 		{id: "gusset-check", dir: root, name: "go", args: []string{"run", "./cmd/jarvis", "gusset-check"}, env: env},
 	}
 }

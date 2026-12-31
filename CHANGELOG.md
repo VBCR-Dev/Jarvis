@@ -109,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dev test` and `dev gusset` no longer go silent in Manvi's Go tests, as a Windows CI run did for 83 minutes until the job's own limit. The step now streams (`go test -json`, shown as the usual text), says what is running after two quiet minutes, is stopped after 45, and names every package and test that started and never finished. It runs with `-count=1`, as Manvi's own CI does: `go test`'s result cache rereads everything a package touched after its tests have passed, outside `-timeout`, which is the likely but unproven cause. The Rust binaries those tests execute are built in a step ahead of them.
+- On Windows, stopping a `dev test` step stops everything it started, through a job object. Only the direct child was stopped before.
 - The README says that private files on Windows are only as private as the product folder: Jarvis sets no access list there.
 - On Windows, desktop memory opens again: the database address is built from the drive, UNC or `\\?\` path, and on every system a folder name with a space, `#`, `?` or `%` works.
 - On Windows, closing Jarvis after the broker, the bank or a speech worker has already stopped no longer ends in `invalid argument`.
