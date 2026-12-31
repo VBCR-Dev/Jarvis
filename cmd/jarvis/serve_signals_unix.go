@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
@@ -16,10 +17,12 @@ func untilTerminated(ctx context.Context) (context.Context, context.CancelFunc) 
 }
 
 // ignoreDetachedSignals keeps a daemon alive when the terminal it was started
-// from closes.
+// from closes. The signals are caught, not ignored: a program the daemon starts
+// would inherit an ignored signal.
 func ignoreDetachedSignals() func() {
-	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
-	return func() { signal.Reset(syscall.SIGHUP, syscall.SIGPIPE) }
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGHUP, syscall.SIGPIPE)
+	return func() { signal.Stop(ch) }
 }
 
 // detachDaemonCmd gives the daemon a session of its own: neither an interrupt in

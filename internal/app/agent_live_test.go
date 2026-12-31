@@ -82,3 +82,47 @@ func TestAdmitAgentLivePreservesHumanOnlyBeforeProcessScoped(t *testing.T) {
 		t.Errorf("AdmitAgentLive(.local path) = %v, want %s", e, ErrAgentRefused)
 	}
 }
+
+func TestAdmitAgentLiveConfinesDiscoveryPaths(t *testing.T) {
+	a, root := agentApp(t)
+	outside := filepath.Join(t.TempDir(), "transcript.json")
+	inside := filepath.Join(root, "transcript.json")
+	session := filepath.Join(root, ".local", "session.json")
+	if err := os.MkdirAll(filepath.Dir(session), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{outside, inside, session} {
+		if err := os.WriteFile(path, []byte(`[]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ key, path, code string }{
+		{"fixture", outside, ErrAgentRefused},
+		{"fixture", session, ErrAgentRefused},
+		{"fixture", "transcript.json", ""},
+		{"resume_session", outside, ErrAgentRefused},
+		{"resume_session", ".local/session.json", ErrAgentRefused},
+		{"resume_session", "transcript.json", ""},
+	} {
+		params, err := json.Marshal(map[string]string{"tenant": "north", "task": "t", tc.key: tc.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(tc.key+" "+tc.path, func(t *testing.T) {
+			wantCode(t, a.AdmitAgentLive("jarvis.discovery.start", params, AgentModeYolo), tc.code)
+		})
+	}
+}
+
+// An agent transport on a person's App records its own operator; the App's
+// stays the default for everything else.
+func TestRequestOperatorFollowsTheTransport(t *testing.T) {
+	a, _ := agentApp(t)
+	person, agent := context.Background(), withOperator(context.Background(), OperatorAgent)
+	if got := a.requestOperator(person) + "/" + a.actor(person); got != "/person" {
+		t.Errorf("person's request = %q", got)
+	}
+	if got := a.requestOperator(agent) + "/" + a.actor(agent); got != "agent/agent" {
+		t.Errorf("agent's request = %q", got)
+	}
+}
