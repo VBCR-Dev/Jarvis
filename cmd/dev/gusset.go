@@ -54,7 +54,8 @@ func gussetEnv(ctx context.Context, manvi, dc, gusset string) ([]string, error) 
 		return nil, fmt.Errorf("resolve gusset crate path: %w", err)
 	}
 	absSafety := filepath.Join(root, "desktop", "crates", "jarvis-safety")
-	absUmbrellaSrc := filepath.Join(root, "desktop", "gusset-umbrella", "src", "lib.rs")
+	umbrella := shippedRustWorkspaces(root, manvi, dc).umbrella
+	absUmbrellaSrc := filepath.Join(umbrella, "src", "lib.rs")
 	if _, err := os.Stat(absUmbrellaSrc); err != nil {
 		return nil, fmt.Errorf("missing umbrella source %s: %w", absUmbrellaSrc, err)
 	}
@@ -102,15 +103,27 @@ lto = "thin"
 		}
 	}
 
+	// The manifest is generated because its path dependencies follow --manvi,
+	// --devcouncil and --gusset; the versions it may resolve are not. The
+	// checked-in lockfile is copied next to it and cargo runs --locked, so the
+	// archive linked into the host is built from reviewed versions only.
+	lockfile, err := os.ReadFile(filepath.Join(umbrella, "Cargo.lock"))
+	if err != nil {
+		return nil, fmt.Errorf("read umbrella Cargo.lock: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "Cargo.lock"), lockfile, 0o600); err != nil {
+		return nil, fmt.Errorf("write umbrella Cargo.lock: %w", err)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	targetDir := filepath.Join(stageDir, "target")
-	cmd := exec.CommandContext(ctx, "cargo", "build", "--release", "--manifest-path", manifestPath, "--target-dir", targetDir)
+	cmd := exec.CommandContext(ctx, "cargo", "build", "--release", "--locked", "--manifest-path", manifestPath, "--target-dir", targetDir)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("build gusset umbrella: %w", err)
+		return nil, fmt.Errorf("build gusset umbrella: %w (if its dependencies changed, run `cargo update --workspace --manifest-path %s` and copy the Cargo.lock beside it to %s)", err, manifestPath, filepath.Join(umbrella, "Cargo.lock"))
 	}
 
 	libdir := filepath.Join(targetDir, "release")
@@ -156,7 +169,7 @@ func buildGussetCFlags(ctx context.Context, sum string) string {
 	return strings.Join(kept, " ")
 }
 
-// parseCgoEnv reads cgo-env.sh's KEY=VALUE lines and insists on the three
+// parseCgoEnv reads KEY=VALUE lines and insists on the three
 // the linked build depends on.
 func parseCgoEnv(out []byte) ([]string, error) {
 	var env []string
@@ -174,7 +187,7 @@ func parseCgoEnv(out []byte) ([]string, error) {
 	}
 	for _, key := range []string{"CGO_ENABLED", "CGO_LDFLAGS", "CGO_CFLAGS"} {
 		if !seen[key] {
-			return nil, errors.New("cgo-env.sh did not print " + key)
+			return nil, errors.New("the gusset cgo environment is missing " + key)
 		}
 	}
 	return env, nil

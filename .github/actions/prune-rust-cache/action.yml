@@ -11,7 +11,8 @@ runs:
           desktop/target \
           .local/upstream/Manvi/native/target \
           .local/upstream/DevCouncil/rust/target \
-          .local/upstream/DevCouncil/rust/gusset-engine/target; do
+          .local/upstream/DevCouncil/rust/gusset-engine/target \
+          build/gusset-umbrella/target; do
           if [ -d "$target_dir" ]; then
             find "$target_dir" -type d \( -name incremental -o -name doc \) -prune -exec rm -rf {} +
           fi
@@ -23,7 +24,8 @@ runs:
           desktop/target \
           .local/upstream/Manvi/native/target \
           .local/upstream/DevCouncil/rust/target \
-          .local/upstream/DevCouncil/rust/gusset-engine/target; do
+          .local/upstream/DevCouncil/rust/gusset-engine/target \
+          build/gusset-umbrella/target; do
           if [ -e "$cache_path" ]; then
             du -sh "$cache_path"
           else

@@ -20,6 +20,7 @@ func TestAuditLockfilesCoversAllShippedRustWorkspaces(t *testing.T) {
 	writeFixture(t, ws.manviNative, "Cargo.lock", []byte("version = 3\n"))
 	writeFixture(t, ws.devCouncil, "Cargo.lock", []byte("version = 3\n"))
 	writeFixture(t, ws.gussetEngine, "Cargo.lock", []byte("version = 3\n"))
+	writeFixture(t, ws.umbrella, "Cargo.lock", []byte("version = 3\n"))
 
 	got, err := auditLockfiles(root, manvi, dc)
 	if err != nil {
@@ -30,6 +31,7 @@ func TestAuditLockfilesCoversAllShippedRustWorkspaces(t *testing.T) {
 		{name: "manvi-native", lockfile: filepath.Join(manvi, "native", "Cargo.lock")},
 		{name: "devcouncil-rust", lockfile: filepath.Join(dc, "rust", "Cargo.lock")},
 		{name: "devcouncil-gusset-engine", lockfile: filepath.Join(dc, "rust", "gusset-engine", "Cargo.lock")},
+		{name: "jarvis-gusset-umbrella", lockfile: filepath.Join(root, "desktop", "gusset-umbrella", "Cargo.lock")},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("auditLockfiles = %+v, want %+v", got, want)

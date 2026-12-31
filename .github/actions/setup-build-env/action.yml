@@ -112,7 +112,8 @@ runs:
           .local/upstream/Manvi/native/target
           .local/upstream/DevCouncil/rust/target
           .local/upstream/DevCouncil/rust/gusset-engine/target
-        key: cargo-${{ runner.os }}-${{ inputs.rust-toolchain }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock') }}
+          build/gusset-umbrella/target
+        key: cargo-${{ runner.os }}-${{ inputs.rust-toolchain }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-${{ hashFiles('upstream.lock.json', 'desktop/Cargo.lock', 'desktop/gusset-umbrella/Cargo.lock') }}
         restore-keys: cargo-${{ runner.os }}-${{ inputs.rust-toolchain }}-${{ hashFiles('.local/upstream/DevCouncil/rust-toolchain.toml') }}-
 
     # Install native X11, OpenGL, XKB, and TLS development libraries required
