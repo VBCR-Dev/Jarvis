@@ -240,6 +240,13 @@ type serveFlags struct {
 	hostBinaryFlags
 }
 
+type mcpFlags struct {
+	rootFlags
+	hostBinaryFlags
+	httpAddr string
+	yolo     bool
+}
+
 type opsFlags struct {
 	agentBaseFlags
 }
@@ -495,6 +502,23 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runServe,
+	},
+	{
+		name:    "mcp",
+		tokens:  []string{"mcp"},
+		group:   groupHost,
+		summary: "Run the curated Model Context Protocol (MCP) server",
+		usage:   "jarvis mcp [--root DIR] [--http 127.0.0.1:PORT] [--yolo]",
+		notes:   "Defaults to stdio JSON-RPC 2.0. With --http, binds strictly to 127.0.0.1 and requires Authorization: Bearer matching JARVIS_MCP_TOKEN.",
+		flags: func(fs *flag.FlagSet) any {
+			o := &mcpFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.httpAddr, "http", "", "serve Streamable HTTP strictly on 127.0.0.1:PORT (requires JARVIS_MCP_TOKEN)")
+			fs.BoolVar(&o.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): allow gate controls; runs are attributed to operator \"agent\"")
+			return o
+		},
+		run: runMCP,
 	},
 	{
 		name:    "gusset-check",

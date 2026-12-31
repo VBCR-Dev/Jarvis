@@ -58,11 +58,19 @@ func attributeRecord(record computer.Record, operator string) computer.Record {
 	return record
 }
 
+func (a *App) runOperator(e *runEntry) string {
+	if e != nil && e.operator != "" {
+		return e.operator
+	}
+	return a.cfg.Operator
+}
+
 // replaySink is the record sink of a frozen replay: attribution first, so the
 // hashed journal and the run view agree.
 func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
+	operator := a.runOperator(e)
 	return func(record computer.Record) error {
-		record = attributeRecord(record, a.cfg.Operator)
+		record = attributeRecord(record, operator)
 		prefix, err := recorder.record(record)
 		if err != nil {
 			return err
@@ -76,7 +84,8 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 
 // discoverySink is the record sink of a discovery run.
 func (a *App) discoverySink(writer *discoveryWriter, e *runEntry) func(computer.Record) error {
+	operator := a.runOperator(e)
 	return func(record computer.Record) error {
-		return writer.record(e, attributeRecord(record, a.cfg.Operator))
+		return writer.record(e, attributeRecord(record, operator))
 	}
 }

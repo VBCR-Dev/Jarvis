@@ -69,6 +69,16 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 	}))
 }
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
+	return a.DiscoverWithOperator(req, a.cfg.Operator)
+}
+
+// DiscoverWithOperator starts a discovery run attributed to operator (empty or
+// OperatorAgent). Used by the owner-only MCP control bridge when running in
+// yolo mode against a live workbench host.
+func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (string, error) {
+	if err := validOperator(operator); err != nil {
+		return "", err
+	}
 	if err := a.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -109,9 +119,10 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		return "", err
 	}
 	ctx, e, inputs, err := a.admitRun(runAdmission{
-		phase:   "discovering",
-		timeout: timeout,
-		inputs:  req.Inputs,
+		phase:    "discovering",
+		timeout:  timeout,
+		inputs:   req.Inputs,
+		operator: operator,
 	})
 	if err != nil {
 		return "", err
@@ -145,7 +156,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err := writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
+	if err := writeOperatorSidecar(e.view.EvidenceDir, a.runOperator(e)); err != nil {
 		failure = err
 		return
 	}

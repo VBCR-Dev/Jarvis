@@ -413,6 +413,11 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	return o, true, nil
 }
 
+// Frame returns the stored observation and PNG screenshot for observationID.
+func (a *App) Frame(ctx context.Context, runID, observationID string) (computer.Observation, error) {
+	return a.frame(ctx, runID, observationID)
+}
+
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
 	if err := ctx.Err(); err != nil {
 		return computer.Observation{}, err

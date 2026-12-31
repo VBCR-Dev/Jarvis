@@ -14,7 +14,7 @@ func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
 		"doctor", "discover", "budget", "compile", "replay", "drift",
 		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
-		"serve", "gusset-check", "ops", "call", "logs",
+		"serve", "mcp", "gusset-check", "ops", "call", "logs",
 	}
 	if len(commandRegistry) != len(allCommands) {
 		t.Fatalf("commandRegistry has %d commands, want %d", len(commandRegistry), len(allCommands))
@@ -56,6 +56,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"catalog history": {"root", "id"},
 		"codegen":         {"root", "capability", "out"},
 		"serve":           {"root", "broker", "verifier", "bank"},
+		"mcp":             {"root", "broker", "verifier", "bank", "http", "yolo"},
 		"gusset-check":    nil,
 		"ops":             {"root", "timeout", "yolo"},
 		"call":            {"root", "timeout", "yolo", "params"},
@@ -135,6 +136,7 @@ func TestCommandFlagIsolationExitsUsage(t *testing.T) {
 		{"catalog_history_yolo", []string{"catalog", "history", "--yolo"}},
 		{"codegen_register", []string{"codegen", "--register"}},
 		{"serve_yolo", []string{"serve", "--yolo"}},
+		{"mcp_params", []string{"mcp", "--params", "{}"}},
 		{"gusset_check_root", []string{"gusset-check", "--root", "."}},
 		{"ops_params", []string{"ops", "--params", "{}"}},
 		{"call_bundle", []string{"call", "--bundle", "x", "jarvis.catalog.list"}},

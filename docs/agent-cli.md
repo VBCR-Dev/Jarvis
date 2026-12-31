@@ -1,8 +1,14 @@
 # Agent CLI
 
-Agents drive Jarvis from a shell. They do not need an MCP server or a
-long-lived `jarvis serve` pipe. Two shapes cover this:
+Agents can drive Jarvis either from one-shot shell commands or over the
+curated Model Context Protocol (MCP) server (`jarvis mcp`):
 
+- **`jarvis mcp`** runs a curated JSON-RPC 2.0 MCP server over stdio by default
+  or over authenticated `127.0.0.1` Streamable HTTP (`--http 127.0.0.1:PORT`
+  with `JARVIS_MCP_TOKEN`). It bridges live calls to a running `jarvis serve`
+  host over an owner-only local control channel under `<root>/.local/control/`
+  and falls back to an in-process `app.App` session when no workbench host is
+  listening.
 - **`jarvis ops` and `jarvis call`** run one host-plane operation per process.
   They use the same `serve` server and handlers the workbench reaches over
   stdio, so no behaviour is implemented twice.
@@ -10,12 +16,47 @@ long-lived `jarvis serve` pipe. Two shapes cover this:
   unattended. They stream NDJSON and stop at the first human gate.
 - **Yolo mode** (`--yolo`, or `JARVIS_AGENT_MODE=yolo` in the agent's
   environment) lets an agent operate Jarvis as a person would. It answers gates
-  on stdin, acts, takes over, promotes, and stores inputs. Every run and
-  promotion it makes is recorded as the agent's. See [Yolo mode](#yolo-mode).
+  on stdin or over `jarvis_run_control`, acts, takes over, promotes, and stores
+  inputs. Every run and promotion it makes is recorded as the agent's. See
+  [Yolo mode](#yolo-mode).
 
-Code: `cmd/jarvis/agent.go`, `cmd/jarvis/watch.go`, and `internal/app/agent.go`
-(the classification table and the gate), and `internal/app/operator.go`
-(agent attribution).
+Code: `cmd/jarvis/mcp.go`, `internal/mcp/`, `cmd/jarvis/agent.go`,
+`cmd/jarvis/watch.go`, `internal/app/agent.go` (the classification table and
+the gate), and `internal/app/operator.go` (agent attribution).
+
+## `jarvis mcp`
+
+```sh
+# Stdio transport (default, for IDE MCP clients):
+jarvis mcp [--root DIR] [--yolo]
+
+# Authenticated loopback Streamable HTTP transport:
+JARVIS_MCP_TOKEN="<random-secret>" jarvis mcp --http 127.0.0.1:8766 [--root DIR] [--yolo]
+```
+
+- **Loopback-only HTTP:** `--http` strictly requires `127.0.0.1:PORT`. Binding
+  to `0.0.0.0` or any non-loopback address exits with code `2` before opening a
+  socket. Every HTTP request must carry `Authorization: Bearer <token>` matched
+  in constant time against `JARVIS_MCP_TOKEN`; missing or wrong tokens fail
+  with `401 Unauthorized` and `WWW-Authenticate: Bearer`.
+- **Owner-only `jarvis serve` bridge:** When `jarvis serve` is running, it
+  opens an owner-only control channel under `<root>/.local/control/` (mode
+  `0700` directory, `0600` per-launch random token written atomically, and
+  `0600` Unix socket on POSIX or `127.0.0.1` endpoint JSON on Windows). `jarvis
+  mcp` authenticates every control request with the per-launch token, bounds
+  read-only queries to a 10-second timeout, and falls back to an in-process
+  `app.App` session when no workbench host is listening.
+- **Curated tools:** `jarvis_frame_get` (returns metadata JSON text and PNG
+  image content), `jarvis_run_start`, `jarvis_run_list`, `jarvis_run_get`,
+  `jarvis_run_control`, `jarvis_intervention_list`, `jarvis_discovery_start`,
+  `jarvis_discovery_get`, `jarvis_catalog_list`, `jarvis_capability_read`, and
+  `jarvis_doctor`.
+- **Boundaries:** Live-transport admission lifts `OpProcessScoped` while
+  keeping `OpHumanOnly` refusals, safe-control allowlisting on
+  `jarvis_run_control` (`deny`, `cancel`, `pause`, `refresh`, `focus`),
+  `.local/` path confinement, and permanent refusal of `jarvis.inputs.get`
+  intact. In `--yolo` mode, every run started via `jarvis mcp` is attributed to
+  `operator: "agent"` in `operator.json` and the run journal.
 
 ## `jarvis ops`
 
