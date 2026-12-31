@@ -26,6 +26,7 @@ func TestServeListenFlagValidation(t *testing.T) {
 		{"relative listen", []string{"serve", "--listen", "relative.sock"}},
 		{"idle-exit without listen", []string{"serve", "--idle-exit", "1m"}},
 		{"mcp-token-file without mcp-listen", []string{"serve", "--mcp-token-file", "/tmp/tok"}},
+		{"qualification bridge on an agent host", []string{"serve", "--listen", "/tmp/j/j.sock", "--qualify-bridge"}},
 		{"zero idle-exit", []string{"serve", "--listen", "/tmp/j/j.sock", "--idle-exit", "0s"}},
 		{"unbounded idle-exit", []string{"serve", "--listen", "/tmp/j/j.sock", "--idle-exit", "48h"}},
 		{"mcp-listen beyond loopback", []string{"serve", "--mcp-listen", "0.0.0.0:0"}},

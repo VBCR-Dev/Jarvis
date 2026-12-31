@@ -133,9 +133,9 @@ Retain exact role, provider, model, prompt/price revision, sanitized public
 events, request/usage and per-backend ledger outcomes, `discovery.json` /
 `assistance.json` manifests, discovery artifact bytes, and the independent
 replay bundle. Missing credentials, rate refusal, budget exhaustion, or a
-failed stage remains an explicit incomplete qualification. Discovery's artifact
-manifest intentionally reports `not_evaluated`; publishing a proposal cannot
-assert task acceptance.
+failed stage remains an explicit incomplete qualification. Discovery's own
+verification covers its evidence and, without a named contract, only a declared
+success; publishing a proposal does not assert task acceptance.
 
 The existing upstream `manvi probe <provider> --model <model>` checks a single
 tool-call wire exchange. It is useful adapter diagnosis, but is separate from

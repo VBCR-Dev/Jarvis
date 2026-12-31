@@ -132,8 +132,8 @@ func TestIngestQueryFTS5AndLatency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryContext: %v", err)
 	}
-	if elapsed > 20*time.Millisecond {
-		t.Fatalf("QueryContext took %s, want <= 20ms", elapsed)
+	if limit := 20 * time.Millisecond * raceSlowdown; elapsed > limit {
+		t.Fatalf("QueryContext took %s, want <= %s", elapsed, limit)
 	}
 	if len(res.Quirks) == 0 {
 		t.Fatal("expected active quirks from FTS5 query")

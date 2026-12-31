@@ -132,7 +132,7 @@ mkdir -p evidence/discovery/<RUN_ID>
 cp evidence/private/<RUN_ID>/discovered-capability.json evidence/discovery/<RUN_ID>/capability.json
 cp evidence/private/<RUN_ID>/discovery.json evidence/discovery/<RUN_ID>/discovery.json
 cp evidence/private/<RUN_ID>/model-session.json evidence/discovery/<RUN_ID>/model-session.json
-cp evidence/private/<RUN_ID>/desktop-artifacts.json evidence/discovery/<RUN_ID>/desktop-artifacts.json
+cp evidence/private/<RUN_ID>/bundle.json evidence/discovery/<RUN_ID>/bundle.json
 # Also copy masked frames / journal excerpts only after confirming redaction.
 ```
 

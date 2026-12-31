@@ -148,7 +148,7 @@ flowchart TD
 
     subgraph Evidence["Evidence & Independent Verification"]
         OBS["Scoped Masked Observation\n(Redacted PII, masked member inputs)"]
-        JOURNAL["Immutable Journal & Artifacts\n(desktop-artifacts.json, screenshots, Perfetto trace)"]
+        JOURNAL["Immutable Journal & Artifacts\n(events.jsonl, bundle.json, screenshots, Perfetto trace)"]
         DEVC["DevCouncil Evaluator\n(dc-verify independent acceptance contract)"]
         REPORT["Verification Report\n(Cryptographic hash & acceptance gates)"]
         
@@ -419,7 +419,7 @@ Enable `--assisted` or the workbench checkbox for one explicitly requested safe 
 
 Run bundles live in `evidence/private/RUN_ID/`: exact capability and contract bytes, tenant binding, sanitized screenshots and accessibility trees, action/event journal, deterministic trace, Perfetto-compatible trace and the independent verification report. The workbench exports an explicit completed run as a ZIP. Provider-private signed continuation is kept separately under `.local/discovery/`; public journals remove opaque continuation and signatures.
 
-Discovery uses the same durable desktop journal and frame writer as replay. Its `desktop-artifacts.json` hashes the journal and retained frames and explicitly says `not_evaluated`; discovering a proposed capability does not satisfy an independent acceptance contract. An unsuccessful executed discovery step cancels the outer model loop. Run history and program generations keep controls bound to the selected invocation even when discovery advances between microprograms.
+Discovery uses the same recorder as replay and leaves the same `events.jsonl` and `bundle.json`. A capability is published only after the verifier passes that bundle under the held-out lock, but without `--contract` it is asked only for a declared success. That does not show the answer was right: replay the capability against an independent acceptance contract for that. An unsuccessful executed discovery step cancels the outer model loop. Run history and program generations keep controls bound to the selected invocation even when discovery advances between microprograms.
 
 The structured editor edits parameters, targets, ordered steps, references and limits through the canonical compiler. Bounded visual anchors can be cropped from the current trusted masked frame for controls without accessibility semantics. Their templates are immutable inline PNGs; protected search regions, ambiguous matches and changed frame geometry are refused. Every visual click requires fresh approval, and visual matches cannot supply extracted text.
 
