@@ -13,11 +13,13 @@ import (
 // Close kills the broker and then waits for it to be reaped. When the broker is
 // already exiting by itself, Windows refuses that kill with ACCESS_DENIED where
 // a Unix kill succeeds or finds no process, and the client passes the refusal
-// on. Close has returned, so the process is gone and the refusal is not a
-// failure to stop it.
+// on. When the broker has been waited for already, the kill finds a process
+// that Go let go of, which it reports as EINVAL on Windows and as a finished
+// process elsewhere. Close has returned, so the process is gone and neither is
+// a failure to stop it.
 func closeBroker(c *computer.Client) error { return withoutLateKill(c.Close()) }
 
-// withoutLateKill drops a refused TerminateProcess from the error of a process
+// withoutLateKill drops a kill that came too late from the error of a process
 // that has since been waited for, and keeps everything else.
 func withoutLateKill(err error) error {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -30,6 +32,11 @@ func withoutLateKill(err error) error {
 	const errorAccessDenied = syscall.Errno(5) // ERROR_ACCESS_DENIED; elsewhere no call has this name
 	var call *os.SyscallError
 	if errors.As(err, &call) && call.Syscall == "TerminateProcess" && call.Err == errorAccessDenied {
+		return nil
+	}
+	// Only the kill answers with the bare number: a failed pipe close names its
+	// call and its file.
+	if err == error(syscall.EINVAL) {
 		return nil
 	}
 	return err
