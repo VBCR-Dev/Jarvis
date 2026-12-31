@@ -85,20 +85,31 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
 	}
-	providerKind, err := normalizeDiscoveryProvider(req.Provider)
+	planner := a.resolvePlannerConfig(req)
+	providerKind, err := normalizeDiscoveryProvider(planner.Provider)
 	if err != nil {
 		return "", err
 	}
+	planner.Provider = providerKind
 	req.Provider = providerKind
-	if providerKind == DiscoveryProviderGemini {
-		if _, err := a.credentials.Resolve("gemini"); err != nil {
-			return "", errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
+	if providerKind == DiscoveryProviderFixture {
+		if req.Fixture != "" {
+			// An empty fixture path means the embedded transcript, which needs no
+			// admission check. Only an explicitly supplied file is validated here.
+			if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
+				return "", err
+			}
 		}
-	} else if req.Fixture != "" {
-		// An empty fixture path means the embedded transcript, which needs no
-		// admission check. Only an explicitly supplied file is validated here.
-		if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
+	} else {
+		planner, err = planner.normalizeAndValidate()
+		if err != nil {
 			return "", err
+		}
+		if providerRequiresCredential(planner.Provider) {
+			if _, err := resolveBoundCredential(a.credentials, planner.Provider, planner.Endpoint, planner.KeyEnv)(); err != nil {
+				label, envHint := providerCredentialMeta(planner.Provider)
+				return "", fmt.Errorf("%s credential unavailable; enter it locally in the workbench (jarvis.key.set) or set %s for this process", label, envHint)
+			}
 		}
 	}
 	binding, err := a.profile(req.Tenant)
@@ -161,18 +172,25 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 	}()
 	record := a.discoverySink(writer, e)
-	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
-	if err != nil {
-		failure = err
-		return
+	planner := a.resolvePlannerConfig(req)
+	if norm, err := planner.normalizeAndValidate(); err == nil {
+		planner = norm
 	}
-	if summary, ok := refreshDiscoveryBudget(ctx, ledger); ok {
-		e.mu.Lock()
-		if e.view.DiscoveryProgress != nil {
-			e.view.DiscoveryProgress.Budget = summary
-			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+	var ledger *budget.Ledger
+	if planner.Provider != DiscoveryProviderFixture && planner.Provider != ProviderLocal {
+		ledger, err = openBackendLedger(ctx, a.cfg.Root, RolePlanner, planner.Provider, planner.DailyCapUSD)
+		if err != nil {
+			failure = err
+			return
 		}
-		e.mu.Unlock()
+		if summary, ok := refreshDiscoveryBudget(ctx, ledger); ok {
+			e.mu.Lock()
+			if e.view.DiscoveryProgress != nil {
+				e.view.DiscoveryProgress.Budget = summary
+				e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			}
+			e.mu.Unlock()
+		}
 	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
@@ -234,6 +252,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		log, err = session.RestoreSensitiveLog(events, clean)
 		if err != nil {
+			failure = err
+			return
+		}
+		if err = checkCrossProviderResume(log, planner.Provider); err != nil {
 			failure = err
 			return
 		}
@@ -434,13 +456,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
+	provider, fixtureUsed, priceRevision, err := newPlannerLLMProvider(planner, req.Fixture, a.credentials, ledger)
 	if err != nil {
 		failure = err
 		return
 	}
 	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
+	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: planner.Model, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
 	if err != nil {
 		failure = err
 		return
@@ -459,9 +481,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	// A cancelled run must still record what it spent, so the evidence read
 	// keeps the caller's values but not its cancellation; Snapshot bounds the
 	// wait itself.
-	snapshot, err := ledger.Snapshot(context.WithoutCancel(ctx))
-	if err != nil && failure == nil {
-		failure = err
+	var snapshot budget.Snapshot
+	if ledger != nil {
+		snapshot, err = ledger.Snapshot(context.WithoutCancel(ctx))
+		if err != nil && failure == nil {
+			failure = err
+		}
 	}
 	e.mu.Lock()
 	if p := e.view.DiscoveryProgress; p != nil {
@@ -471,12 +496,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		p.ActiveTool = ""
 		p.Usage = discoveryUsageFromLLM(outcome.Usage)
 		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
-		if err == nil {
-			p.Budget = discoveryBudgetSummary(snapshot)
+		if err == nil && ledger != nil {
+			p.Budget = discoveryBudgetSummaryWithCap(snapshot, ledger.Limit())
 		}
 	}
 	e.mu.Unlock()
 	metadata := struct {
+		Role           ModelRole       `json:"role"`
 		Model          string          `json:"model"`
 		PromptRevision string          `json:"prompt_revision"`
 		Provider       string          `json:"provider"`
@@ -489,7 +515,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		Usage          llm.Usage       `json:"usage"`
 		Budget         budget.Snapshot `json:"budget"`
 		PriceRevision  string          `json:"price_revision"`
-	}{DiscoveryModel, DiscoveryPromptRevision, req.Provider, fixtureUsed, discoveryLive(req.Provider), discoveryEvidenceClass(req.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
+	}{RolePlanner, planner.Model, DiscoveryPromptRevision, planner.Provider, fixtureUsed, discoveryLive(planner.Provider), discoveryEvidenceClass(planner.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, priceRevision}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
 		failure = err
 	}
@@ -549,7 +575,59 @@ func refreshDiscoveryBudget(ctx context.Context, ledger *budget.Ledger) (Discove
 	if err != nil {
 		return DiscoveryBudgetSummary{}, false
 	}
-	return discoveryBudgetSummary(snap), true
+	return discoveryBudgetSummaryWithCap(snap, ledger.Limit()), true
+}
+
+func (a *App) resolvePlannerConfig(req DiscoveryRequest) PlannerConfig {
+	p := a.ModelProfile().Planner
+	if strings.TrimSpace(req.Provider) != "" {
+		prov, model := splitProviderModel(req.Provider, "")
+		if prov != p.Provider {
+			p.Provider = prov
+			p.Endpoint = ""
+			p.KeyEnv = ""
+			if model != "" {
+				p.Model = model
+			}
+		} else if model != "" {
+			p.Model = model
+		}
+	}
+	return p
+}
+
+// checkCrossProviderResume fails closed when resuming a saved session under a
+// different provider if the saved history contains non-portable provider
+// reasoning blocks or opaque adapter replay state.
+func checkCrossProviderResume(log *session.Log, targetProvider string) error {
+	if log == nil || targetProvider == "" || targetProvider == DiscoveryProviderFixture {
+		return nil
+	}
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		return fmt.Errorf("resume session: inspect saved history: %w", err)
+	}
+	for i, msg := range msgs {
+		if msg.Role != llm.RoleAssistant || msg.Provenance == nil {
+			continue
+		}
+		fromProvider := strings.ToLower(strings.TrimSpace(msg.Provenance.Provider))
+		if fromProvider == "" || fromProvider == strings.ToLower(strings.TrimSpace(targetProvider)) {
+			continue
+		}
+		hasReasoning := false
+		for _, block := range msg.Content {
+			if block.Kind() == llm.KindReasoning {
+				hasReasoning = true
+				break
+			}
+		}
+		hasReplayState := len(msg.Provenance.ReplayState) > 0
+		if hasReasoning || hasReplayState {
+			return fmt.Errorf("cannot resume session across providers (%s -> %s): message %d contains non-portable provider reasoning or replay state", fromProvider, targetProvider, i)
+		}
+	}
+	return nil
 }
 
 func attachDiscoveryTelemetry(b *bus.Bus, log *session.Log, ledger *budget.Ledger, e *runEntry) error {

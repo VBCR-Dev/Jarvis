@@ -54,7 +54,7 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, probeCheck)
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
-	checks = append(checks, checkGeminiCredential(d))
+	checks = append(checks, checkProfileCredentials(d)...)
 
 	ready := true
 	for _, c := range checks {
@@ -427,6 +427,61 @@ func screenCaptureRemediation(platform string) string {
 	default:
 		return "Grant screen capture permissions for Jarvis and re-run doctor."
 	}
+}
+
+func checkProfileCredentials(d Diagnostic) []DiagnosticCheck {
+	if len(d.ProviderCredentials) == 0 {
+		return []DiagnosticCheck{checkGeminiCredential(d)}
+	}
+	if len(d.ProviderCredentials) == 1 {
+		if _, onlyGemini := d.ProviderCredentials[ProviderGemini]; onlyGemini {
+			return []DiagnosticCheck{checkGeminiCredential(d)}
+		}
+	}
+	providers := make([]string, 0, len(d.ProviderCredentials))
+	for prov := range d.ProviderCredentials {
+		providers = append(providers, prov)
+	}
+	slices.Sort(providers)
+	checks := make([]DiagnosticCheck, 0, len(providers))
+	for _, prov := range providers {
+		if prov == ProviderGemini {
+			checks = append(checks, checkGeminiCredential(d))
+			continue
+		}
+		configured := d.ProviderCredentials[prov]
+		label, envHint := providerCredentialMeta(prov)
+		id := sanitizeLedgerKey(prov) + "_credential"
+		if !providerRequiresCredential(prov) {
+			checks = append(checks, DiagnosticCheck{
+				ID:     id,
+				Label:  label + " credential",
+				Scope:  DiagnosticScopeDiscovery,
+				Status: DiagnosticStatusPass,
+				Detail: fmt.Sprintf("%s does not require a remote API credential.", label),
+			})
+			continue
+		}
+		if configured {
+			checks = append(checks, DiagnosticCheck{
+				ID:     id,
+				Label:  label + " credential",
+				Scope:  DiagnosticScopeDiscovery,
+				Status: DiagnosticStatusPass,
+				Detail: fmt.Sprintf("%s credential is configured for the active model profile.", label),
+			})
+			continue
+		}
+		checks = append(checks, DiagnosticCheck{
+			ID:          id,
+			Label:       label + " credential",
+			Scope:       DiagnosticScopeDiscovery,
+			Status:      DiagnosticStatusWarn,
+			Detail:      fmt.Sprintf("%s credential is not configured.", label),
+			Remediation: fmt.Sprintf("Set %s in the environment or call jarvis.key.set with provider=%q.", envHint, prov),
+		})
+	}
+	return checks
 }
 
 func checkGeminiCredential(d Diagnostic) DiagnosticCheck {

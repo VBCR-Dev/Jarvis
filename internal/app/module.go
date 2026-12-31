@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -212,28 +213,41 @@ func (a *App) Configure(r *serve.Router) error {
 			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
-			Key string `json:"key"`
+			Provider string `json:"provider,omitempty"`
+			Key      string `json:"key"`
 		}) (struct {
-			Configured bool `json:"configured"`
+			Configured bool   `json:"configured"`
+			Provider   string `json:"provider,omitempty"`
 		}, error) {
-			if len(p.Key) < 16 || len(p.Key) > 4096 {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, errors.New("credential length is invalid")
+			type keySetResp struct {
+				Configured bool   `json:"configured"`
+				Provider   string `json:"provider,omitempty"`
+			}
+			explicitProvider := strings.TrimSpace(p.Provider)
+			provider := strings.ToLower(explicitProvider)
+			if provider == "" {
+				provider = ProviderGemini
+			}
+			if !validKeySetProvider(provider) && !slices.Contains(a.ModelProfile().ReferencedProviders(), provider) {
+				return keySetResp{}, fmt.Errorf("unsupported credential provider %q", provider)
+			}
+			if len(p.Key) < 16 || len(p.Key) > 4096 || strings.ContainsAny(p.Key, "\r\n") {
+				return keySetResp{}, errors.New("credential length is invalid")
 			}
 			// NewSecret has no error to return: a key it could not seal
 			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
 			// reports it. Asking here refuses the key now, rather than letting
 			// the next discovery or assist run call it unavailable.
-			a.credentials.Set("gemini", credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve("gemini"); err != nil {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, fmt.Errorf("Gemini credential was not configured: %w", err)
+			a.credentials.Set(provider, credentials.NewSecret(p.Key, "workbench-memory"))
+			if _, err := a.credentials.Resolve(provider); err != nil {
+				label, _ := providerCredentialMeta(provider)
+				return keySetResp{}, fmt.Errorf("%s credential was not configured: %w", label, err)
 			}
-			return struct {
-				Configured bool `json:"configured"`
-			}{true}, nil
+			resp := keySetResp{Configured: true}
+			if explicitProvider != "" {
+				resp.Provider = provider
+			}
+			return resp, nil
 		}),
 		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
 			e, err := a.entry(p.RunID)
