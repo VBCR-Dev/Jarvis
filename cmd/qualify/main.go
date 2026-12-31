@@ -99,11 +99,17 @@ func run() (returnErr error) {
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
 	oracleState := flag.String("oracle-state", "", "independent state file for the attached synthetic bank")
 	timeout := flag.Duration("run-timeout", 60*time.Second, "per-run timeout, 1s..5m, followed by at most8s cleanup")
+	idleWait := flag.Duration("idle-wait", -1, "required continuous desktop idle duration before starting trials (-1=auto: 3s on macOS non-interactive, 0=skip)")
+	idleTimeout := flag.Duration("idle-timeout", 15*time.Second, "maximum time to wait for an idle desktop during the pre-campaign check")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
 	}
 	tenantNames, err := validateOptions(*count, *tenants, *scenario, *pid, *oracleState, *timeout)
+	if err != nil {
+		return err
+	}
+	resolvedIdleWait, err := resolveIdleWait(*idleWait, runtime.GOOS, *interactive)
 	if err != nil {
 		return err
 	}
@@ -118,6 +124,20 @@ func run() (returnErr error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	var readIdle func(context.Context) (time.Duration, error)
+	if runtime.GOOS == "darwin" {
+		readIdle = readDarwinHIDIdleTime
+	} else {
+		readIdle = func(context.Context) (time.Duration, error) { return 0, errIdleProbeUnsupported }
+	}
+	if err := preCampaignIdleCheck(ctx, idleCheckConfig{
+		GOOS:        runtime.GOOS,
+		Interactive: *interactive,
+		IdleWait:    resolvedIdleWait,
+		IdleTimeout: *idleTimeout,
+	}, os.Stderr, readIdle); err != nil {
+		return err
+	}
 	var human approver
 	if *interactive && *scenario != "denial" {
 		human, err = newTerminalApprover(ctx, os.Stdin, os.Stderr)

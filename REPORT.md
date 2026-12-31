@@ -56,10 +56,20 @@ still revalidated before dispatch — while coordinate-addressed input keeps the
 contract. The campaign that followed passed 35/40 with all 40 saved-state checks
 unchanged; its four input refusals are attributed by input category and a fifth run
 stopped on an unsatisfied wait predicate. It does not pass clean stability
-qualification.
+qualification. Subsequent hardening strengthens macOS attach settling (`ATTACH_SETTLE`
+requires two consecutive 200ms stable intervals and foreground readiness after focus),
+adds structured retry diagnostics and stepped wait backoff in Manvi's workflow reducer,
+adds `NSScreenCaptureUsageDescription` and `NSAccessibilityUsageDescription` to
+`desktop/packaging/macos/Info.plist`, integrates `codesign` signing/verification via
+`JARVIS_MACOS_SIGN_IDENTITY` in `cmd/dev` (`bundleMacApp`), and adds a pre-campaign
+idle-desktop check and operator checklist to `cmd/qualify`. Re-running the 40-run
+macOS idle-desktop campaign and packaged `JarvisWorkbench.app` TCC doctor check on a
+macOS host with a configured signing identity remains required to mark those live
+gates verified.
 The Linux refresh is blocked before guest startup by a UTM crash. Earlier 40/40
 campaigns remain valid for their recorded binaries. The stable workbench still
-reports Accessibility and Screen Recording denied under its own application identity.
+reports Accessibility and Screen Recording denied under its own application identity
+until rebuilt with `JARVIS_MACOS_SIGN_IDENTITY` and re-verified on macOS.
 
 Wayland unattended input, arbitrary inaccessible-canvas text extraction, distributed orchestration and extra runtime frameworks are excluded. All six optional features have implemented surfaces; qualification status is tracked in [the requirement matrix](docs/requirements-evidence.md). Live Gemini discovery/save-restore and assisted recovery require a locally supplied credential. Successful creation, false acknowledgment, uncertain post-commit delivery, completed takeover and approved visual clicks still require genuine native qualification. macOS has a bounded HID-counter guard, but hardware-versus-injected classification is unqualified; continuous monitoring and Windows/X11 external-input listeners are not implemented. Packaging does not complete those acceptance gates. Fixtures and semantic UI tests do not replace these checks.
 

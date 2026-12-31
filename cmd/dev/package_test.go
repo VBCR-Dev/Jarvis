@@ -652,6 +652,91 @@ func TestBundleMacAppStampsReleaseVersion(t *testing.T) {
 			t.Error("Info.plist missing CFBundleShortVersionString accepted when version set")
 		}
 	})
+
+	t.Run("Info.plist declares screen capture and accessibility usage strings", func(t *testing.T) {
+		text := string(plistTemplate)
+		for _, key := range []string{"NSScreenCaptureUsageDescription", "NSAccessibilityUsageDescription"} {
+			if !strings.Contains(text, "<key>"+key+"</key><string>") {
+				t.Errorf("Info.plist missing %s:\n%s", key, text)
+			}
+		}
+	})
+
+	t.Run("signs and verifies bundle when JARVIS_MACOS_SIGN_IDENTITY is set", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		var calls [][]string
+		var warn bytes.Buffer
+		env := map[string]string{"JARVIS_MACOS_SIGN_IDENTITY": "Developer ID Application: Test (TEAMID)"}
+		err := bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, &warn, func(args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warn.Len() != 0 {
+			t.Fatalf("unexpected warning for signed build: %s", warn.String())
+		}
+		appDir := filepath.Join(root, "build", "JarvisWorkbench.app")
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 codesign calls (sign + verify), got %d: %v", len(calls), calls)
+		}
+		wantSign := []string{"--force", "--deep", "--sign", "Developer ID Application: Test (TEAMID)", appDir}
+		wantVerify := []string{"--verify", "--deep", "--strict", appDir}
+		if strings.Join(calls[0], "\x00") != strings.Join(wantSign, "\x00") {
+			t.Fatalf("sign args = %v, want %v", calls[0], wantSign)
+		}
+		if strings.Join(calls[1], "\x00") != strings.Join(wantVerify, "\x00") {
+			t.Fatalf("verify args = %v, want %v", calls[1], wantVerify)
+		}
+	})
+
+	t.Run("warns when unsigned and fails when JARVIS_MACOS_SIGN_REQUIRED is set", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		var warn bytes.Buffer
+		called := false
+		err := bundleMacAppWithSigner(root, "", func(string) string { return "" }, &warn, func(...string) error {
+			called = true
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if called {
+			t.Fatal("codesign invoked without signing identity")
+		}
+		if !strings.Contains(warn.String(), "JARVIS_MACOS_SIGN_IDENTITY") || !strings.Contains(warn.String(), "TCC") {
+			t.Fatalf("expected clear unsigned warning, got %q", warn.String())
+		}
+
+		env := map[string]string{"JARVIS_MACOS_SIGN_REQUIRED": "1"}
+		err = bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, &warn, func(...string) error {
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected error when JARVIS_MACOS_SIGN_REQUIRED=1 without identity")
+		}
+	})
+
+	t.Run("propagates codesign failure", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		env := map[string]string{"JARVIS_MACOS_SIGN_IDENTITY": "Jarvis Dev Signing"}
+		err := bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, io.Discard, func(...string) error {
+			return errors.New("codesign failed")
+		})
+		if err == nil {
+			t.Fatal("codesign failure ignored")
+		}
+	})
 }
 
 func TestWriteBuildVerificationRecordsPinsAndFileDigests(t *testing.T) {

@@ -314,12 +314,39 @@ func bundleSources(ctx context.Context, manvi, dc, gusset, bundles string) error
 }
 
 func bundleMacApp(root, version string) error {
+	return bundleMacAppWithSigner(root, version, os.Getenv, os.Stderr, runCodesign)
+}
+
+func runCodesign(args ...string) error {
+	cmd := exec.Command("codesign", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("codesign %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		return fmt.Errorf("codesign %s: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func bundleMacAppWithSigner(root, version string, getenv func(string) string, warn io.Writer, codesign func(args ...string) error) error {
 	if version != "" {
 		if err := validateReleaseVersion(version); err != nil {
 			return err
 		}
 	}
-	contents := filepath.Join(root, "build", "JarvisWorkbench.app", "Contents")
+	appDir := filepath.Join(root, "build", "JarvisWorkbench.app")
+	contents := filepath.Join(appDir, "Contents")
 	if err := os.MkdirAll(filepath.Join(contents, "MacOS"), 0755); err != nil {
 		return err
 	}
@@ -337,7 +364,26 @@ func bundleMacApp(root, version string) error {
 		}
 		plist = plistShortVersionPattern.ReplaceAll(plist, []byte("${1}"+shortVersion+"${3}"))
 	}
-	return os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644)
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644); err != nil {
+		return err
+	}
+	identity := strings.TrimSpace(getenv("JARVIS_MACOS_SIGN_IDENTITY"))
+	if identity == "" {
+		if isTruthyEnv(getenv("JARVIS_MACOS_SIGN_REQUIRED")) {
+			return errors.New("JARVIS_MACOS_SIGN_IDENTITY must be set when JARVIS_MACOS_SIGN_REQUIRED is enabled")
+		}
+		if warn != nil {
+			fmt.Fprintln(warn, "warning: JARVIS_MACOS_SIGN_IDENTITY is unset; build/JarvisWorkbench.app is unsigned and macOS Accessibility/Screen Recording TCC grants will not persist across rebuilds")
+		}
+		return nil
+	}
+	if identity == "-" && warn != nil {
+		fmt.Fprintln(warn, "warning: signing build/JarvisWorkbench.app with ad-hoc identity '-'; configure a stable keychain identity in JARVIS_MACOS_SIGN_IDENTITY so macOS TCC grants persist across rebuilds")
+	}
+	if err := codesign("--force", "--deep", "--sign", identity, appDir); err != nil {
+		return err
+	}
+	return codesign("--verify", "--deep", "--strict", appDir)
 }
 
 type packageFile struct {
@@ -495,6 +541,14 @@ func packageBuild(root, version string) (err error) {
 			if err := add(filepath.Join(root, rel), rel); err != nil {
 				return err
 			}
+		}
+		codeResources := filepath.Join("build", "JarvisWorkbench.app", "Contents", "_CodeSignature", "CodeResources")
+		if _, err := os.Lstat(filepath.Join(root, codeResources)); err == nil {
+			if err := add(filepath.Join(root, codeResources), codeResources); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	w, err := z.Create("artifact-manifest.json")
