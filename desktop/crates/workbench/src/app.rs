@@ -8509,6 +8509,10 @@ mod tests {
             json!({"job_id":"job-cancel-1","status":"pending"}),
         )
         .unwrap();
+        // The periodic poll is due after 600 ms, which a loaded machine can
+        // spend before the click; it would then be the first request read.
+        app.jobs.get_mut("job-cancel-1").unwrap().next_poll =
+            Instant::now() + Duration::from_secs(600);
         let mut harness = harness(app);
         harness
             .get_by_role_and_label(Role::Button, "Cancel")
