@@ -226,6 +226,198 @@ func TestPreCommitPartialStagingChecksIndexBlobsNotWorkingTree(t *testing.T) {
 	}
 }
 
+func TestPreCommitActionlintChecksOutActionsTreeFromIndex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell tools require unix")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo := initPreCommitTestRepo(t)
+	bin := t.TempDir()
+	symlinkRealTool(t, bin, "git")
+	writeFakeTool(t, bin, "gitleaks", "#!/bin/sh\nexit 0\n")
+	// Fake actionlint requires the local composite action to exist in its
+	// working directory and rejects any indexed action containing INVALID_ACTION.
+	writeFakeTool(t, bin, "actionlint", `#!/bin/sh
+if [ ! -d ".git" ]; then
+  printf 'missing .git project root marker\n' >&2
+  exit 1
+fi
+action=".github/actions/setup-build-env/action.yml"
+if [ ! -f "$action" ]; then
+  printf 'missing local action: %s\n' "$action" >&2
+  exit 1
+fi
+if [ ! -f ".github/actionlint.yaml" ]; then
+  printf 'missing actionlint config\n' >&2
+  exit 1
+fi
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    *INVALID_ACTION*)
+      printf '%s:1:1: invalid action marker\n' "$action" >&2
+      exit 1
+      ;;
+  esac
+done < "$action"
+exit 0
+`)
+	t.Setenv("PATH", bin)
+
+	const (
+		wfPath     = ".github/workflows/ci.yml"
+		actionPath = ".github/actions/setup-build-env/action.yml"
+		cfgPath    = ".github/actionlint.yaml"
+		goodAction = "name: Setup\nruns:\n  using: composite\n"
+		badAction  = "name: Setup\n# INVALID_ACTION\n"
+	)
+
+	writeFixture(t, repo, wfPath, []byte("name: ci\n"))
+	writeFixture(t, repo, actionPath, []byte(goodAction))
+	writeFixture(t, repo, cfgPath, []byte("self-hosted-runner:\n  labels: []\n"))
+	if _, err := git(ctx, repo, "add", wfPath, actionPath, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, repo, "commit", "-m", "add workflow and action"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage only the workflow while the local action is committed and unstaged:
+	// actionlint must still see .github/actions/ and .github/actionlint.yaml.
+	writeFixture(t, repo, wfPath, []byte("name: ci-updated\n"))
+	if _, err := git(ctx, repo, "add", wfPath); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := runPreCommit(ctx, repo, &out); err != nil {
+		t.Fatalf("staged workflow with committed local action failed: %v\n%s", err, out.String())
+	}
+
+	// Stage an invalid action blob while fixing the working-tree copy (partial
+	// staging): pre-commit must read the index blob and fail.
+	writeFixture(t, repo, actionPath, []byte(badAction))
+	if _, err := git(ctx, repo, "add", actionPath); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, repo, actionPath, []byte(goodAction))
+
+	out.Reset()
+	err := runPreCommit(ctx, repo, &out)
+	if err == nil || !strings.Contains(err.Error(), "pre-commit [actionlint]") {
+		t.Fatalf("invalid staged action blob with clean working tree: err = %v, want actionlint failure\n%s", err, out.String())
+	}
+
+	// Verify neither working tree nor index was mutated.
+	gotWork, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(actionPath)))
+	if err != nil || string(gotWork) != goodAction {
+		t.Fatalf("working tree action mutated: got %q, err %v", gotWork, err)
+	}
+	gotStaged, err := gitStdout(ctx, repo, "show", ":"+actionPath)
+	if err != nil || string(gotStaged) != badAction {
+		t.Fatalf("staged action blob mutated: got %q, err %v", gotStaged, err)
+	}
+
+	// Stage the valid action blob and corrupt the working tree: pre-commit MUST pass.
+	if _, err := git(ctx, repo, "add", actionPath); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, repo, actionPath, []byte(badAction))
+
+	out.Reset()
+	if err := runPreCommit(ctx, repo, &out); err != nil {
+		t.Fatalf("valid staged action blob with dirty working tree failed: %v\n%s", err, out.String())
+	}
+}
+
+func TestPreCommitStagedLocalActionTriggersActionlintOnIndexedWorkflows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell tools require unix")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo := initPreCommitTestRepo(t)
+	bin := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "actionlint-args.txt")
+	symlinkRealTool(t, bin, "git")
+	writeFakeTool(t, bin, "gitleaks", "#!/bin/sh\nexit 0\n")
+	writeFakeTool(t, bin, "actionlint", `#!/bin/sh
+printf '%s\n' "$@" > "`+argsLog+`"
+if [ ! -f ".github/actions/setup-build-env/action.yml" ]; then
+  printf 'action deleted\n' >&2
+  exit 1
+fi
+exit 0
+`)
+	t.Setenv("PATH", bin)
+
+	writeFixture(t, repo, ".github/workflows/ci.yml", []byte("name: ci\n"))
+	writeFixture(t, repo, ".github/workflows/release.yaml", []byte("name: release\n"))
+	writeFixture(t, repo, ".github/actions/setup-build-env/action.yml", []byte("name: Setup\n"))
+	if _, err := git(ctx, repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := git(ctx, repo, "commit", "-m", "add workflows and action"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage ONLY a local action edit (no workflow files staged).
+	writeFixture(t, repo, ".github/actions/setup-build-env/action.yml", []byte("name: Setup v2\n"))
+	if _, err := git(ctx, repo, "add", ".github/actions/setup-build-env/action.yml"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runPreCommit(ctx, repo, &out); err != nil {
+		t.Fatalf("pre-commit with staged local action failed: %v\n%s", err, out.String())
+	}
+	gotArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("actionlint was not invoked for staged local action: %v", err)
+	}
+	wantArgs := ".github/workflows/ci.yml\n.github/workflows/release.yaml\n"
+	if string(gotArgs) != wantArgs {
+		t.Fatalf("actionlint args = %q, want %q", string(gotArgs), wantArgs)
+	}
+
+	// Staging a deletion of the local action must also trigger actionlint and
+	// exclude the deleted file from the checked-out tree.
+	if _, err := git(ctx, repo, "rm", "-f", ".github/actions/setup-build-env/action.yml"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = runPreCommit(ctx, repo, &out)
+	if err == nil || !strings.Contains(err.Error(), "pre-commit [actionlint]") {
+		t.Fatalf("staged deletion of local action: err = %v, want actionlint failure\n%s", err, out.String())
+	}
+}
+
+func TestPreCommitStagedLocalActionWithNoWorkflowsReturnsCleanly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell tools require unix")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo := initPreCommitTestRepo(t)
+	bin := t.TempDir()
+	symlinkRealTool(t, bin, "git")
+	writeFakeTool(t, bin, "gitleaks", "#!/bin/sh\nexit 0\n")
+	writeFakeTool(t, bin, "actionlint", "#!/bin/sh\nprintf 'actionlint should not run with zero workflows\\n' >&2\nexit 1\n")
+	t.Setenv("PATH", bin)
+
+	writeFixture(t, repo, ".github/actions/setup-build-env/action.yml", []byte("name: Setup\n"))
+	if _, err := git(ctx, repo, "add", ".github/actions/setup-build-env/action.yml"); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runPreCommit(ctx, repo, &out); err != nil {
+		t.Fatalf("pre-commit with staged local action and zero workflows failed: %v\n%s", err, out.String())
+	}
+}
+
 func TestPreCommitMissingToolsFailClosedWithInstructions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake shell tools require unix")
