@@ -120,13 +120,9 @@ func TestAgentSinksNeverJournalAHumanActor(t *testing.T) {
 		recorder := testRecorder(t)
 		e := &runEntry{}
 		replay := a.replaySink(recorder, e)
-		dir := t.TempDir()
-		journal, err := openDesktopJournal(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d := &runEntry{view: RunView{EvidenceDir: dir}}
-		discovery := a.discoverySink(&discoveryWriter{journal: journal}, d)
+		discoveryRecorder := testRecorder(t)
+		d := &runEntry{view: RunView{EvidenceDir: discoveryRecorder.dir}}
+		discovery := a.discoverySink(discoveryRecorder, d)
 		for _, r := range records {
 			if err := replay(r); err != nil {
 				t.Fatal(err)
@@ -135,8 +131,7 @@ func TestAgentSinksNeverJournalAHumanActor(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		journal.file.Close()
-		for name, text := range map[string]string{"replay": journalActors(t, recorder.dir), "discovery": journalActors(t, dir)} {
+		for name, text := range map[string]string{"replay": journalActors(t, recorder.dir), "discovery": journalActors(t, discoveryRecorder.dir)} {
 			human := strings.Contains(text, `"actor":"human"`)
 			if operator == OperatorAgent && (human || strings.Count(text, `"actor":"agent"`) != 3) {
 				t.Errorf("%s journal under agent operator:\n%s", name, text)

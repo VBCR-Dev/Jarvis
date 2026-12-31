@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -44,6 +44,7 @@ type DiscoveryRequest struct {
 	ResumeSession string                    `json:"resume_session,omitempty"`
 	Provider      string                    `json:"provider,omitempty"`
 	Fixture       string                    `json:"fixture,omitempty"`
+	ContractPath  string                    `json:"contract_path,omitempty"`
 	TimeoutMS     int64                     `json:"timeout_ms,omitempty"`
 }
 
@@ -108,6 +109,11 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if _, err = sensitiveInputs(binding.Profile, req.Inputs); err != nil {
 		return "", err
 	}
+	if req.ContractPath != "" {
+		if _, err = a.loadDiscoveryContract(req.ContractPath); err != nil {
+			return "", err
+		}
+	}
 	ctx, e, inputs, err := a.admitRun(runAdmission{
 		phase:   "discovering",
 		timeout: timeout,
@@ -141,26 +147,48 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			finishDiscoveryView(&e.view, failure)
 		})
 	}()
-	if err := os.MkdirAll(e.view.EvidenceDir, 0700); err != nil {
-		failure = err
-		return
-	}
-	if err := writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
-		failure = err
-		return
-	}
-	journal, err := openDesktopJournal(e.view.EvidenceDir)
+	contract, err := a.loadDiscoveryContract(req.ContractPath)
 	if err != nil {
 		failure = err
 		return
 	}
-	writer := &discoveryWriter{journal: journal}
+	initial, err := discoveryInitialProgram(BankApplication)
+	if err != nil {
+		failure = err
+		return
+	}
+	recorder, err := NewRecorder(e.view.EvidenceDir, initial, contract, computer.Session{RunID: e.view.RunID}, "")
+	if err != nil {
+		failure = err
+		return
+	}
+	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
+		recorder.file.Close()
+		failure = err
+		return
+	}
+	published := false
+	var lastResult computer.RunResult
+	var publishedResult *computer.RunResult
 	defer func() {
-		if err := writer.finish(e.view.RunID); err != nil {
+		finalResult := lastResult
+		if published && failure == nil && publishedResult != nil {
+			finalResult = *publishedResult
+		} else {
+			if failure != nil {
+				finalResult.Error = failure.Error()
+			} else if !published {
+				finalResult.Error = "discovery ended without a compiled capability"
+			}
+			if finalResult.State.Phase == "" || finalResult.State.Phase == workflow.Completed || finalResult.State.Phase == workflow.Concluded {
+				finalResult.State.Phase = workflow.Failed
+			}
+		}
+		if err := recorder.Finish(finalResult, nil); err != nil {
 			failure = errors.Join(failure, err)
 		}
 	}()
-	record := a.discoverySink(writer, e)
+	record := a.discoverySink(recorder, e)
 	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
 	if err != nil {
 		failure = err
@@ -176,6 +204,18 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
+		failure = err
+		return
+	}
+	if binding.Profile.Application != BankApplication {
+		if appInitial, initErr := discoveryInitialProgram(binding.Profile.Application); initErr == nil {
+			if err = recorder.SetProgram(appInitial, true); err != nil {
+				failure = err
+				return
+			}
+		}
+	}
+	if err = attachDiscoveryBinding(e.view.EvidenceDir, recorder, binding); err != nil {
 		failure = err
 		return
 	}
@@ -201,9 +241,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}
 	defer bs.close(&failure, nil)
 	client, s := bs.client, bs.session
+	recorder.SetSession(s)
 	e.mu.Lock()
 	e.session = s
+	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: recorder.bundle.CapabilitySHA256, RunID: s.RunID, SessionID: s.ID, Epoch: s.Epoch}
 	e.mu.Unlock()
+	unattended := a.cfg.Operator == OperatorAgent
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
@@ -248,7 +291,6 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	registry.SetScrubber(clean)
 	targets := map[string]workflow.Selector{}
 	steps := []workflow.Step{}
-	published := false
 	actions := 0
 	capture := func(ctx context.Context) (computer.Observation, error) {
 		var last error
@@ -329,7 +371,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		if args.Kind != "conclude" {
 			target = fmt.Sprintf("target_%02d", actions)
 		}
-		step, err := discoveryStepFromArgs(fmt.Sprintf("step_%02d", actions), target, args, req.Inputs)
+		step, err := discoveryStepFromArgs(fmt.Sprintf("step_%02d", actions), target, args, ladder, binding.Profile, binding.Policy, req.Inputs)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
@@ -337,10 +379,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			steps = append(steps, step)
 			return tools.Result{Text: "recorded conclude " + args.Outcome}
 		}
+		if (step.Kind == "set_value" || step.Kind == "type_text") && !policyAllowsEditableLadder(binding.Policy, ladder) {
+			return tools.Result{Text: "binding permits value entry only in reviewed editable fields", IsError: true}
+		}
 		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}}
 		currentSteps := []workflow.Step{step}
-		if args.Kind != "extract" && args.Kind != "wait" && args.Kind != "branch" {
-			currentSteps = append(currentSteps, workflow.Step{ID: "checkpoint", Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
+		if args.Kind != "extract" && args.Kind != "assert" && args.Kind != "wait" && args.Kind != "branch" {
+			currentSteps = append(currentSteps, workflow.Step{ID: fmt.Sprintf("checkpoint_%02d", actions), Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
 		}
 		capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(actions), Application: binding.Profile.Application, Description: "Scoped discovery activity", Parameters: params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
 		raw, err := json.Marshal(capability)
@@ -349,6 +394,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		program, err := workflow.Compile(raw)
 		if err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}
+		}
+		if err = validateProgram(program, binding.Profile, binding.Policy, unattended); err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}
+		}
+		if err = recorder.SetProgram(program, false); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
 		run, err := computer.StartRun(ctx, computer.RunOptions{Program: program, Inputs: req.Inputs, Desktop: client, Session: s, Privacy: privacy, OnRecord: record})
@@ -362,6 +413,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		e.view.Capability = capability
 		e.mu.Unlock()
 		result, err := run.Wait(context.Background())
+		lastResult = result
 		e.mu.Lock()
 		e.view.State = result.State
 		e.session.Epoch = result.State.Epoch
@@ -374,9 +426,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 				session:  s,
 				privacy:  privacy,
 				state:    result.State,
-				actionID: writer.lastActionID(),
+				actionID: recorder.lastActionID(),
 				onRecord: record,
-				persist:  writer.reconciliation,
+				persist:  recorder.RecordReconciliation,
 				entry:    e,
 				failFast: false,
 			}); recErr != nil {
@@ -397,7 +449,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(_ context.Context, call tools.Call) tools.Result {
+	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(ctx context.Context, call tools.Call) tools.Result {
 		var args discoveryPublishArgs
 		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -414,6 +466,21 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
+		if err = validateProgram(p, binding.Profile, binding.Policy, unattended); err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}
+		}
+		pubResult := discoveryPublishResult(p, s, lastResult)
+		report, expected, err := verifyDiscoveryBundle(ctx, a.cfg.Verifier, recorder, e.view.EvidenceDir, contract, p, s, pubResult)
+		e.mu.Lock()
+		e.expected = expected
+		if report.SchemaVersion != 0 || report.Verdict != "" || report.RunID != "" || len(report.Issues) > 0 || len(report.Criteria) > 0 || report.OK {
+			r := report
+			e.view.Report = &r
+		}
+		e.mu.Unlock()
+		if err != nil {
+			return tools.Result{Text: err.Error(), IsError: true}
+		}
 		entry, err := a.Catalog().Put(p)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -422,6 +489,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
 		published = true
+		publishedResult = &pubResult
 		e.mu.Lock()
 		e.view.Capability = capability
 		e.mu.Unlock()

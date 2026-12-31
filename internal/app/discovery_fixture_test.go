@@ -49,6 +49,16 @@ func TestDiscoveryFixtureProviderLoadsWithoutGeminiKey(t *testing.T) {
 }
 
 func TestAssemblePublishedCapabilityDeclaresSchemaContract(t *testing.T) {
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	member, err := discoveryTargetSelector(discoveryStepArgs{
 		Kind: "set_value", Name: "Member ID", Parameter: "member_id",
 		Rationale: "Labeled member identifier field on the lookup form", Stability: "semantic",
@@ -75,15 +85,15 @@ func TestAssemblePublishedCapabilityDeclaresSchemaContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
-	stepMember, err := discoveryStepFromArgs("member", "member", discoveryStepArgs{Kind: "set_value", Name: "Member ID", Parameter: "member_id", Rationale: "x", Stability: "semantic"}, inputs)
+	stepMember, err := discoveryStepFromArgs("member", "member", discoveryStepArgs{Kind: "set_value", Name: "Member ID", Parameter: "member_id", Rationale: "x", Stability: "semantic"}, member, binding.Profile, binding.Policy, inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stepSearch, err := discoveryStepFromArgs("search", "search", discoveryStepArgs{Kind: "press", Name: "Search", Rationale: "x", Stability: "semantic"}, inputs)
+	stepSearch, err := discoveryStepFromArgs("search", "search", discoveryStepArgs{Kind: "press", Name: "Search", Rationale: "x", Stability: "semantic"}, search, binding.Profile, binding.Policy, inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stepBalance, err := discoveryStepFromArgs("balance", "balance", discoveryStepArgs{Kind: "extract", Name: "Balance", Output: "balance", OutputType: "money", Rationale: "x", Stability: "semantic"}, inputs)
+	stepBalance, err := discoveryStepFromArgs("balance", "balance", discoveryStepArgs{Kind: "extract", Name: "Balance", Output: "balance", OutputType: "money", Rationale: "x", Stability: "semantic"}, balance, binding.Profile, binding.Policy, inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,6 +164,16 @@ func TestDiscoveryFixtureTranscriptDrivesPublishAssembly(t *testing.T) {
 		t.Fatalf("provider name = %q", inner.Name())
 	}
 
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	b := bus.New()
 	log := session.NewLog()
 	registry := tools.NewRegistry(b)
@@ -182,7 +202,7 @@ func TestDiscoveryFixtureTranscriptDrivesPublishAssembly(t *testing.T) {
 		}
 		id := fmt.Sprintf("step_%02d", len(steps)+1)
 		target := fmt.Sprintf("target_%02d", len(steps)+1)
-		step, err := discoveryStepFromArgs(id, target, args, inputs)
+		step, err := discoveryStepFromArgs(id, target, args, ladder, binding.Profile, binding.Policy, inputs)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
@@ -317,9 +337,25 @@ func TestDefaultDiscoveryFixtureNeedsNoSourceTree(t *testing.T) {
 }
 
 func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *testing.T) {
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
 	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
+	stepFor := func(id, target string, args discoveryStepArgs) (workflow.Step, error) {
+		ladder, err := discoveryTargetSelector(args)
+		if err != nil {
+			return workflow.Step{}, err
+		}
+		return discoveryStepFromArgs(id, target, args, ladder, binding.Profile, binding.Policy, inputs)
+	}
 
-	primaryConfirm, err := discoveryStepFromArgs("confirm", "confirm", discoveryStepArgs{
+	primaryConfirm, err := stepFor("confirm", "confirm", discoveryStepArgs{
 		Kind:      "press",
 		Rationale: "Confirm subaccount creation",
 		Stability: "semantic",
@@ -327,7 +363,7 @@ func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *tes
 			{Role: "button", Name: "Confirm creation"},
 			{Identifier: "confirm.button"},
 		},
-	}, inputs)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +371,7 @@ func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *tes
 		t.Fatalf("primary strategies Confirm creation effect = %q, want %q", primaryConfirm.Effect, "change")
 	}
 
-	secondaryConfirm, err := discoveryStepFromArgs("confirm_secondary", "confirm", discoveryStepArgs{
+	secondaryConfirm, err := stepFor("confirm_secondary", "confirm", discoveryStepArgs{
 		Kind:      "press",
 		Rationale: "Confirm subaccount creation with identifier first",
 		Stability: "identifier",
@@ -343,7 +379,7 @@ func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *tes
 			{Identifier: "confirm.button"},
 			{Role: "button", Name: "Confirm creation"},
 		},
-	}, inputs)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,14 +387,14 @@ func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *tes
 		t.Fatalf("secondary strategies Confirm creation effect = %q, want %q", secondaryConfirm.Effect, "change")
 	}
 
-	readStep, err := discoveryStepFromArgs("review", "review", discoveryStepArgs{
+	readStep, err := stepFor("review", "review", discoveryStepArgs{
 		Kind:      "press",
 		Rationale: "Review draft",
 		Stability: "semantic",
 		Strategies: []workflow.Selector{
 			{Role: "button", Name: "Review"},
 		},
-	}, inputs)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,17 +402,211 @@ func TestDiscoveryStepFromArgsClassifiesStrategiesConfirmCreationAsChange(t *tes
 		t.Fatalf("non-confirm strategies effect = %q, want %q", readStep.Effect, "read")
 	}
 
-	concludeStep, err := discoveryStepFromArgs("done", "", discoveryStepArgs{
+	concludeStep, err := stepFor("done", "", discoveryStepArgs{
 		Kind:    "conclude",
 		Outcome: "success",
 		Strategies: []workflow.Selector{
 			{Role: "button", Name: "Confirm creation"},
 		},
-	}, inputs)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if concludeStep.Effect != "" {
 		t.Fatalf("conclude step effect = %q, want empty", concludeStep.Effect)
+	}
+}
+
+func TestDiscoveryStepFromArgsDerivesEffectFromPolicy(t *testing.T) {
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
+
+	// 1. Strategy-only selector (no args.Name) outside read_only_targets must derive Effect "change".
+	stratOnlyArgs := discoveryStepArgs{
+		Kind:       "press",
+		Rationale:  "Click confirmation button by identifier",
+		Stability:  "identifier",
+		Strategies: []workflow.Selector{{Identifier: "confirm.creation.btn"}},
+	}
+	stratOnlyLadder, err := discoveryTargetSelector(stratOnlyArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := discoveryStepFromArgs("s1", "t1", stratOnlyArgs, stratOnlyLadder, binding.Profile, binding.Policy, inputs)
+	if err != nil {
+		t.Fatalf("strategy-only step failed: %v", err)
+	}
+	if step.Effect != "change" {
+		t.Fatalf("strategy-only selector effect = %q, want %q", step.Effect, "change")
+	}
+
+	// 2. Non-read-only button with arbitrary name (not "Confirm creation") must derive Effect "change".
+	wireArgs := discoveryStepArgs{
+		Kind:      "press",
+		Name:      "Submit Wire Transfer",
+		Rationale: "Submit wire transfer",
+		Stability: "semantic",
+	}
+	wireLadder, err := discoveryTargetSelector(wireArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireStep, err := discoveryStepFromArgs("s2", "t2", wireArgs, wireLadder, binding.Profile, binding.Policy, inputs)
+	if err != nil {
+		t.Fatalf("wire button step failed: %v", err)
+	}
+	if wireStep.Effect != "change" {
+		t.Fatalf("non-allowlisted button effect = %q, want %q", wireStep.Effect, "change")
+	}
+
+	// 3. Mixed ladder where primary is read-only ("Search") but fallback rung is outside read_only_targets must derive Effect "change".
+	mixedArgs := discoveryStepArgs{
+		Kind:      "press",
+		Rationale: "Search with fallback identifier",
+		Stability: "semantic",
+		Strategies: []workflow.Selector{
+			{Role: "button", Name: "Search"},
+			{Identifier: "unknown.fallback"},
+		},
+	}
+	mixedLadder, err := discoveryTargetSelector(mixedArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedStep, err := discoveryStepFromArgs("s3", "t3", mixedArgs, mixedLadder, binding.Profile, binding.Policy, inputs)
+	if err != nil {
+		t.Fatalf("mixed ladder step failed: %v", err)
+	}
+	if mixedStep.Effect != "change" {
+		t.Fatalf("mixed ladder effect = %q, want %q", mixedStep.Effect, "change")
+	}
+
+	// 4. Read-only target in policy & profile stays Effect "read".
+	searchArgs := discoveryStepArgs{Kind: "press", Name: "Search", Rationale: "Lookup member", Stability: "semantic"}
+	searchLadder, err := discoveryTargetSelector(searchArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchStep, err := discoveryStepFromArgs("s4", "t4", searchArgs, searchLadder, binding.Profile, binding.Policy, inputs)
+	if err != nil {
+		t.Fatalf("read-only search step failed: %v", err)
+	}
+	if searchStep.Effect != "read" {
+		t.Fatalf("allowlisted search effect = %q, want %q", searchStep.Effect, "read")
+	}
+
+	// 5. Extract/assert/wait/branch stay "read" and conclude stays "".
+	for _, kind := range []string{"extract", "assert", "wait", "branch"} {
+		args := discoveryStepArgs{Kind: kind, Name: "Balance", Rationale: "Read balance", Stability: "semantic"}
+		ladder, err := discoveryTargetSelector(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := discoveryStepFromArgs("sr", "tr", args, ladder, binding.Profile, binding.Policy, inputs)
+		if err != nil {
+			t.Fatalf("%s failed: %v", kind, err)
+		}
+		if got.Effect != "read" {
+			t.Fatalf("%s effect = %q, want read", kind, got.Effect)
+		}
+	}
+	concludeStep, err := discoveryStepFromArgs("sc", "", discoveryStepArgs{Kind: "conclude", Outcome: "success"}, workflow.Selector{}, binding.Profile, binding.Policy, inputs)
+	if err != nil {
+		t.Fatalf("conclude failed: %v", err)
+	}
+	if concludeStep.Effect != "" {
+		t.Fatalf("conclude effect = %q, want empty", concludeStep.Effect)
+	}
+
+	// 6. Reject derived "change" effect if policy.PermittedEffects only allows "read".
+	readOnlyPolicy := binding.Policy
+	readOnlyPolicy.PermittedEffects = []string{"read"}
+	if _, err := discoveryStepFromArgs("s5", "t5", stratOnlyArgs, stratOnlyLadder, binding.Profile, readOnlyPolicy, inputs); err == nil || !strings.Contains(err.Error(), "outside reviewed policy") {
+		t.Fatalf("read-only policy accepted change step: %v", err)
+	}
+}
+
+func TestDiscoveryDesktopStepValidationRejectsDisallowedAndUnattendedSteps(t *testing.T) {
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
+	params := []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}}
+
+	validateDesktopStep := func(args discoveryStepArgs, unattended bool) error {
+		ladder, err := discoveryTargetSelector(args)
+		if err != nil {
+			return err
+		}
+		step, err := discoveryStepFromArgs("step_01", "target_01", args, ladder, binding.Profile, binding.Policy, inputs)
+		if err != nil {
+			return err
+		}
+		if (step.Kind == "set_value" || step.Kind == "type_text") && !policyAllowsEditableLadder(binding.Policy, ladder) {
+			return fmt.Errorf("binding permits value entry only in reviewed editable fields")
+		}
+		cap := workflow.Capability{
+			SchemaVersion: 1,
+			ID:            "discovery_step",
+			Revision:      "1",
+			Application:   binding.Profile.Application,
+			Description:   "Scoped discovery activity",
+			Parameters:    params,
+			Targets:       map[string]workflow.Selector{"target_01": discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}},
+			Steps: []workflow.Step{
+				step,
+				{ID: "checkpoint_01", Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"},
+			},
+			Limits: workflow.DefaultLimits(),
+		}
+		raw, err := json.Marshal(cap)
+		if err != nil {
+			return err
+		}
+		program, err := workflow.Compile(raw)
+		if err != nil {
+			return err
+		}
+		return validateProgram(program, binding.Profile, binding.Policy, unattended)
+	}
+
+	// Unattended agent run must reject strategy-only mutating press step.
+	mutating := discoveryStepArgs{
+		Kind:       "press",
+		Rationale:  "Confirm action",
+		Stability:  "identifier",
+		Strategies: []workflow.Selector{{Identifier: "confirm.btn"}},
+	}
+	if err := validateDesktopStep(mutating, true); err == nil || !strings.Contains(err.Error(), "unattended_change=true") {
+		t.Fatalf("unattended mutating desktop_step err = %v", err)
+	}
+	// Interactive human run allows the same change step so Manvi can pause in AwaitingApproval.
+	if err := validateDesktopStep(mutating, false); err != nil {
+		t.Fatalf("interactive mutating desktop_step unexpectedly failed: %v", err)
+	}
+	// Value entry into a non-editable field is rejected for both interactive and unattended runs.
+	badEdit := discoveryStepArgs{
+		Kind:      "set_value",
+		Name:      "Balance",
+		Parameter: "member_id",
+		Rationale: "Attempt to overwrite balance",
+		Stability: "semantic",
+	}
+	if err := validateDesktopStep(badEdit, false); err == nil || !strings.Contains(err.Error(), "reviewed editable fields") {
+		t.Fatalf("non-editable desktop_step err = %v", err)
 	}
 }

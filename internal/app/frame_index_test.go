@@ -91,9 +91,9 @@ func TestFrameLookupIndexedReplay(t *testing.T) {
 
 func TestFrameLookupIndexedDiscovery(t *testing.T) {
 	const totalFrames = 200
-	dir := t.TempDir()
-	journal := openTestJournal(t, dir)
-	journal.sync = func(*os.File) error { return nil }
+	rec := testRecorder(t)
+	rec.sync = func(*os.File) error { return nil }
+	dir := rec.dir
 
 	a, err := New(context.Background(), Config{Root: t.TempDir()})
 	if err != nil {
@@ -101,20 +101,20 @@ func TestFrameLookupIndexedDiscovery(t *testing.T) {
 	}
 	defer a.Close()
 
-	w := &discoveryWriter{journal: journal}
 	e := &runEntry{view: RunView{RunID: "discovery", EvidenceDir: dir}}
 	a.runs["discovery"] = e
+	sink := a.discoverySink(rec, e)
 
 	for i := range totalFrames {
 		obsID := fmt.Sprintf("disc-%04d", i)
 		png := []byte(fmt.Sprintf("disc-png-%04d", i))
-		rec := computer.Record{
+		record := computer.Record{
 			Kind:        "observation",
 			Stage:       "discovery_capture",
 			Epoch:       1,
 			Observation: testFrameObservation(obsID, fmt.Sprintf("Disc %d", i), png),
 		}
-		if err := w.record(e, rec); err != nil {
+		if err := sink(record); err != nil {
 			t.Fatalf("discovery record %d: %v", i, err)
 		}
 	}
@@ -214,9 +214,9 @@ func TestFrameLookupColdRunFallbackPopulatesIndex(t *testing.T) {
 
 func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 	t.Run("live_write", func(t *testing.T) {
-		dir := t.TempDir()
-		journal := openTestJournal(t, dir)
-		journal.sync = func(*os.File) error { return nil }
+		rec := testRecorder(t)
+		rec.sync = func(*os.File) error { return nil }
+		dir := rec.dir
 
 		a, err := New(context.Background(), Config{Root: t.TempDir()})
 		if err != nil {
@@ -224,14 +224,14 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		}
 		defer a.Close()
 
-		w := &discoveryWriter{journal: journal}
 		e := &runEntry{view: RunView{RunID: "dup-live", EvidenceDir: dir}}
 		a.runs["dup-live"] = e
+		sink := a.discoverySink(rec, e)
 
-		if err := w.record(e, computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "first", []byte("png-1"))}); err != nil {
+		if err := sink(computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "first", []byte("png-1"))}); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.record(e, computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "second", []byte("png-2"))}); err != nil {
+		if err := sink(computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "second", []byte("png-2"))}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -578,18 +578,17 @@ func TestFrameLookupFrameWrittenAfterScanIsFound(t *testing.T) {
 	})
 
 	t.Run("discovery_writer", func(t *testing.T) {
-		dir := t.TempDir()
-		journal := openTestJournal(t, dir)
-		journal.sync = func(*os.File) error { return nil }
+		recorder := testRecorder(t)
+		recorder.sync = func(*os.File) error { return nil }
 		a, err := New(context.Background(), Config{Root: t.TempDir()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer a.Close()
-		w := &discoveryWriter{journal: journal}
-		e := &runEntry{view: RunView{RunID: "disc-late", EvidenceDir: dir}}
+		e := &runEntry{view: RunView{RunID: "disc-late", EvidenceDir: recorder.dir}}
 		a.runs["disc-late"] = e
-		scanThenWrite(t, a, "disc-late", e, func(i int) error { return w.record(e, rec(i)) })
+		sink := a.discoverySink(recorder, e)
+		scanThenWrite(t, a, "disc-late", e, func(i int) error { return sink(rec(i)) })
 	})
 }
 

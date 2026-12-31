@@ -75,8 +75,6 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 }
 
 // discoverySink is the record sink of a discovery run.
-func (a *App) discoverySink(writer *discoveryWriter, e *runEntry) func(computer.Record) error {
-	return func(record computer.Record) error {
-		return writer.record(e, attributeRecord(record, a.cfg.Operator))
-	}
+func (a *App) discoverySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
+	return a.replaySink(recorder, e)
 }

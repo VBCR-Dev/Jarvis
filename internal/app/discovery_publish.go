@@ -57,11 +57,8 @@ func discoverySystemPrompt(revision string) string {
 }
 
 func discoveryRole(kind, name string) string {
-	if kind == "set_value" || kind == "extract" || kind == "wait" || kind == "branch" {
+	if kind == "set_value" || kind == "type_text" || kind == "extract" || kind == "assert" || kind == "wait" || kind == "branch" {
 		return "text_field"
-	}
-	if name == "Confirm creation" {
-		return "button"
 	}
 	return "button"
 }
@@ -101,27 +98,22 @@ func discoveryMicroTarget(ladder workflow.Selector) workflow.Selector {
 	return ladder.Primary()
 }
 
-func discoveryArgsConfirmCreation(args discoveryStepArgs) bool {
-	if args.Name == "Confirm creation" {
-		return true
-	}
-	for _, rung := range args.Strategies {
-		if rung.Name == "Confirm creation" {
-			return true
-		}
-	}
-	return false
-}
-
-func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map[string]workflow.Value) (workflow.Step, error) {
-	step := workflow.Step{ID: id, Kind: args.Kind, Target: target, Effect: "read", Next: args.Next, Otherwise: args.Otherwise, Outcome: args.Outcome, Predicate: args.Predicate}
-	if discoveryArgsConfirmCreation(args) {
-		step.Effect = "change"
-	}
+func discoveryStepFromArgs(id, target string, args discoveryStepArgs, ladder workflow.Selector, profile Profile, policy PolicyDocument, inputs map[string]workflow.Value) (workflow.Step, error) {
+	step := workflow.Step{ID: id, Kind: args.Kind, Target: target, Next: args.Next, Otherwise: args.Otherwise, Outcome: args.Outcome, Predicate: args.Predicate}
 	switch args.Kind {
-	case "press", "set_value", "extract", "wait", "branch":
+	case "extract", "assert", "wait", "branch":
 		if target == "" {
 			return workflow.Step{}, errors.New("step needs a target")
+		}
+		step.Effect = "read"
+	case "press", "click", "scroll", "set_value", "type_text":
+		if target == "" {
+			return workflow.Step{}, errors.New("step needs a target")
+		}
+		if policyAllowsReadOnlyLadder(policy, ladder) && profileAllowsReadLadder(profile, ladder) {
+			step.Effect = "read"
+		} else {
+			step.Effect = "change"
 		}
 	case "conclude":
 		step.Target = ""
@@ -132,7 +124,13 @@ func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map
 	default:
 		return workflow.Step{}, fmt.Errorf("unsupported step kind %q", args.Kind)
 	}
-	if args.Kind == "set_value" {
+	if !policy.AllowsStepKind(step.Kind) {
+		return workflow.Step{}, fmt.Errorf("step %s uses kind %q outside reviewed policy", id, step.Kind)
+	}
+	if step.Kind != "conclude" && !policy.AllowsEffect(step.Effect) {
+		return workflow.Step{}, fmt.Errorf("step %s uses effect %q outside reviewed policy", id, step.Effect)
+	}
+	if args.Kind == "set_value" || args.Kind == "type_text" {
 		if _, ok := inputs[args.Parameter]; !ok {
 			return workflow.Step{}, errors.New("unknown parameter reference")
 		}

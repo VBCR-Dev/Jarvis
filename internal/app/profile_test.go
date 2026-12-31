@@ -60,7 +60,7 @@ func TestBothProfilesBindCanonicalCapability(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = validateBankProgram(program, binding.Profile, binding.Policy); err != nil {
+		if err = validateProgram(program, binding.Profile, binding.Policy, false); err != nil {
 			t.Fatal(err)
 		}
 	}
