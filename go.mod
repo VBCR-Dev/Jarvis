@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261229030355-14a8fe710f90
-	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261230085124-dea33f8f4f30
+	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261231104032-ed7db3a08167
 	github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
