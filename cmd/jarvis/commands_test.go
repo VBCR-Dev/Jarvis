@@ -12,9 +12,9 @@ import (
 
 func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
-		"doctor", "discover", "budget", "compile", "replay", "drift", "browser-check",
+		"doctor", "discover", "budget", "compile", "replay", "run", "drift", "browser-check",
 		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
-		"serve", "gusset-check", "ops", "call", "logs",
+		"serve", "gusset-check", "ops", "call", "logs", "voice",
 	}
 	if len(commandRegistry) != len(allCommands) {
 		t.Fatalf("commandRegistry has %d commands, want %d", len(commandRegistry), len(allCommands))
@@ -47,6 +47,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
 		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "assist-provider", "assist-model", "assist-base-url", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"run":             {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "approvers", "threshold", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"browser-check":   {"root", "application", "url", "chrome"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},
@@ -61,6 +62,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"ops":             {"root", "timeout", "yolo"},
 		"call":            {"root", "timeout", "yolo", "params"},
 		"logs":            {"path", "tail", "json"},
+		"voice":           {"root", "mode", "live-endpoint", "live-model", "resume-handle", "stt-url", "stt-model", "stt-worker", "audio-in", "sample-rate", "timeout"},
 	}
 
 	for _, spec := range commandRegistry {

@@ -170,6 +170,7 @@ func TestAssistWithKeylessLocalOllamaProvider(t *testing.T) {
 
 	a, e, fake, _ := newAssistTestApp(t, false, []computer.Node{
 		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
 	})
 	fake.obs.Screenshot.Base64 = base64.StdEncoding.EncodeToString([]byte("fakepng"))
 
@@ -209,7 +210,7 @@ func TestAssistWithKeylessLocalOllamaProvider(t *testing.T) {
 
 func TestAssistOptionsReplaceTheWholeDecider(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
-	a, e, _, _ := newAssistTestApp(t, true, []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}})
+	a, e, _, _ := newAssistTestApp(t, true, []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}, {ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true}})
 	if err := a.SetModelProfile(ModelProfile{Decider: DeciderConfig{
 		Backends: []DeciderBackendConfig{
 			{Name: "first", Provider: "gemini", DailyCapUSD: 2, KeyEnv: "MY_GEMINI_KEY"},

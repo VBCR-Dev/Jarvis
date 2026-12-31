@@ -7,8 +7,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
-// RequireApprovedForUnattended refuses draft/revoked/missing catalog entries
-// when replay runs with --unattended.
+// RequireApprovedForUnattended lets a capability run without a person only when
+// its catalog entry is approved, and approved by a person. A good replay record
+// is no substitute: the runs that earn it need no approval, so an agent could
+// collect it for a draft it registered itself.
 func (a *App) RequireApprovedForUnattended(capabilityPath string) error {
 	p, err := a.Compile(capabilityPath)
 	if err != nil {

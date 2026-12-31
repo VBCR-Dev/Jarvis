@@ -43,7 +43,8 @@ func TestAssistProviderPassesLiveBudgetMetering(t *testing.T) {
 }
 
 func TestAssistanceArtifactRecordsProviderModelAndPriceRevision(t *testing.T) {
-	nodes := []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}}
+	// One eligible button is pressed without a model, so offer two.
+	nodes := []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}, {ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true}}
 	a, e, _, _ := newAssistTestApp(t, true, nodes)
 
 	a.assistProvider = func() llm.Provider {

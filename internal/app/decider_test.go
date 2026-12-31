@@ -400,6 +400,7 @@ func TestAssistShadowIsolationAndEvidence(t *testing.T) {
 func TestAssistSlowShadowDoesNotBlockPrimaryDeadline(t *testing.T) {
 	nodes := []computer.Node{
 		{ID: "n1", Role: "button", Name: "Back", Enabled: true},
+		{ID: "n2", Role: "button", Name: "Dismiss", Enabled: true},
 	}
 	a, _, run, _ := newAssistTestApp(t, true, nodes)
 

@@ -257,14 +257,14 @@ func (c PlannerConfig) normalizeAndValidate() (PlannerConfig, error) {
 	if err != nil {
 		return PlannerConfig{}, err
 	}
-	if provider == ProviderFixture {
+	if llmrouter.IsFixture(provider) {
 		if strings.TrimSpace(c.Model) == "" {
 			c.Model = model
 		}
 		if c.Model == "" {
 			c.Model = DiscoveryModel
 		}
-		return PlannerConfig{Provider: ProviderFixture, Model: c.Model}, nil
+		return PlannerConfig{Provider: provider, Model: c.Model}, nil
 	}
 	t, err := c.target().Normalize()
 	if err != nil {
@@ -427,7 +427,7 @@ func (b DeciderBackendConfig) normalizeJev() (llmrouter.Target, error) {
 			provider = ProviderOpenAICompat
 		}
 	}
-	if provider == ProviderFixture || provider == ProviderBedrock {
+	if llmrouter.IsFixture(provider) || provider == ProviderBedrock {
 		return llmrouter.Target{}, fmt.Errorf("provider %q has no decisions API", provider)
 	}
 	// Normalize as a generic endpoint: that applies the URL, key and rate rules
@@ -495,7 +495,7 @@ func (p ModelProfile) ReferencedProviders() []string {
 	set := map[string]bool{}
 	add := func(provider string) {
 		provider = strings.ToLower(strings.TrimSpace(provider))
-		if provider != "" && provider != ProviderFixture {
+		if provider != "" && !llmrouter.IsFixture(provider) {
 			set[provider] = true
 		}
 	}

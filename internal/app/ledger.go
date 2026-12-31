@@ -9,9 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
+	"github.com/bharathvbcr/Jarvis/internal/voice"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // Price table names recorded in the evidence; llmrouter owns the tables.
@@ -24,8 +28,155 @@ const (
 // campaignLedgerPrices are the default model's rates.
 var campaignLedgerPrices = llmrouter.GeminiPrices
 
+// Conservative Gemini Live multimodal token rates in nano-USD per token.
+const (
+	campaignLiveAudioInputRate  int64 = 3000  // $3.00 / 1M audio input tokens
+	campaignLiveAudioOutputRate int64 = 12000 // $12.00 / 1M audio output tokens
+	campaignLiveVideoInputRate  int64 = 3000  // $3.00 / 1M video/frame input tokens
+)
+
+// LiveMediaUsage holds per-modality token counts from a Gemini Live session
+// turn for campaign budget metering.
+type LiveMediaUsage struct {
+	TextInputTokens   int `json:"text_input_tokens,omitempty"`
+	TextOutputTokens  int `json:"text_output_tokens,omitempty"`
+	AudioInputTokens  int `json:"audio_input_tokens,omitempty"`
+	AudioOutputTokens int `json:"audio_output_tokens,omitempty"`
+	VideoInputTokens  int `json:"video_input_tokens,omitempty"`
+}
+
+// ComputeLiveMediaChargeNanoUSD computes the conservative nano-USD charge for
+// live text, audio, and video tokens.
+func ComputeLiveMediaChargeNanoUSD(u LiveMediaUsage) (int64, error) {
+	if u.TextInputTokens < 0 || u.TextOutputTokens < 0 ||
+		u.AudioInputTokens < 0 || u.AudioOutputTokens < 0 ||
+		u.VideoInputTokens < 0 {
+		return 0, errors.New("live media token counts must be non-negative")
+	}
+	charge := int64(u.TextInputTokens)*campaignLedgerPrices.Input +
+		int64(u.TextOutputTokens)*campaignLedgerPrices.Output +
+		int64(u.AudioInputTokens)*campaignLiveAudioInputRate +
+		int64(u.AudioOutputTokens)*campaignLiveAudioOutputRate +
+		int64(u.VideoInputTokens)*campaignLiveVideoInputRate
+	return charge, nil
+}
+
+// liveMediaUsage maps a server usage report onto priced modalities. Tokens the
+// report counts but does not attribute to a modality are charged at the audio
+// rate, the dearest one, so a partial breakdown cannot under-state a charge.
+// Each report is charged as an increment; if the server's counts turn out to be
+// cumulative within a session, that over-states and never under-states.
+func liveMediaUsage(u voice.LiveUsage) LiveMediaUsage {
+	out := LiveMediaUsage{
+		TextInputTokens:   u.TextInputTokens,
+		TextOutputTokens:  u.TextOutputTokens,
+		AudioInputTokens:  u.AudioInputTokens,
+		AudioOutputTokens: u.AudioOutputTokens,
+		VideoInputTokens:  u.VideoInputTokens,
+	}
+	in := out.TextInputTokens + out.AudioInputTokens + out.VideoInputTokens
+	out.AudioInputTokens += max(0, u.PromptTokens-in)
+	produced := out.TextOutputTokens + out.AudioOutputTokens
+	out.AudioOutputTokens += max(0, u.ResponseTokens-produced)
+	// The total also counts reasoning, which neither side above includes.
+	out.AudioOutputTokens += max(0, u.TotalTokens-max(u.PromptTokens, in)-max(u.ResponseTokens, produced))
+	return out
+}
+
+// liveHoldNanoUSD is reserved before a live session connects and again after
+// each charge. A live session reports what it used only afterwards, so the hold
+// is what keeps the campaign cap enforced while tokens are still unreported.
+const liveHoldNanoUSD int64 = 100_000_000
+
+// liveMeter charges one Gemini Live session to the campaign ledger. It always
+// carries one open reservation; when the ledger refuses the next one, charge
+// returns the error and the session has to stop.
+type liveMeter struct {
+	ledger *budget.Ledger
+	model  string
+
+	mu         sync.Mutex
+	id         uint64
+	held       bool
+	unreported bool // something billable happened since the last report
+}
+
+func newLiveMeter(ctx context.Context, ledger *budget.Ledger, model string) (*liveMeter, error) {
+	if ledger == nil {
+		return nil, errors.New("campaign ledger is required")
+	}
+	m := &liveMeter{ledger: ledger, model: model}
+	return m, m.hold(ctx)
+}
+
+func (m *liveMeter) hold(ctx context.Context) error {
+	id, err := m.ledger.Reserve(ctx, budget.ReserveRequest{Provider: "gemini", Model: m.model, AmountNanoUSD: liveHoldNanoUSD})
+	if err != nil {
+		return fmt.Errorf("reserve live voice budget: %w", err)
+	}
+	m.id, m.held = id, true
+	return nil
+}
+
+// touch records that the session sent or received something not yet reported.
+func (m *liveMeter) touch() {
+	m.mu.Lock()
+	m.unreported = true
+	m.mu.Unlock()
+}
+
+// charge settles u against the open hold, then opens the next hold. The charge
+// it returns was recorded even when err reports that the next hold was refused.
+func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error) {
+	charge, err := ComputeLiveMediaChargeNanoUSD(u)
+	if err != nil {
+		return 0, err
+	}
+	if charge == 0 {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.held {
+		if err := m.hold(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if err := m.ledger.TransportResult(ctx, m.id, transport.AttemptResult{State: transport.AttemptAccepted, Status: 101}, false); err != nil {
+		return 0, err
+	}
+	m.held = false
+	if _, err := m.ledger.Settle(ctx, budget.SettleRequest{
+		AttemptID: m.id, Provider: "gemini", Model: m.model, ChargeNanoUSD: charge,
+		Usage: llm.Usage{
+			InputTokens:  u.TextInputTokens + u.AudioInputTokens + u.VideoInputTokens,
+			OutputTokens: u.TextOutputTokens + u.AudioOutputTokens,
+		},
+	}); err != nil {
+		return 0, err
+	}
+	m.unreported = false
+	return charge, m.hold(ctx)
+}
+
+// close resolves the last hold: released when everything was reported, kept as
+// spent when the session ended with usage the server never reported.
+func (m *liveMeter) close(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.held {
+		return nil
+	}
+	m.held = false
+	state := transport.AttemptNotSent
+	if m.unreported {
+		state = transport.AttemptUnknown
+	}
+	return m.ledger.TransportResult(ctx, m.id, transport.AttemptResult{State: state}, false)
+}
+
 // campaignLedgerSoftCap bounds everything Jarvis has ever spent on models, for
-// both roles and every provider together.
+// both roles, every provider and live voice together.
 const campaignLedgerSoftCap = 25_000_000_000
 
 const (

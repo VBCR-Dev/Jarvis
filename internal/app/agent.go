@@ -137,6 +137,13 @@ var agentOps = map[string]opPolicy{
 	"jarvis.job.cancel":        {class: OpProcessScoped},
 	"jarvis.discovery.start":   {class: OpProcessScoped},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
+	"jarvis.task.run":          {class: OpProcessScoped},
+	"jarvis.task.get":          {class: OpProcessScoped},
+	"jarvis.task.cancel":       {class: OpProcessScoped},
+	"jarvis.voice.start":       {class: OpHumanOnly, live: true},
+	"jarvis.voice.stop":        {class: OpProcessScoped},
+	"jarvis.voice.status":      {class: OpProcessScoped},
+	"jarvis.voice.transcribe":  {class: OpHumanOnly, live: true},
 }
 
 // safeControls are the jarvis.run.control kinds that can only stop or

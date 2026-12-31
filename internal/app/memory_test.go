@@ -269,6 +269,7 @@ func TestMemoryPersistsAcrossHostRestartBeyond512Runs(t *testing.T) {
 
 func TestMemoryPromptInjectionInAssistAndDiscovery(t *testing.T) {
 	nodes := []computer.Node{
+		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
 		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
 	}
 	a, entry, _, _ := newAssistTestApp(t, true, nodes)

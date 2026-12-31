@@ -217,6 +217,26 @@ func sensitiveInputs(profile Profile, inputs map[string]workflow.Value) ([]workf
 	return out, nil
 }
 
+// validateTaskInputs checks the inputs of a task before a capability is chosen.
+// A name the profile does not declare is allowed here, because a distilled
+// capability can declare parameters of its own; the matched capability then has
+// to accept it, and until then its value counts as sensitive.
+func validateTaskInputs(profile Profile, inputs map[string]workflow.Value) error {
+	declared := map[string]workflow.Parameter{}
+	for _, p := range profile.Parameters {
+		declared[p.Name] = p
+	}
+	for name, value := range inputs {
+		if err := value.Validate(); err != nil {
+			return err
+		}
+		if p, ok := declared[name]; ok && value.Type != p.Type {
+			return fmt.Errorf("parameter %s has type %s", name, value.Type)
+		}
+	}
+	return nil
+}
+
 func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {
 	if err := ctx.Err(); err != nil {
 		return err

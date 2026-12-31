@@ -188,6 +188,28 @@ type browserCheckFlags struct {
 	chrome      string
 }
 
+type taskRunFlags struct {
+	rootFlags
+	hostBinaryFlags
+	targetFlags
+	runWatchFlags
+	task          string
+	inputs        string
+	contract      string
+	capabilityID  string
+	fault         string
+	variant       string
+	assisted      bool
+	unattended    bool
+	provider      string
+	model         string
+	baseURL       string
+	fixture       string
+	approvalToken string
+	approvers     string
+	threshold     float64
+}
+
 type driftFlags struct {
 	rootFlags
 	hostBinaryFlags
@@ -269,6 +291,20 @@ type logsFlags struct {
 	asJSON   bool
 }
 
+type voiceFlags struct {
+	rootFlags
+	mode         string
+	liveEndpoint string
+	liveModel    string
+	resumeHandle string
+	sttURL       string
+	sttModel     string
+	sttWorker    string
+	audioIn      string
+	sampleRate   int
+	timeout      time.Duration
+}
+
 const logsNotes = `Directory: JARVIS_LOG_DIR (absolute), else ~/Library/Logs/Jarvis on macOS,
 %LOCALAPPDATA%\Jarvis\logs on Windows, else $XDG_STATE_HOME/jarvis/logs or
 ~/.local/state/jarvis/logs. JARVIS_FILE_LOG=0 turns the log off;
@@ -305,10 +341,10 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "", "discovery planner provider, optionally provider:model: gemini, anthropic, bedrock, openai, xai, openrouter, openaicompat, local, ollama, lmstudio, vllm, or fixture (recorded transcript; evidence labelled not live). Default: .local/model-profile.json, else gemini")
+			fs.StringVar(&o.provider, "provider", "", "discovery planner provider, optionally provider:model: gemini, anthropic, bedrock, openai, xai, openrouter, openaicompat, local, ollama, lmstudio, vllm, fixture (recorded transcript) or stream-fixture (recorded line commands). Fixture evidence is labelled not live. Default: .local/model-profile.json, else gemini")
 			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
 			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http (e.g. http://127.0.0.1:11434/v1)")
-			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
+			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved discovery journal for continuation (same-provider required when replay/reasoning blocks exist)")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
@@ -368,6 +404,37 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runReplay,
+	},
+	{
+		name:    "run",
+		tokens:  []string{"run"},
+		group:   groupWorkflow,
+		summary: "Run a task by replaying a matching capability, or discover it if none matches",
+		usage:   "jarvis run [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &taskRunFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			addTargetFlags(fs, &o.targetFlags)
+			fs.StringVar(&o.task, "task", "", "task intent description to route and execute")
+			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract (known for the bundled bank scenarios; required for any other capability)")
+			fs.StringVar(&o.capabilityID, "capability-id", "", "exact capability ID confirmation (required for mutating capabilities)")
+			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
+			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.BoolVar(&o.unattended, "unattended", false, "run only a revision approved for unattended use, and never discover")
+			fs.StringVar(&o.provider, "provider", "", "discovery planner provider when nothing matches, as for jarvis discover")
+			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
+			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http")
+			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
+			fs.StringVar(&o.approvalToken, "approval-token", "", "path to signed human promotion approval token JSON for mutating capabilities")
+			fs.StringVar(&o.approvers, "approvers", "", "path to trusted approvers JSON (defaults to .local/approvers.json)")
+			fs.Float64Var(&o.threshold, "threshold", 0.55, "minimum semantic similarity threshold (0..1]")
+			addRunWatchFlags(fs, &o.runWatchFlags)
+			return o
+		},
+		run: runTask,
 	},
 	{
 		name:    "drift",
@@ -586,6 +653,29 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runLogs,
+	},
+	{
+		name:    "voice",
+		tokens:  []string{"voice"},
+		group:   groupWorkflow,
+		summary: "Transcribe audio with a local STT server, or stream it to Gemini Live (opt-in)",
+		usage:   "jarvis voice [--mode stt|live] [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &voiceFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams the audio to Gemini; prints transcripts, plays nothing)")
+			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live WebSocket URL: Google's Live host over wss, or a literal loopback address")
+			fs.StringVar(&o.liveModel, "live-model", "", "Gemini Live model name")
+			fs.StringVar(&o.resumeHandle, "resume-handle", "", "Gemini Live session resumption handle")
+			fs.StringVar(&o.sttURL, "stt-url", "", "keyless loopback OpenAI-compatible STT URL (127.0.0.1 or ::1 only)")
+			fs.StringVar(&o.sttModel, "stt-model", "whisper-1", "STT model name for loopback server")
+			fs.StringVar(&o.sttWorker, "stt-worker", "", "external local speech worker executable (length-prefixed framing)")
+			fs.StringVar(&o.audioIn, "audio-in", "", "mono PCM16LE audio file path or - for stdin")
+			fs.IntVar(&o.sampleRate, "sample-rate", 16000, "input PCM16LE sample rate in Hz")
+			fs.DurationVar(&o.timeout, "timeout", 60*time.Second, "overall timeout; a live session ends after this long")
+			return o
+		},
+		run: runVoice,
 	},
 }
 

@@ -31,7 +31,16 @@ var safeRecoveryTargets = []string{"Back", "Dismiss"}
 // AssistanceEvidence is the structured manifest written to assistance.json
 // for every assisted recovery attempt, recording role, provider, model, price
 // revision, primary decision, optional shadow reading, and sanitized session events.
+//
+// ModelCalls is zero for the fast path, which presses the only eligible button
+// without asking anyone.
 type AssistanceEvidence struct {
+	FastPath        bool     `json:"fast_path"`
+	FastPathTarget  string   `json:"fast_path_target,omitempty"`
+	ModelCalls      int      `json:"model_calls"`
+	EligibleTargets []string `json:"eligible_targets"`
+	Error           string   `json:"error,omitempty"`
+
 	Role          ModelRole            `json:"role"`
 	Backend       string               `json:"backend,omitempty"`
 	Provider      string               `json:"provider,omitempty"`
@@ -76,26 +85,27 @@ func eligibleSafeRecoveryTargets(observation *computer.Observation) []string {
 }
 
 func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *computer.Observation, hasLive bool, deciderConfigured bool, missingReason string) AssistanceReadiness {
+	return computeAssistanceReadinessFrom(e.assisted, e.view.Finished, e.assistanceRunning, e.assistanceUsed, state, observation, hasLive, deciderConfigured, missingReason)
+}
+
+func computeAssistanceReadinessFrom(assisted, finished, running, used bool, state workflow.State, observation *computer.Observation, hasLive bool, deciderConfigured bool, missingReason string) AssistanceReadiness {
 	r := AssistanceReadiness{
-		Running:         e.assistanceRunning,
-		Used:            e.assistanceUsed,
+		Running:         running,
+		Used:            used,
 		EligibleTargets: []string{},
 		BlockingReasons: []string{},
 	}
-	if !e.assisted {
+	if !assisted {
 		r.BlockingReasons = append(r.BlockingReasons, "assisted mode was not enabled for this invocation")
 	}
-	if e.view.Finished || !hasLive || state.Phase != workflow.Paused {
+	if finished || !hasLive || state.Phase != workflow.Paused {
 		r.BlockingReasons = append(r.BlockingReasons, "assistance requires a paused live run")
 	}
-	if e.assistanceUsed {
+	if used {
 		r.BlockingReasons = append(r.BlockingReasons, "one assisted attempt per run is permitted")
 	}
-	if e.assistanceRunning {
+	if running {
 		r.BlockingReasons = append(r.BlockingReasons, "assisted recovery is already running")
-	}
-	if !deciderConfigured {
-		r.BlockingReasons = append(r.BlockingReasons, missingReason)
 	}
 	freshObservation := observation != nil && observation.Complete && observation.Epoch == state.Epoch
 	if !freshObservation {
@@ -105,6 +115,10 @@ func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *
 		if len(r.EligibleTargets) == 0 {
 			r.BlockingReasons = append(r.BlockingReasons, "no unique enabled Back or Dismiss button is observed")
 		}
+	}
+	// One eligible button needs no choice, so no decider either.
+	if len(r.EligibleTargets) != 1 && !deciderConfigured {
+		r.BlockingReasons = append(r.BlockingReasons, missingReason)
 	}
 	r.Eligible = len(r.BlockingReasons) == 0
 	return r
@@ -142,21 +156,29 @@ func (a *App) deciderFor(opts AssistOptions) (DeciderConfig, error) {
 	if target, err = target.Normalize(); err != nil {
 		return DeciderConfig{}, fmt.Errorf("assisted recovery: %w", err)
 	}
+	chosen, err := replaceDeciderTarget(base, target)
+	if err != nil {
+		return DeciderConfig{}, err
+	}
+	return DeciderConfig{DeciderBackendConfig: chosen, TimeoutMS: cfg.TimeoutMS}, nil
+}
+
+// replaceDeciderTarget points a configured chat backend at another normalized
+// target. A new host gets its own name, so it also gets its own daily ledger and
+// is not barred by a key another host rejected.
+func replaceDeciderTarget(base DeciderBackendConfig, target llmrouter.Target) (DeciderBackendConfig, error) {
 	chosen := base.withTarget(target)
 	chosen.Kind = DeciderKindLLM
-	if target.Provider != base.Provider || strings.TrimSpace(opts.BaseURL) != "" {
+	if target.Provider != base.Provider || target.Endpoint != base.Endpoint {
 		chosen.Name = target.Provider
-		if u, err := llmrouter.ParseEndpoint(opts.BaseURL); err == nil {
+		if u, err := llmrouter.ParseEndpoint(target.Endpoint); err == nil {
 			chosen.Name += "@" + u.Host
 		}
 	}
 	if llmrouter.PriceOf(target).ZeroCost {
 		chosen.DailyCapUSD = 0 // the profile's cap was for the model this replaces
 	}
-	if chosen, err = chosen.normalizeAndValidate("assist"); err != nil {
-		return DeciderConfig{}, err
-	}
-	return DeciderConfig{DeciderBackendConfig: chosen, TimeoutMS: cfg.TimeoutMS}, nil
+	return chosen.normalizeAndValidate("decider")
 }
 
 // deciderReady reports whether at least one backend of the decider these options
@@ -358,15 +380,78 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		failure = errors.New("no unique enabled Back or Dismiss button is observed")
 		return
 	}
+	scrubber := credentials.NewScrubber()
+	scrubber.WatchAll(a.credentials)
+	clean = func(s string) string { return redactWatched(scrubber.Clean(s), privacy.Watched) }
+	evidence := AssistanceEvidence{Role: RoleDecider, EligibleTargets: eligible}
+	defer func() {
+		if evidenceDir == "" {
+			return
+		}
+		evidence.Admitted = admitted
+		if failure != nil {
+			evidence.Error = clean(failure.Error())
+		}
+		if err := writeJSON(filepath.Join(evidenceDir, "assistance.json"), evidence); err != nil && failure == nil {
+			failure = err
+		}
+	}()
+	// Rule 7: only App.assist admits and dispatches computer.Control, and only
+	// for a name observed as eligible.
+	admit := func(name string) error {
+		if !validateDeciderOption(eligible, name) {
+			return errors.New("safe recovery target is missing or ambiguous")
+		}
+		matches := []computer.Node{}
+		for _, n := range observation.Nodes {
+			if n.Role == "button" && n.Name == name && n.Enabled {
+				matches = append(matches, n)
+			}
+		}
+		if len(matches) != 1 {
+			return errors.New("safe recovery target is missing or ambiguous")
+		}
+		e.mu.Lock()
+		canceled := ctx.Err() != nil || childCtx.Err() != nil
+		alreadyUsed := e.assistanceUsed || admitted
+		e.mu.Unlock()
+		if canceled {
+			return errors.New("assisted recovery was canceled")
+		}
+		if alreadyUsed {
+			return errors.New("one recovery action already admitted")
+		}
+		current := run.Snapshot()
+		if current.Epoch != state.Epoch || current.Phase != workflow.Paused {
+			return errors.New("control epoch or phase changed")
+		}
+		actionID := state.RunID + ":assisted"
+		action := computer.Action{ActionID: actionID, ObservationID: observation.ID, TargetID: matches[0].ID, Kind: "press", Effect: "read"}
+		if err := run.Send(ctx, computer.Control{Kind: "assisted_action", Epoch: state.Epoch, ActionID: actionID, ObservationID: observation.ID, Action: action}); err != nil {
+			return err
+		}
+		e.mu.Lock()
+		admitted = true
+		admittedTarget = name
+		e.assistanceUsed = true
+		e.mu.Unlock()
+		return nil
+	}
+	// With one eligible button there is nothing to decide, so no model is asked.
+	// Manvi still validates the recovery and revalidates the screen before the
+	// press.
+	if len(eligible) == 1 {
+		evidence.FastPath, evidence.FastPathTarget = true, eligible[0]
+		failure = admit(eligible[0])
+		return
+	}
+
 	imageBytes, err := base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
 	if err != nil {
 		failure = err
 		return
 	}
 
-	scrubber := credentials.NewScrubber()
-	scrubber.WatchAll(a.credentials)
-	clean = func(s string) string { return redactWatched(scrubber.Clean(s), privacy.Watched) }
 	router, err := a.buildAssistRouter(ctx, decider, scrubber)
 	if err != nil {
 		failure = err
@@ -401,69 +486,41 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		failure = err
 	}
 
-	// Rule 7: Only App.assist admits and dispatches computer.Control, strictly
-	// from the primary chain's allowlisted choice. Shadow readings never act.
-	if failure == nil && answer.Primary.Reading == DeciderAnswered && validateDeciderOption(eligible, answer.Primary.Value) {
-		matches := []computer.Node{}
-		for _, n := range observation.Nodes {
-			if n.Role == "button" && n.Name == answer.Primary.Value && n.Enabled {
-				matches = append(matches, n)
-			}
-		}
-		if len(matches) != 1 {
-			failure = errors.New("safe recovery target is missing or ambiguous")
-		} else {
-			e.mu.Lock()
-			canceled := ctx.Err() != nil || childCtx.Err() != nil
-			alreadyUsed := e.assistanceUsed || admitted
-			e.mu.Unlock()
-			switch {
-			case canceled:
-				failure = errors.New("assisted recovery was canceled")
-			case alreadyUsed:
-				failure = errors.New("one recovery action already admitted")
-			default:
-				current := run.Snapshot()
-				if current.Epoch != state.Epoch || current.Phase != workflow.Paused {
-					failure = errors.New("control epoch or phase changed")
-				} else {
-					actionID := state.RunID + ":assisted"
-					action := computer.Action{ActionID: actionID, ObservationID: observation.ID, TargetID: matches[0].ID, Kind: "press", Effect: "read"}
-					if sendErr := run.Send(ctx, computer.Control{Kind: "assisted_action", Epoch: state.Epoch, ActionID: actionID, ObservationID: observation.ID, Action: action}); sendErr != nil {
-						failure = sendErr
-					} else {
-						e.mu.Lock()
-						admitted = true
-						admittedTarget = answer.Primary.Value
-						e.assistanceUsed = true
-						e.mu.Unlock()
-					}
-				}
-			}
-		}
-	}
+	evidence.Backend = answer.Primary.Backend
+	evidence.Provider = answer.Primary.Provider
+	evidence.Model = answer.Primary.Model
+	evidence.PriceRevision = answer.Primary.PriceRevision
+	evidence.Primary = answer.Primary
+	evidence.Shadow = answer.Shadow
+	evidence.Attempts = answer.Attempts
+	evidence.CostUSD = answer.CostUSD
+	evidence.ShadowCostUSD = answer.ShadowCostUSD
+	evidence.Events = answer.PublicEvents
+	evidence.ModelCalls = assistModelCalls(answer)
 
+	// Only the primary chain's choice acts. Shadow readings never do.
+	if failure == nil && answer.Primary.Reading == DeciderAnswered && validateDeciderOption(eligible, answer.Primary.Value) {
+		failure = admit(answer.Primary.Value)
+	}
 	if !admitted && failure == nil {
 		failure = errors.New("model did not admit a safe recovery action")
 	}
+}
 
-	if evidenceDir != "" {
-		manifest := AssistanceEvidence{
-			Role:          RoleDecider,
-			Backend:       answer.Primary.Backend,
-			Provider:      answer.Primary.Provider,
-			Model:         answer.Primary.Model,
-			PriceRevision: answer.Primary.PriceRevision,
-			Admitted:      admitted,
-			Primary:       answer.Primary,
-			Shadow:        answer.Shadow,
-			Attempts:      answer.Attempts,
-			CostUSD:       answer.CostUSD,
-			ShadowCostUSD: answer.ShadowCostUSD,
-			Events:        answer.PublicEvents,
-		}
-		if werr := writeJSON(filepath.Join(evidenceDir, "assistance.json"), manifest); werr != nil && failure == nil {
-			failure = werr
+// assistModelCalls counts the backends that were really asked.
+func assistModelCalls(answer DeciderRouterAnswer) int {
+	n := 0
+	readings := answer.Attempts
+	if len(readings) == 0 {
+		readings = []DeciderSlotReading{answer.Primary}
+	}
+	if answer.Shadow != nil {
+		readings = append(readings[:len(readings):len(readings)], *answer.Shadow)
+	}
+	for _, r := range readings {
+		if r.Reading != DeciderNotAsked && r.Reading != DeciderUnavailable && r.Reading != "" {
+			n++
 		}
 	}
+	return n
 }

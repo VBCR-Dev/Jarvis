@@ -39,10 +39,16 @@ const (
 	LMStudio     = "lmstudio"
 	VLLM         = "vllm"
 	Fixture      = "fixture"
+	// StreamFixture replays recorded text chunks instead of tool calls.
+	StreamFixture = "stream-fixture"
 
 	// DefaultModel is the model both roles use when nothing is configured.
 	DefaultModel = "gemini-3.8-flash"
 )
+
+// IsFixture reports a provider that replays a recording: no key, no spend, and
+// no live evidence.
+func IsFixture(provider string) bool { return provider == Fixture || provider == StreamFixture }
 
 type spec struct {
 	label    string
@@ -102,8 +108,8 @@ func ParseProvider(raw string) (provider, model string, err error) {
 	if provider == "openai-compatible" {
 		provider = OpenAICompat
 	}
-	if provider != Fixture && !Known(provider) {
-		return "", "", fmt.Errorf("provider must be one of %s, or %s", strings.Join(Providers(), ", "), Fixture)
+	if !IsFixture(provider) && !Known(provider) {
+		return "", "", fmt.Errorf("provider must be one of %s, %s or %s", strings.Join(Providers(), ", "), Fixture, StreamFixture)
 	}
 	if hasModel && model == "" {
 		return "", "", fmt.Errorf("provider %q has a trailing colon but no model", provider)
@@ -141,8 +147,8 @@ func (t Target) Normalize() (Target, error) {
 	if provider == "" {
 		provider = Gemini
 	}
-	if provider == Fixture {
-		return Target{}, errors.New("the fixture provider replays a transcript and is not a live model")
+	if IsFixture(provider) {
+		return Target{}, errors.New("a fixture provider replays a transcript and is not a live model")
 	}
 	s := specs[provider]
 	t.Provider = provider

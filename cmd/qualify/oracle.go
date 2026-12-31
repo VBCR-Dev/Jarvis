@@ -123,19 +123,6 @@ func compareOracle(state savedState, tenant string, want oracleExpectation) erro
 	return nil
 }
 
-func retryCounts(records []computer.Record) (observations, inputs int) {
-	for _, record := range records {
-		if event := record.Event; event != nil {
-			if event.Kind == "observe_failed" {
-				observations++
-			}
-			if event.Kind == "receipt" && event.Delivery == "not_sent" && (event.FailureCode == "window_changed" || event.FailureCode == "state_changed") {
-				inputs++
-			}
-		}
-	}
-	return
-}
 func approvedInputReached(records []computer.Record, ids []string) bool {
 	return len(approvedDispatches(records, ids)) > 0
 }

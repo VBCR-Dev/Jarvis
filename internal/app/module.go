@@ -360,10 +360,12 @@ func (a *App) Configure(r *serve.Router) error {
 	if err := a.configureInputs(r); err != nil {
 		return err
 	}
-	if err := a.configureMemory(r); err != nil {
-		return err
-	}
-	return a.configureDiscovery(r)
+	return errors.Join(
+		a.configureMemory(r),
+		a.configureTaskRouter(r),
+		a.configureDiscovery(r),
+		a.configureVoice(r),
+	)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.

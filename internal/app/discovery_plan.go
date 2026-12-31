@@ -108,7 +108,7 @@ func compileDiscoveryPlan(
 
 	capability := workflow.Capability{
 		SchemaVersion: 1,
-		ID:            "discovery_plan",
+		ID:            discoveryStepCapability,
 		Revision:      fmt.Sprint(actionNum),
 		Application:   binding.Profile.Application,
 		Description:   "Scoped discovery plan",

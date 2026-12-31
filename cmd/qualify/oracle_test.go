@@ -173,7 +173,7 @@ func TestFaultObservationBeforeDispatchCannotQualifyCommitNoop(t *testing.T) {
 	}
 }
 func TestInputRetriesAreSeparateAndRemoveFirstAttemptSuccess(t *testing.T) {
-	obs, input := retryCounts([]computer.Record{{Event: &workflow.Event{Kind: "observe_failed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "window_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "unknown", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "accessibility_denied"}}})
+	obs, input := app.RetryCounts([]computer.Record{{Event: &workflow.Event{Kind: "observe_failed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "window_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "unknown", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "accessibility_denied"}}})
 	if obs != 1 || input != 2 {
 		t.Fatalf("retry counts: %d %d", obs, input)
 	}

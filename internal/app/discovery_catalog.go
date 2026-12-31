@@ -247,7 +247,7 @@ func reuseCatalogSteps(capability workflow.Capability, startAction int) (compile
 	}
 	reused.Capability = workflow.Capability{
 		SchemaVersion: 1,
-		ID:            "discovery_reuse",
+		ID:            discoveryReuseCapability,
 		Revision:      fmt.Sprint(startAction + reused.ActionCount),
 		Application:   capability.Application,
 		Description:   "Reused " + capability.ID,

@@ -100,7 +100,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Wait for the run context to expire before execute runs openBankSession.
+		// Wait for the run context to expire before execute runs openAppSession.
 		<-ctx.Done()
 		a.execute(ctx, entry, nil, tenantBinding{}, nil, StartRequest{Tenant: "north"})
 
@@ -134,7 +134,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-ctx.Done()
-		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture}, PlannerConfig{Provider: DiscoveryProviderFixture}, catalogRouteResult{})
+		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture}, PlannerConfig{Provider: DiscoveryProviderFixture}, splitDeciderModels{}, catalogRouteResult{})
 
 		v, err := a.Get(entry.view.RunID)
 		if err != nil {
