@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type lock struct {
@@ -278,13 +279,17 @@ func run() (runErr error) {
 // runCommand's CGO_ENABLED=0, so it wins. id names the step in output and in
 // needs, which lists the steps that must pass before this one starts. name
 // picks the lane: see stepLane. When run is non-nil, execTestStep calls it
-// instead of spawning name directly.
+// instead of spawning name directly. limit, if set, bounds the whole step. beat
+// marks a `go test -json` step whose events are turned back into text, and is
+// how long it may be quiet before it says what is running: see runGoTest.
 type testStep struct {
 	id        string
 	dir, name string
 	args, env []string
 	needs     []string
 	run       func(context.Context, io.Writer) error
+
+	limit, beat time.Duration
 }
 
 // lintSteps is the shared Go and Rust formatting and static-analysis plan run
