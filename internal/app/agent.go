@@ -131,7 +131,7 @@ var agentOps = map[string]opPolicy{
 	// disclosure, not a skipped approval, and no run needs it: runs read
 	// inputs through --inputs. It stays refused in every mode.
 	"jarvis.inputs.get":        {class: OpHumanOnly},
-	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path"}, personal: []string{"assist_base_url", "assist_provider"}},
+	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path", "assist_fixture"}, personal: []string{"assist_base_url", "assist_provider"}},
 	"jarvis.run.list":          {class: OpProcessScoped},
 	"jarvis.run.get":           {class: OpProcessScoped},
 	"jarvis.run.control":       {class: OpProcessScoped},

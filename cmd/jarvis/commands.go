@@ -179,6 +179,7 @@ type replayFlags struct {
 	assistProvider string
 	assistModel    string
 	assistBaseURL  string
+	assistFixture  string
 	unattended     bool
 }
 
@@ -416,9 +417,10 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
-			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model (default: the decider in .local/model-profile.json, else gemini)")
+			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model, or fixture for a recorded transcript labelled not live (default: the decider in .local/model-profile.json, else gemini)")
 			fs.StringVar(&o.assistModel, "assist-model", "", "assisted recovery model")
 			fs.StringVar(&o.assistBaseURL, "assist-base-url", "", "assisted recovery endpoint, https or loopback http")
+			fs.StringVar(&o.assistFixture, "assist-fixture", "", "recorded tool transcript for --assist-provider fixture (default: the bundled one)")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

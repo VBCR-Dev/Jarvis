@@ -1,10 +1,13 @@
 package app
 
 import (
+	"cmp"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,9 +16,32 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
+
+//go:embed testdata/assist/dismiss-tool-transcript.json
+var defaultAssistFixture []byte
+
+const defaultAssistFixtureName = "embedded:dismiss-tool-transcript.json"
+
+// openAssistFixture opens the recorded transcript that stands in for a model in
+// an offline rehearsal, and says how the evidence names it.
+func openAssistFixture(path string) (llm.Provider, string, error) {
+	if path == "" {
+		p, err := replay.Decode(defaultAssistFixture, defaultAssistFixtureName)
+		return p, defaultAssistFixtureName, err
+	}
+	resolved, err := resolveDiscoveryFixture(path)
+	if err != nil {
+		return nil, "", err
+	}
+	p, err := replay.Load(resolved)
+	return p, resolved, err
+}
 
 type assistSender interface {
 	Snapshot() workflow.State
@@ -53,6 +79,18 @@ type AssistanceEvidence struct {
 	CostUSD       float64              `json:"cost_usd,omitempty"`
 	ShadowCostUSD float64              `json:"shadow_cost_usd,omitempty"`
 	Events        []session.Event      `json:"events,omitempty"`
+
+	// Fixture, Live and EvidenceClass say, as discovery.json does, whether a
+	// live model answered. The fast path asks nobody, so it is not live.
+	Fixture       string `json:"fixture,omitempty"`
+	Live          bool   `json:"live"`
+	EvidenceClass string `json:"evidence_class"`
+	// Steps, ToolCalls and Usage total the primary chain; Budget is the campaign
+	// ledger after a live answer.
+	Steps     int             `json:"model_steps"`
+	ToolCalls int             `json:"tool_calls"`
+	Usage     llm.Usage       `json:"usage"`
+	Budget    budget.Snapshot `json:"budget"`
 }
 
 func (e *runEntry) assistRun() assistSender {
@@ -129,6 +167,27 @@ type AssistOptions struct {
 	Provider string
 	Model    string
 	BaseURL  string
+	// Fixture is the transcript of a fixture provider; empty means the bundled
+	// one.
+	Fixture string
+	// AskModel asks the decider even when only one button is eligible. A
+	// qualification of the model path needs it, and a fixture implies it; no
+	// request over the wire can set it.
+	AskModel bool
+}
+
+// asksModel reports that the single-button fast path is off.
+func (o AssistOptions) asksModel() bool { return o.AskModel || o.isFixture() }
+
+func (o AssistOptions) isFixture() bool {
+	p, _, err := llmrouter.ParseProvider(o.Provider)
+	return err == nil && p == llmrouter.Fixture
+}
+
+// target is o without the parts that do not choose a model.
+func (o AssistOptions) target() AssistOptions {
+	o.AskModel = false
+	return o
 }
 
 // deciderFor is the decider one recovery uses: the profile's, or the single LLM
@@ -136,8 +195,29 @@ type AssistOptions struct {
 // observation goes to the named model and to nobody else.
 func (a *App) deciderFor(opts AssistOptions) (DeciderConfig, error) {
 	cfg := a.ModelProfile().Decider
-	if opts == (AssistOptions{}) {
+	if opts.target() == (AssistOptions{}) {
 		return cfg, nil
+	}
+	if opts.isFixture() {
+		if opts.BaseURL != "" {
+			return DeciderConfig{}, errors.New("assist_base_url does not apply to the fixture provider")
+		}
+		if opts.Fixture != "" {
+			if _, err := resolveDiscoveryFixture(opts.Fixture); err != nil {
+				return DeciderConfig{}, err
+			}
+		}
+		_, model, err := llmrouter.ParseProvider(opts.Provider)
+		if err != nil {
+			return DeciderConfig{}, err
+		}
+		return DeciderConfig{DeciderBackendConfig: DeciderBackendConfig{
+			Name: llmrouter.Fixture, Kind: DeciderKindLLM, Provider: llmrouter.Fixture,
+			Model: cmp.Or(strings.TrimSpace(opts.Model), model, DiscoveryModel),
+		}, TimeoutMS: cfg.TimeoutMS}, nil
+	}
+	if opts.Fixture != "" {
+		return DeciderConfig{}, errors.New("assist_fixture requires assist_provider fixture")
 	}
 	base := DeciderBackendConfig{}
 	for _, b := range cfg.EffectiveBackends() {
@@ -193,7 +273,7 @@ func (a *App) deciderReady(opts AssistOptions) (bool, string) {
 	for _, b := range cfg.EffectiveBackends() {
 		reason := ""
 		switch {
-		case b.Kind == DeciderKindLappi:
+		case b.Kind == DeciderKindLappi, llmrouter.IsFixture(b.Provider):
 		case a.rejectedKeys.has(authKey(b.Name, b.Provider, b.Model)):
 			reason = llmrouter.Label(b.Provider) + " rejected the configured credential; set it again"
 		default:
@@ -220,8 +300,10 @@ func (a *App) AssistWithOptions(id string, opts AssistOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts == (AssistOptions{}) {
+	if opts.target() == (AssistOptions{}) {
+		ask := opts.AskModel
 		opts = e.assistOptions
+		opts.AskModel = opts.AskModel || ask
 	}
 	decider, err := a.deciderFor(opts)
 	if err != nil {
@@ -241,11 +323,14 @@ func (a *App) AssistWithOptions(id string, opts AssistOptions) error {
 	if !readiness.Eligible {
 		return errors.New(readiness.BlockingReasons[0])
 	}
+	if opts.asksModel() && !deciderOK {
+		return errors.New(missingReason)
+	}
 	childCtx, childCancel := context.WithCancel(a.ctx)
 	e.assistCancel = childCancel
 	e.assistanceRunning = true
 	e.view.Assistance = "running"
-	go a.assist(e, decider, childCtx, childCancel)
+	go a.assist(e, decider, opts, childCtx, childCancel)
 	return nil
 }
 
@@ -266,24 +351,42 @@ func (a *App) CancelAssist(id string) error {
 	return nil
 }
 
-func (a *App) buildAssistRouter(ctx context.Context, cfg DeciderConfig, scrubber *credentials.Scrubber) (*DeciderRouter, error) {
+// assistBackends is the router for one recovery and, for a rehearsal, the
+// transcript behind it.
+type assistBackends struct {
+	*DeciderRouter
+	fixture string
+}
+
+func (a *App) buildAssistRouter(ctx context.Context, cfg DeciderConfig, opts AssistOptions, scrubber *credentials.Scrubber, clean func(string) string) (assistBackends, error) {
 	if a.assistDecider != nil {
-		return a.assistDecider(), nil
+		return assistBackends{DeciderRouter: a.assistDecider()}, nil
 	}
 	var primaries []DeciderBackend
-	if a.assistProvider != nil {
+	fixture := ""
+	if llmrouter.IsFixture(cfg.Provider) {
+		p, name, err := openAssistFixture(opts.Fixture)
+		if err != nil {
+			return assistBackends{}, fmt.Errorf("assist fixture: %w", err)
+		}
+		fixture = name
+		primaries = []DeciderBackend{&llmDeciderBackend{
+			name: cfg.Name, providerName: cfg.Provider, model: cfg.Model,
+			priceRevision: llmrouter.FixturePriceRevision, provider: p, clean: clean,
+		}}
+	} else if a.assistProvider != nil {
 		p := a.assistProvider()
 		target := llmrouter.Target{Provider: p.Name(), Model: cfg.EffectiveBackends()[0].Model}
 		primaries = []DeciderBackend{&llmDeciderBackend{
 			name: p.Name(), providerName: p.Name(), model: target.Model,
 			priceRevision: llmrouter.PriceOf(target).Revision,
-			provider:      p, scrubber: scrubber,
+			provider:      p, clean: clean,
 		}}
 	} else {
 		for _, bc := range cfg.EffectiveBackends() {
-			b, err := a.buildDeciderBackend(ctx, bc, scrubber)
+			b, err := a.buildDeciderBackend(ctx, bc, scrubber, clean)
 			if err != nil {
-				return nil, fmt.Errorf("decider %q: %w", bc.Name, err)
+				return assistBackends{}, fmt.Errorf("decider %q: %w", bc.Name, err)
 			}
 			primaries = append(primaries, b)
 		}
@@ -293,14 +396,14 @@ func (a *App) buildAssistRouter(ctx context.Context, cfg DeciderConfig, scrubber
 	router.Timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
 	router.ShadowGrace = time.Duration(cfg.ShadowGraceMS) * time.Millisecond
 	if cfg.Shadow != nil {
-		shadow, err := a.buildDeciderBackend(ctx, *cfg.Shadow, scrubber)
+		shadow, err := a.buildDeciderBackend(ctx, *cfg.Shadow, scrubber, clean)
 		if err != nil {
 			// A shadow cannot stop the primary; its absence is recorded instead.
 			shadow = &failedDeciderBackend{cfg: *cfg.Shadow, err: err}
 		}
 		router.Shadow = shadow
 	}
-	return router, nil
+	return assistBackends{DeciderRouter: router, fixture: fixture}, nil
 }
 
 // failedDeciderBackend stands in for a shadow that could not be built, so the
@@ -318,7 +421,7 @@ func (b *failedDeciderBackend) Decide(context.Context, DeciderQuestion) (Decider
 	return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "config"}}, b.err
 }
 
-func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Context, childCancel context.CancelFunc) {
+func (a *App) assist(e *runEntry, decider DeciderConfig, opts AssistOptions, childCtx context.Context, childCancel context.CancelFunc) {
 	var failure error
 	admitted := false
 	admittedTarget := ""
@@ -382,7 +485,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 	}
 	scrubber := a.newScrubber()
 	clean = func(s string) string { return redactWatched(scrubber.Clean(s), privacy.Watched) }
-	evidence := AssistanceEvidence{Role: RoleDecider, EligibleTargets: eligible}
+	evidence := AssistanceEvidence{Role: RoleDecider, EligibleTargets: eligible, EvidenceClass: DiscoveryEvidenceNotLive}
 	defer func() {
 		if evidenceDir == "" {
 			return
@@ -439,7 +542,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 	// With one eligible button there is nothing to decide, so no model is asked.
 	// Manvi still validates the recovery and revalidates the screen before the
 	// press.
-	if len(eligible) == 1 {
+	if len(eligible) == 1 && !opts.asksModel() {
 		evidence.FastPath, evidence.FastPathTarget = true, eligible[0]
 		failure = admit(eligible[0])
 		return
@@ -451,7 +554,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		return
 	}
 
-	router, err := a.buildAssistRouter(ctx, decider, scrubber)
+	router, err := a.buildAssistRouter(ctx, decider, opts, scrubber, clean)
 	if err != nil {
 		failure = err
 		return
@@ -464,7 +567,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		return
 	}
 
-	contextText := string(text)
+	contextText := clean(string(text))
 	if memory := a.memoryPromptContext(ctx, appName, tenant, "recovery Back Dismiss", clean); memory != "" {
 		contextText = memory + "\n\n" + contextText
 	}
@@ -495,10 +598,25 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 	evidence.ShadowCostUSD = answer.ShadowCostUSD
 	evidence.Events = answer.PublicEvents
 	evidence.ModelCalls = assistModelCalls(answer)
+	evidence.Fixture = router.fixture
+	evidence.Steps, evidence.ToolCalls, evidence.Usage = answer.Steps, answer.ToolCalls, answer.Usage
+	if evidence.ModelCalls > 0 && discoveryLive(evidence.Provider) {
+		evidence.Live, evidence.EvidenceClass = true, DiscoveryEvidenceLive
+		snapshot, snapErr := budget.Inspect(context.WithoutCancel(ctx), campaignLedgerPath(a.cfg.Root))
+		if snapErr == nil {
+			evidence.Budget = snapshot
+		} else if !errors.Is(snapErr, os.ErrNotExist) && failure == nil {
+			// A recovery whose cost cannot be read back is not admitted.
+			failure = snapErr
+		}
+	}
 
 	// Only the primary chain's choice acts. Shadow readings never do.
 	if failure == nil && answer.Primary.Reading == DeciderAnswered && validateDeciderOption(eligible, answer.Primary.Value) {
 		failure = admit(answer.Primary.Value)
+	}
+	if !admitted && failure == nil && answer.Primary.Reading == DeciderNotAsked && answer.Primary.Detail == "budget" {
+		failure = fmt.Errorf("the decider was not asked: %w", budget.ErrExhausted)
 	}
 	if !admitted && failure == nil {
 		failure = errors.New("model did not admit a safe recovery action")

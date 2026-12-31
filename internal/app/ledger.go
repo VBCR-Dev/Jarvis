@@ -25,6 +25,12 @@ const (
 	localPriceRevision    = llmrouter.LocalPriceRevision
 )
 
+// CampaignPriceRevision names the rate table a live Gemini run records.
+const CampaignPriceRevision = campaignPriceRevision
+
+// CampaignLedgerPrices returns the conservative rates of the default model.
+func CampaignLedgerPrices() budget.Prices { return campaignLedgerPrices }
+
 // campaignLedgerPrices are the default model's rates.
 var campaignLedgerPrices = llmrouter.GeminiPrices
 
@@ -177,7 +183,10 @@ func (m *liveMeter) close(ctx context.Context) error {
 
 // campaignLedgerSoftCap bounds everything Jarvis has ever spent on models, for
 // both roles, every provider and live voice together.
-const campaignLedgerSoftCap = 25_000_000_000
+const campaignLedgerSoftCap = CampaignLedgerSoftCap
+
+// CampaignLedgerSoftCap is the lifetime cap in nano-USD.
+const CampaignLedgerSoftCap = 25_000_000_000
 
 const (
 	nanoUSDPerUSD  = 1_000_000_000
@@ -209,9 +218,14 @@ func sanitizeLedgerKey(key string) string {
 }
 
 // openCampaignLedger opens the campaign ledger, waiting for its file lock no
-// longer than ctx allows.
+// longer than ctx allows. llmrouter prices each target it opens itself; the
+// ledger's own policy prices any provider that reaches it another way, so none
+// can be charged at an adapter's lower list price.
 func openCampaignLedger(ctx context.Context, root string) (*budget.Ledger, error) {
-	return budget.Open(ctx, campaignLedgerPath(root), campaignLedgerSoftCap)
+	return budget.OpenWithLimits(ctx, campaignLedgerPath(root), budget.Limits{
+		LifetimeNanoUSD: campaignLedgerSoftCap,
+		PricePolicy:     llmrouter.LedgerPricePolicy(),
+	})
 }
 
 func dailyLedgerPath(root string, role ModelRole, backend string) string {

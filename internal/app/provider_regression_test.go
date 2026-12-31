@@ -176,7 +176,7 @@ func TestRejectedKeyIsNotTriedAgainUntilItChanges(t *testing.T) {
 	}
 	ask := func(want int32) {
 		t.Helper()
-		router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, nil)
+		router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,7 +280,7 @@ func TestLLMDeciderReportsARejectedKeyAndASpentBudget(t *testing.T) {
 			}}}); err != nil {
 				t.Fatal(err)
 			}
-			router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, nil)
+			router, err := a.buildAssistRouter(t.Context(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

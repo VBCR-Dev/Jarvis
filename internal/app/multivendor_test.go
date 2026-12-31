@@ -229,7 +229,10 @@ func TestAssistOptionsReplaceTheWholeDecider(t *testing.T) {
 		t.Fatalf("decider = %+v", got)
 	}
 	for name, opts := range map[string]AssistOptions{
-		"fixture":           {Provider: "fixture"},
+		"stream fixture":    {Provider: "stream-fixture"},
+		"missing fixture":   {Provider: "fixture", Fixture: "/nonexistent/transcript.json"},
+		"fixture with host": {Provider: "fixture", BaseURL: "https://llm.example.com"},
+		"fixture path only": {Fixture: "transcript.json"},
 		"remote plain http": {Provider: "openai-compatible:m", BaseURL: "http://llm.example.com/v1"},
 		"unknown":           {Provider: "nobody"},
 	} {

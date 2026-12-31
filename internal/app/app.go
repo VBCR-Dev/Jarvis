@@ -94,7 +94,9 @@ type StartRequest struct {
 	AssistProvider string `json:"assist_provider,omitempty"`
 	AssistModel    string `json:"assist_model,omitempty"`
 	AssistBaseURL  string `json:"assist_base_url,omitempty"`
-	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
+	// AssistFixture is the recorded transcript for assist_provider fixture.
+	AssistFixture string `json:"assist_fixture,omitempty"`
+	TimeoutMS     int64  `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -706,9 +708,12 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 		return "", errors.New("independent acceptance contract required")
 	}
 	assistOptions := AssistOptions{Provider: req.AssistProvider, Model: req.AssistModel, BaseURL: req.AssistBaseURL}
+	if req.AssistFixture != "" {
+		assistOptions.Fixture = a.resolve(req.AssistFixture)
+	}
 	if assistOptions != (AssistOptions{}) {
 		if !req.Assisted {
-			return "", errors.New("assist_provider, assist_model and assist_base_url require assisted")
+			return "", errors.New("assist_provider, assist_model, assist_base_url and assist_fixture require assisted")
 		}
 		if _, err := a.deciderFor(assistOptions); err != nil {
 			return "", err

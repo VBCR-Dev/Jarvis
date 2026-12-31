@@ -46,7 +46,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"budget":          {"root"},
 		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "contract", "resume-session", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"compile":         {"root", "capability", "register"},
-		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "assist-provider", "assist-model", "assist-base-url", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "assist-provider", "assist-model", "assist-base-url", "assist-fixture", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"run":             {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "threshold", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
 		"browser-check":   {"root", "application", "url", "chrome"},

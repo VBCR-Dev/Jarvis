@@ -301,10 +301,13 @@ func Open(t Target, creds *credentials.Resolver, auth budget.Authorizer, scrub f
 	priced := &pricedProvider{inner: inner, prices: price.Prices, scrub: scrub}
 	out := Opened{Target: t, PriceRevision: price.Revision, ZeroCost: price.ZeroCost, Provider: priced}
 	if !price.ZeroCost {
-		out.Provider = &budget.Provider{Inner: priced, Authorizer: auth}
+		// The target's own price, ahead of any policy the ledger carries: the
+		// ledger is shared by every vendor and only knows a model's name.
+		metered := &budget.Provider{Inner: priced, Authorizer: auth, PricePolicy: budget.FixedPricePolicy(price.Prices)}
 		if ledger, ok := auth.(*budget.Ledger); ok {
-			out.Provider = &budget.Provider{Inner: priced, Ledger: ledger}
+			metered.Authorizer, metered.Ledger = nil, ledger
 		}
+		out.Provider = metered
 	}
 	return out, nil
 }
@@ -353,6 +356,18 @@ func maxRates(a, b budget.Rates) budget.Rates {
 }
 
 func worstRates(p budget.Prices) budget.Rates { return maxRates(p.Rates, p.LongRates) }
+
+// LedgerPricePolicy prices a provider that spends from a shared ledger without
+// going through Open. The ledger sees a model name and not its vendor, so a
+// Gemini model gets the conservative Gemini rates and anything else the ceiling.
+func LedgerPricePolicy() budget.PricePolicy {
+	return budget.PricePolicyFunc(func(model string) (budget.Prices, bool) {
+		if _, ok := gemini.PriceOf(model); ok {
+			return PriceOf(Target{Provider: Gemini, Model: model}).Prices, true
+		}
+		return ceilingPrices, true
+	})
+}
 
 // PriceOf returns the price of a normalized target. It never falls back to a
 // cheap table: a model nobody priced is charged at the ceiling.

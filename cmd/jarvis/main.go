@@ -523,6 +523,7 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		AssistProvider: opts.assistProvider,
 		AssistModel:    opts.assistModel,
 		AssistBaseURL:  opts.assistBaseURL,
+		AssistFixture:  opts.assistFixture,
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
