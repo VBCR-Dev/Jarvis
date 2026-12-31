@@ -89,6 +89,18 @@ type agentModule struct {
 }
 
 func (m agentModule) Configure(r *serve.Router) error {
+	// Manvi applies no agent gate to its own operations, and an agent has no use
+	// for them here. The serve.* ones concern only the caller's own connection.
+	for name := range r.Metadata() {
+		if name == serve.OpHello || strings.HasPrefix(name, "serve.") || strings.HasPrefix(name, "jarvis.") {
+			continue
+		}
+		if err := r.Replace(name, func(_ context.Context, raw json.RawMessage) (any, *serve.Error) {
+			return nil, m.app.AdmitAgentLive(name, raw, m.mode)
+		}); err != nil {
+			return err
+		}
+	}
 	return m.app.configureWith(func(name string, h serve.Handler) error {
 		return r.Register(name, func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
 			if err := m.app.AdmitAgentLive(name, raw, m.mode); err != nil {
@@ -108,8 +120,9 @@ func (m agentModule) Configure(r *serve.Router) error {
 // AgentModule returns a serve.Module that exposes every jarvis.* operation
 // gated by AdmitAgentLive under mode, which the host fixes: a client cannot
 // raise it over the wire. In yolo mode what the client starts or promotes is
-// recorded as the agent's, whoever operates the rest of this App. It gates
-// jarvis.* only: Manvi's own built-ins on the same server are Manvi's to gate.
+// recorded as the agent's, whoever operates the rest of this App. Manvi's own
+// built-ins on the same server are refused, except hello and the serve.*
+// operations with which a client manages its connection.
 func (a *App) AgentModule(mode AgentMode) serve.Module {
 	return agentModule{app: a, mode: mode}
 }
@@ -154,30 +167,12 @@ func (a *App) configureWith(register opRegistrar) error {
 			return out, nil
 		}),
 		"jarvis.catalog.promote": handler(func(ctx context.Context, p promoteRequest) (empty, error) {
-			entries, err := a.Catalog().List()
+			entry, err := a.FindCatalogEntry(p.ID, p.Revision)
 			if err != nil {
 				return empty{}, err
 			}
-			for _, e := range entries {
-				if e.ID == p.ID && e.Revision == p.Revision {
-					if err = a.Catalog().Promote(e.ID, e.Revision, e.SHA256); err != nil {
-						return empty{}, err
-					}
-					history, err := a.history(e.ID)
-					if err != nil {
-						return empty{}, err
-					}
-					history = append(history, Promotion{
-						ID:         e.ID,
-						Revision:   e.Revision,
-						SHA256:     e.SHA256,
-						PromotedAt: time.Now().UTC().Format(time.RFC3339Nano),
-						PromotedBy: a.requestOperator(ctx),
-					})
-					return empty{}, writeJSON(filepath.Join(a.cfg.Root, ".local", "promotions", e.ID+".json"), history)
-				}
-			}
-			return empty{}, errors.New("unknown revision")
+			_, err = a.recordPromotion(ctx, entry, a.requestOperator(ctx), "", "")
+			return empty{}, err
 		}),
 		"jarvis.catalog.history": handler(func(_ context.Context, p struct {
 			ID string `json:"id"`

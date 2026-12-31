@@ -37,7 +37,7 @@ func TestRequireApprovedForUnattendedRefusesDraft(t *testing.T) {
 	if err := a.RequireApprovedForUnattended(capPath); err == nil || !strings.Contains(err.Error(), "draft") {
 		t.Fatalf("draft: %v", err)
 	}
-	if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.RequireApprovedForUnattended(capPath); err != nil {
@@ -125,7 +125,7 @@ func TestRequireApprovedForUnattendedReadOnlyStabilityVsChangeEffect(t *testing.
 	}
 
 	// 2. Revoking that read-only capability must refuse unattended even with qualifying stability.
-	if err := a.Catalog().Approve(roEntry.ID, roEntry.Revision, roEntry.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(roEntry.ID, roEntry.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Catalog().Revoke(roEntry.ID, roEntry.Revision, roEntry.SHA256); err != nil {

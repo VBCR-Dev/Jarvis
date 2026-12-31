@@ -547,6 +547,16 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 	if err != nil {
 		return err
 	}
+	approvalToken := ""
+	if strings.TrimSpace(opts.approvalToken) != "" {
+		// The token promotes the capability and the run starts at once, so a
+		// person has to be the one presenting it.
+		if mode == app.AgentModeYolo || opts.events || !stdinIsTerminal(stdin) {
+			return writeApprovalRefusal(stderr, "terminal_required",
+				"jarvis run accepts --approval-token only from a person at a terminal; promote headlessly with jarvis catalog promote")
+		}
+		approvalToken = resolve(opts.approvalToken)
+	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
 	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
@@ -573,8 +583,7 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 		Model:             opts.model,
 		BaseURL:           opts.baseURL,
 		Fixture:           opts.fixture,
-		ApprovalTokenPath: opts.approvalToken,
-		ApproversPath:     opts.approvers,
+		ApprovalTokenPath: approvalToken,
 		SemanticThreshold: opts.threshold,
 		TimeoutMS:         durationToTimeoutMS(opts.timeout),
 	}

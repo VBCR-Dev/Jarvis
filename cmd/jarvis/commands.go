@@ -127,7 +127,7 @@ type agentBaseFlags struct {
 func addAgentBaseFlags(fs *flag.FlagSet, dst *agentBaseFlags) {
 	addRootFlag(fs, &dst.rootFlags)
 	fs.DurationVar(&dst.timeout, "timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
-	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
+	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit catalog.promote, inputs.put, inputs.delete, memory.quirk.put, memory.purge and memory.export-lessons; results are recorded as the agent's")
 }
 
 // Per-command flag option structs.
@@ -206,7 +206,6 @@ type taskRunFlags struct {
 	baseURL       string
 	fixture       string
 	approvalToken string
-	approvers     string
 	threshold     float64
 }
 
@@ -447,8 +446,7 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
 			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http")
 			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
-			fs.StringVar(&o.approvalToken, "approval-token", "", "path to signed human promotion approval token JSON for mutating capabilities")
-			fs.StringVar(&o.approvers, "approvers", "", "path to trusted approvers JSON (defaults to .local/approvers.json)")
+			fs.StringVar(&o.approvalToken, "approval-token", "", "path to a signed human promotion approval token JSON for a mutating capability, checked against .local/approvers.json; only a person at a terminal may use it")
 			fs.Float64Var(&o.threshold, "threshold", 0.55, "minimum semantic similarity threshold (0..1]")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

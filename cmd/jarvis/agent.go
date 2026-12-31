@@ -184,9 +184,10 @@ func executeAgentCommand(ctx context.Context, command string, base agentBaseFlag
 }
 
 // resolveAgentMode is the one place the agent mode is read: --yolo, or
-// JARVIS_AGENT_MODE in the environment. internal/app never reads the
-// environment, so `jarvis serve` (the workbench host) and cmd/qualify
-// cannot inherit the mode.
+// JARVIS_AGENT_MODE in the environment. internal/app never reads it, so
+// cmd/qualify cannot inherit the mode. `jarvis serve` does: the mode decides
+// what agents may do over its agent socket and MCP gateway, a workbench host's
+// included. The workbench's own stdio plane has no mode.
 func resolveAgentMode(yolo bool) (app.AgentMode, error) {
 	mode, err := app.ParseAgentMode(os.Getenv("JARVIS_AGENT_MODE"))
 	if err != nil {

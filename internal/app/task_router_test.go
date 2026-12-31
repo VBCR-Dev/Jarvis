@@ -70,7 +70,7 @@ func registerExampleCapability(t *testing.T, a *App, root, rel string, approve b
 		t.Fatalf("put %s: %v", rel, err)
 	}
 	if approve {
-		if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+		if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
 			t.Fatalf("approve %s: %v", rel, err)
 		}
 		if st != nil {
@@ -803,7 +803,6 @@ func TestTaskRouterBlocksMutatingWithoutApprovalAndAllowsWithPromotionToken(t *t
 		Inputs:            inputs,
 		Unattended:        true,
 		ApprovalTokenPath: tokPath,
-		ApproversPath:     approversPath,
 	})
 	if err != nil || !replayRan || res.Route != RouteReplayExact {
 		t.Fatalf("expected token-approved mutating capability to run, res=%+v err=%v replayRan=%v", res, err, replayRan)

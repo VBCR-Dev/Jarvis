@@ -272,7 +272,7 @@ func TestApplyStabilityToCatalogWiresQualifyReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
 		t.Fatal(err)
 	}
 

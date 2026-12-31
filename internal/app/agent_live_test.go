@@ -1,11 +1,15 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 func TestAdmitAgentLivePreservesHumanOnlyBeforeProcessScoped(t *testing.T) {
@@ -124,5 +128,40 @@ func TestRequestOperatorFollowsTheTransport(t *testing.T) {
 	}
 	if got := a.requestOperator(agent) + "/" + a.actor(agent); got != "agent/agent" {
 		t.Errorf("agent's request = %q", got)
+	}
+}
+
+// Manvi's own operations are served beside the jarvis.* ones, and the host has
+// to refuse them itself: a client need not come through `jarvis mcp`.
+func TestAgentModuleRefusesManviBuiltins(t *testing.T) {
+	_, a := setupRouterWorkspace(t)
+	for _, mode := range []AgentMode{AgentModeDefault, AgentModeYolo} {
+		var in, out bytes.Buffer
+		fmt.Fprintln(&in, `{"id":"h","op":"hello","params":{"protocol":1}}`)
+		builtins := []string{"governance.status", "local.scan", "capability.probe", "policy.bundle.verify_and_apply", "policy.check.command", "chat.prepare", "host.resources.status"}
+		for _, op := range builtins {
+			fmt.Fprintf(&in, `{"id":%q,"op":%q,"params":{}}`+"\n", op, op)
+		}
+		server := serve.New(&out, serve.Options{HardRules: true, Modules: []serve.Module{a.AgentModule(mode)}})
+		if err := server.Serve(context.Background(), &in); err != nil {
+			t.Fatal(err)
+		}
+		refused := map[string]bool{}
+		decoder := json.NewDecoder(&out)
+		for {
+			var reply serve.Response
+			if err := decoder.Decode(&reply); err != nil {
+				break
+			}
+			refused[reply.ID] = reply.Error != nil && reply.Error.Code == ErrAgentRefused
+			if reply.ID == "h" && !reply.OK {
+				t.Fatalf("hello: %+v", reply.Error)
+			}
+		}
+		for _, op := range builtins {
+			if !refused[op] {
+				t.Errorf("mode %q: %s was not refused", mode, op)
+			}
+		}
 	}
 }

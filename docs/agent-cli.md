@@ -72,7 +72,7 @@ The admit check enforces these limits:
 - **`jarvis.trace.replay`** takes params only from `@FILE` or `-` (stdin), so
   input values stay out of argv and shell history.
 
-## `--events` on replay and discover
+## `--events` on replay, discover and run
 
 ```sh
 jarvis replay --events --capability examples/balance.json --tenant north
@@ -89,6 +89,10 @@ stdout carries one JSON object per line. stderr keeps its human-readable lines.
 | `cancelled` | `phase`, `epoch`, `reason`, emitted when the run is cancelled by an interrupt |
 | `finished` | `phase` and `run`, the final run view (the shape `jarvis.run.get` returns) |
 | `exported` | `path`, emitted when `--export FILE.zip` writes the finalized run's evidence |
+| `task` | `task`: `route`, `run_id`, `capability_id`, `revision` and the rest of the result; the last line of `jarvis run --events` only |
+
+`jarvis run` replays a matching capability or discovers the task, so one command
+can stream two runs, each with its own `started` and `finished`.
 
 In `--events` mode stdin is not read. At the first human gate the run is
 cancelled at the gate's epoch, the run finishes, and the command exits 4. If
@@ -108,8 +112,8 @@ SIGINT aborts immediately without waiting.
 Yolo is the owner's choice to let agents drive Jarvis end to end. It is off by
 default.
 
-**Turning it on.** Pass `--yolo` to `call`, `ops`, `mcp`, `replay` or `discover`,
-or set `JARVIS_AGENT_MODE=yolo` in the agent's environment.
+**Turning it on.** Pass `--yolo` to `call`, `ops`, `mcp`, `replay`, `discover` or
+`run`, or set `JARVIS_AGENT_MODE=yolo` in the agent's environment.
 
 - Any value other than `yolo`, `default` or empty is a usage error (exit 2).
 - Only `cmd/jarvis` reads the mode. For `jarvis serve` it decides what agents may
@@ -186,9 +190,10 @@ These stay refused even in yolo:
 - **Unclassified ops, Manvi built-ins, and private paths:** path params under
   `.local/` or outside the root are refused.
 
-Promotion history and `inputs.put` are read-modify-write files guarded only by
-an in-process lock. A yolo call that races a live workbench writing the same
-file can lose one of the two updates: the last writer wins.
+Stored inputs are a read-modify-write file guarded only by an in-process lock. A
+yolo `inputs.put` that races a live workbench writing the same file can lose one
+of the two updates: the last writer wins. Promotions hold a lock shared by every
+Jarvis process on the root, and write their record before the catalog changes.
 
 ### Attribution
 
@@ -207,7 +212,8 @@ the run to the agent:
 - **Unattended replay** (`jarvis replay --unattended`) refuses a capability
   revision whose latest promotion an agent made, whoever starts the replay. The
   catalog status alone says only "approved"; a person promoting the same
-  revision again is what admits it.
+  revision again is what admits it. An approved revision with no promotion
+  record is refused too, because nothing says who approved it.
 - **`cmd/qualify`** refuses to start when `JARVIS_AGENT_MODE` is set, and its
   interactive approver requires a terminal. It builds its own App with no
   operator, so the per-run refusal of an operator-marked run is defence in depth
@@ -232,6 +238,10 @@ jarvis mcp --http 127.0.0.1:8787    # HTTP and WebSocket, for several local clie
 ```
 
 ### Tools
+
+The agent socket refuses Manvi's own operations (`policy.*`, `chat.*`,
+`capability.probe`, …) whoever sends them. Only `hello` and the `serve.*`
+operations that manage the caller's connection are served beside `jarvis.*`.
 
 Each tool is one `jarvis.*` operation under its own name, with a typed schema
 (`internal/app/mcp_tools.go`). `tools/call` also accepts the name with
@@ -380,6 +390,16 @@ jarvis catalog history --id bank.balance
   empty and record `approver_key_id` and `token_sha256` in
   `.local/promotions/<id>.json`, so `jarvis replay --unattended` admits them
   while continuing to refuse agent `--yolo` promotions (`promoted_by: "agent"`).
+- **`jarvis run --approval-token`:** promotes the matched revision and starts it
+  in one command, so it is refused (exit `3`) without a terminal, with
+  `--events` and in yolo mode. It reads only `<root>/.local/approvers.json`;
+  there is no `--approvers`. In CI, promote first with `jarvis catalog promote`.
+- **Yolo:** with `JARVIS_AGENT_MODE=yolo`, `jarvis catalog promote` records the
+  promotion as the agent's, token or not.
+- **What a token does not prove:** `--approvers` and `.local/approvers.json` are
+  files of the user who runs the command. A process of that same user can write
+  its own trust store. Keep the store where agents cannot write it, and check
+  `approver_key_id` in the history.
 - **Private key storage rules:** Never pass private keys or raw secrets on the
   command line in argv. `jarvis catalog sign --key` reads keys only from a
   regular file with strict permissions (`0600` or stricter on Unix) and refuses

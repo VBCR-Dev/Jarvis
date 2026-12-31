@@ -49,11 +49,11 @@ type TaskRunRequest struct {
 	Model        string                    `json:"model,omitempty"`
 	BaseURL      string                    `json:"base_url,omitempty"`
 	Fixture      string                    `json:"fixture,omitempty"`
-	// ApprovalTokenPath and ApproversPath let a person at the command line
-	// promote the matched revision with a signed token. They are not part of
-	// jarvis.task.run: a caller that names its own trust store approves itself.
+	// ApprovalTokenPath lets a person at the command line promote the matched
+	// revision with a signed token, checked against the workspace's trusted
+	// approvers. It is not part of jarvis.task.run, and there is no way to name
+	// another trust store: a caller that did would approve itself.
 	ApprovalTokenPath string  `json:"-"`
-	ApproversPath     string  `json:"-"`
 	SemanticThreshold float64 `json:"semantic_threshold,omitempty"`
 	TimeoutMS         int64   `json:"timeout_ms,omitempty"`
 	// operator is who the task's runs are for: empty for the App's own, or
@@ -84,8 +84,10 @@ type TaskMatch struct {
 	Similarity     float64
 	StabilityScore float64
 	ReadOnly       bool
-	Stability      *catalog.Stability
-	Entry          TaskMemoryEntry
+	// Approved is set for a revision a person promoted.
+	Approved  bool
+	Stability *catalog.Stability
+	Entry     TaskMemoryEntry
 }
 
 // TaskRunWatcher follows one run a task started until it finishes, answering
@@ -126,6 +128,9 @@ func (r TaskRunRequest) discovery() DiscoveryRequest {
 func (a *App) admitTask(req TaskRunRequest) (tenantBinding, error) {
 	if err := req.validate(); err != nil {
 		return tenantBinding{}, err
+	}
+	if req.ApprovalTokenPath != "" && a.actsForAgent(req.operator) {
+		return tenantBinding{}, errors.New("an agent-operated task cannot use an approval token: a person promotes the capability")
 	}
 	if _, err := a.planner(req.discovery()); err != nil {
 		return tenantBinding{}, err
@@ -196,6 +201,7 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 			Similarity:     1,
 			StabilityScore: stabilityRankScore(cand.Stability),
 			ReadOnly:       isReadOnlyCapability(prog.Capability()),
+			Approved:       a.approvedByPerson(entry) == nil,
 			Stability:      cand.Stability,
 			Entry:          cand,
 		}
@@ -210,22 +216,15 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 		}
 	}
 
-	// A revision that drifted steps aside for another revision of the same
-	// capability, normally the one distilled after the drift.
-	current := map[string]bool{}
-	for _, m := range slices.Concat(exactMatches, semanticMatches) {
-		current[m.CapabilityID] = current[m.CapabilityID] || m.Entry.DriftedAt == ""
-	}
-	superseded := func(m TaskMatch) bool { return m.Entry.DriftedAt != "" && current[m.CapabilityID] }
-	exactMatches = slices.DeleteFunc(exactMatches, superseded)
-	semanticMatches = slices.DeleteFunc(semanticMatches, superseded)
+	exactMatches, semanticMatches = preferReviewed(exactMatches, semanticMatches, req.Unattended)
 
-	// The closest intent wins; stability only chooses between candidates that
-	// fit about equally well.
+	// The closest intent wins, then a revision a person approved; stability only
+	// chooses between candidates that fit about equally well.
 	sortMatches := func(list []TaskMatch) {
 		slices.SortStableFunc(list, func(x, y TaskMatch) int {
 			return cmp.Or(
 				cmp.Compare(math.Round(y.Similarity*10), math.Round(x.Similarity*10)),
+				approvedFirst(x, y),
 				cmp.Compare(y.StabilityScore, x.StabilityScore),
 				cmp.Compare(y.Similarity, x.Similarity),
 				compareRevisions(y.Revision, x.Revision),
@@ -249,6 +248,39 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 		return &m, nil
 	}
 	return nil, nil
+}
+
+func approvedFirst(x, y TaskMatch) int {
+	switch {
+	case x.Approved == y.Approved:
+		return 0
+	case x.Approved:
+		return -1
+	}
+	return 1
+}
+
+// preferReviewed drops the matches that a better revision of the same capability
+// supersedes. Anyone who can reach the host may register a draft under an
+// approved ID and any revision number, so while a revision a person promoted
+// still fits the task and has not drifted, no draft of that capability runs in
+// its place. A drifted revision steps aside for another one, normally the draft
+// distilled after the drift; an unattended task never runs a draft, so there the
+// approved revision stays.
+func preferReviewed(exact, semantic []TaskMatch, unattended bool) ([]TaskMatch, []TaskMatch) {
+	reviewed, current := map[string]bool{}, map[string]bool{}
+	for _, m := range slices.Concat(exact, semantic) {
+		drifted := m.Entry.DriftedAt != ""
+		reviewed[m.CapabilityID] = reviewed[m.CapabilityID] || m.Approved && (unattended || !drifted)
+		current[m.CapabilityID] = current[m.CapabilityID] || !drifted
+	}
+	superseded := func(m TaskMatch) bool {
+		if reviewed[m.CapabilityID] {
+			return !m.Approved
+		}
+		return m.Entry.DriftedAt != "" && current[m.CapabilityID]
+	}
+	return slices.DeleteFunc(exact, superseded), slices.DeleteFunc(semantic, superseded)
 }
 
 // compareRevisions orders numeric revisions by value, so 10 follows 9.
@@ -459,7 +491,7 @@ func (a *App) admitTaskMatch(req TaskRunRequest, match *TaskMatch) error {
 			return fmt.Errorf("mutating capability %s revision %s contains change-effect steps and requires exact capability_id confirmation and human approval", match.CapabilityID, match.Revision)
 		}
 		if req.ApprovalTokenPath != "" {
-			if _, err := a.PromoteCatalogWithToken(match.CapabilityID, match.Revision, req.ApprovalTokenPath, req.ApproversPath); err != nil {
+			if _, err := a.PromoteCatalogWithToken(match.CapabilityID, match.Revision, req.ApprovalTokenPath, ""); err != nil {
 				return fmt.Errorf("mutating capability %s revision %s approval token rejected: %w", match.CapabilityID, match.Revision, err)
 			}
 		}

@@ -193,6 +193,9 @@ func hostAgentSocket(ctx context.Context, a *app.App, root string, stderr io.Wri
 	if err != nil {
 		return skip(err)
 	}
+	if mode == app.AgentModeYolo {
+		_, _ = fmt.Fprintln(stderr, "jarvis serve: JARVIS_AGENT_MODE=yolo: agents on this host's socket may promote capabilities and write stored inputs")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {

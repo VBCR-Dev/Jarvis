@@ -90,7 +90,7 @@ func TestPreLoopCatalogRouterFiltersDraftRevokedAndAgentPromoted(t *testing.T) {
 
 	// 2. Revoked entry: must be skipped.
 	revoked := putTestCapability(t, a, "bank.revoked", "1", "jarvis-bank", "Look up member balance", params)
-	if err := a.Catalog().Approve(revoked.ID, revoked.Revision, revoked.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(revoked.ID, revoked.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.Catalog().Revoke(revoked.ID, revoked.Revision, revoked.SHA256); err != nil {

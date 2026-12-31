@@ -83,7 +83,7 @@ func approvedBalance(t *testing.T, a *App) catalog.Entry {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Catalog().Approve(entry.ID, entry.Revision, entry.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(entry.ID, entry.Revision); err != nil {
 		t.Fatal(err)
 	}
 	return entry

@@ -344,11 +344,11 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 ./build/jarvis run --tenant north --task 'Get the member balance' --inputs scenarios/m1001.inputs.json
 ```
 
-- **Matching:** the same wording (ignoring case and spacing), `--capability-id`, or a token similarity of at least `--threshold` (0.55). If the wording fits two capabilities exactly, name one. The similarity is word overlap with a small synonym table, not a language model, so check the reported `capability_id`. Only registered, unrevoked capabilities that the tenant's policy accepts are candidates.
+- **Matching:** the same wording (ignoring case and spacing), `--capability-id`, or a token similarity of at least `--threshold` (0.55). If the wording fits two capabilities exactly, name one. The similarity is word overlap with a small synonym table, not a language model, so check the reported `capability_id`. Only registered, unrevoked capabilities that the tenant's policy accepts are candidates. While a revision a person promoted still fits and has not drifted, no draft of the same capability runs in its place, whatever its number.
 - **Changes:** a capability that changes an account runs only with `--capability-id`, and still stops for approval of the exact action.
 - **Verification:** each replay needs an acceptance contract. Jarvis knows the contracts of the bundled bank scenarios; for anything else pass `--contract`.
 - **Drift:** if a read-only replay cannot find one of its controls, it is stopped, the drift is counted against that revision, and the task is discovered again. The new draft revision is preferred from then on. Any other failure is returned and nothing is discovered.
-- **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted is refused. A good replay record ranks a revision higher but does not replace that approval.
+- **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted, or that has no promotion record, is refused. A good replay record ranks a revision higher but does not replace that approval.
 
 Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. Two Jarvis processes that write it at the same moment can lose one update; the catalog itself is not affected.
 

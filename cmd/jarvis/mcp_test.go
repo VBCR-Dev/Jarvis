@@ -556,3 +556,22 @@ func TestPluginManifestIsWhatManviLoads(t *testing.T) {
 		t.Fatalf("root = %q (%v)", root, err)
 	}
 }
+
+// A workbench opened from a shell that exports the yolo mode serves its agents
+// in it, so the host has to say so.
+func TestStdioHostReportsAYoloAgentSocket(t *testing.T) {
+	if !mcpserver.SocketsSupported() {
+		t.Skip("needs authenticated unix sockets")
+	}
+	t.Setenv("JARVIS_LOG_DIR", t.TempDir())
+	for mode, want := range map[string]bool{"yolo": true, "": false} {
+		t.Setenv("JARVIS_AGENT_MODE", mode)
+		var stdout, stderr lockedBuffer
+		if err := runArgs([]string{"serve", "--root", t.TempDir()}, strings.NewReader(""), &stdout, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(stderr.String(), "JARVIS_AGENT_MODE=yolo"); got != want {
+			t.Errorf("mode %q: reported yolo = %v; stderr: %s", mode, got, stderr.String())
+		}
+	}
+}

@@ -98,7 +98,7 @@ func TestFindApprovedCapabilityUsesTheApprovedRevision(t *testing.T) {
 	params := []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}}
 	for _, revision := range []string{"9", "10"} {
 		e := putTestCapability(t, a, "bank.balance", revision, "jarvis-bank", "Look up member balance", params)
-		if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+		if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
 			t.Fatal(err)
 		}
 	}
