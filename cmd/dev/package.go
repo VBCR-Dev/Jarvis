@@ -148,6 +148,9 @@ func checkPins(ctx context.Context, manvi, dc, gusset string) error {
 	if err := checkUpstreamPinsAgree(manvi, dc, pins); err != nil {
 		return err
 	}
+	if err := checkCompatDigest(".", dc); err != nil {
+		return err
+	}
 	return checkGoModuleMatchesPin(ctx, manvi, pins.Manvi)
 }
 
@@ -178,7 +181,7 @@ func checkUpstreamPinsAgree(manvi, dc string, pins lock) error {
 	if err != nil {
 		return fmt.Errorf("DevCouncil setup-gusset action: %w", err)
 	}
-	if !strings.Contains(string(action), "ref: "+pins.Gusset.Revision+"\n") {
+	if !strings.Contains(normalizeNewlines(action), "ref: "+pins.Gusset.Revision+"\n") {
 		return fmt.Errorf("DevCouncil's setup-gusset action does not pin gusset %s, which upstream.lock.json pins", pins.Gusset.Revision)
 	}
 	return nil
@@ -219,7 +222,10 @@ func bootstrap(ctx context.Context, manvi, dc, gusset, bundles string) error {
 			return err
 		}
 		defer os.RemoveAll(tmp)
-		if _, err := git(ctx, ".", "clone", "--no-checkout", origin, tmp); err != nil {
+		// The pin is bytes, and some of them are embedded and hashed
+		// (dc-compat's schema manifest), so Git for Windows' default
+		// line-ending conversion is turned off for these checkouts.
+		if _, err := git(ctx, ".", "clone", "--no-checkout", "-c", "core.autocrlf=false", origin, tmp); err != nil {
 			return err
 		}
 		if _, err := git(ctx, tmp, "checkout", "--detach", p.pin.Revision); err != nil {
@@ -367,6 +373,12 @@ func bundleMacAppWithSigner(root, version string, getenv func(string) string, wa
 	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644); err != nil {
 		return err
 	}
+	// A signature from an earlier signed build does not cover the files just
+	// written: left behind, an unsigned rebuild would ship a bundle macOS
+	// reports as damaged rather than unsigned.
+	if err := os.RemoveAll(filepath.Join(contents, "_CodeSignature")); err != nil {
+		return err
+	}
 	identity := strings.TrimSpace(getenv("JARVIS_MACOS_SIGN_IDENTITY"))
 	if identity == "" {
 		if isTruthyEnv(getenv("JARVIS_MACOS_SIGN_REQUIRED")) {
@@ -463,7 +475,7 @@ func packageBuild(root, version string) (err error) {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, name := range shippedBinaries {
 		if err := add(filepath.Join(root, "build", name+suffix), filepath.Join("build", name+suffix)); err != nil {
 			return err
 		}
@@ -667,7 +679,7 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 		suffix = ".exe"
 	}
 	var inputs []string
-	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, name := range shippedBinaries {
 		inputs = append(inputs, filepath.Join(root, "build", name+suffix))
 	}
 	for _, p := range pins.checkouts("", "", "") {

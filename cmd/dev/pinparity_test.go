@@ -81,3 +81,37 @@ func TestPinParity_DetectsLagOverflow(t *testing.T) {
 		t.Fatalf("expected lag overflow error, got: %v", problems)
 	}
 }
+
+// What was asked for and could not be read must not pass as checked.
+func TestPinParity_RefusesInputItCannotRead(t *testing.T) {
+	dir := makeJarvisFixture(t, validJarvisLock, validJarvisGoMod)
+	absent := filepath.Join(dir, "absent.json")
+	if problems := checkPinParity(pinParityOptions{Root: dir, ManifestPath: absent}); len(problems) != 1 || !strings.Contains(problems[0], "cannot read manifest") {
+		t.Fatalf("missing manifest: %q", problems)
+	}
+	problems := checkPinParity(pinParityOptions{Root: dir, LocalWorkspace: t.TempDir()})
+	if len(problems) != 3 || !strings.Contains(problems[0], "cannot measure how far the DevCouncil pin lags") {
+		t.Fatalf("workspace without checkouts: %q", problems)
+	}
+}
+
+func TestPinParity_ComparesARunningTrainAndNotesAPausedOne(t *testing.T) {
+	dir := makeJarvisFixture(t, validJarvisLock, validJarvisGoMod)
+	manifest := filepath.Join(dir, "train.json")
+	check := func(paused string) (problems, notes []string) {
+		body := `{"train_id":"t1",` + paused + `"upstreams":{"Manvi":{"commit":"` + strings.Repeat("1", 40) + `"},"gusset":{"commit":"` + strings.Repeat("2", 40) + `"}}}`
+		if err := os.WriteFile(manifest, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		problems = checkPinParity(pinParityOptions{Root: dir, ManifestPath: manifest, Notes: func(n string) { notes = append(notes, n) }})
+		return problems, notes
+	}
+	problems, _ := check("")
+	if len(problems) != 2 || !strings.Contains(problems[0], "pins Manvi") || !strings.Contains(problems[1], "pins gusset") {
+		t.Fatalf("running train: %q, want both mismatches in a fixed order", problems)
+	}
+	problems, notes := check(`"paused":true,"pause_reason":"no credentials",`)
+	if len(problems) != 0 || !strings.Contains(strings.Join(notes, "\n"), "no credentials") {
+		t.Fatalf("paused train: problems %q, notes %q", problems, notes)
+	}
+}

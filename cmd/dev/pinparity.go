@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -26,7 +31,12 @@ var (
 )
 
 type trainManifest struct {
-	LagLimits struct {
+	// A paused train's revisions are the baseline it stopped at, not the pins
+	// its consumers should hold.
+	Paused      bool   `json:"paused"`
+	TrainID     string `json:"train_id"`
+	PauseReason string `json:"pause_reason"`
+	LagLimits   struct {
 		MaxCommits int `json:"max_commits"`
 	} `json:"lag_limits"`
 	Toolchains struct {
@@ -45,24 +55,32 @@ type pinParityOptions struct {
 	LocalWorkspace string
 	MaxLag         int
 	LagOverrides   map[string]int
+	// Notes, when set, receives what was not compared and why, so a pass does
+	// not read as more than was checked.
+	Notes func(string)
 }
 
-func measureLocalCommitLag(repoDir, pinnedSHA string) (int, bool) {
-	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
-		return 0, false
-	}
-	out, err := exec.Command("git", "-C", repoDir, "rev-list", "--count", pinnedSHA+"..HEAD").Output()
+func measureLocalCommitLag(repoDir, pinnedSHA string) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := gitStdout(ctx, repoDir, "rev-list", "--count", pinnedSHA+"..HEAD")
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return strconv.Atoi(strings.TrimSpace(string(out)))
 }
 
+// checkPinParity compares Jarvis's own pins with each other: upstream.lock.json
+// against the versions go.mod requires of all three upstreams, and the Go
+// toolchain. It needs no checkout. check-pins is the check of the checkouts.
+//
+// A release-train manifest and local sibling checkouts are compared only when
+// named. What was asked for and could not be read is a problem, never a pass.
 func checkPinParity(opts pinParityOptions) []string {
+	note := opts.Notes
+	if note == nil {
+		note = func(string) {}
+	}
 	var problems []string
 	expectedGo := defaultGoVersion
 	expectedTC := defaultGoToolchain
@@ -72,26 +90,30 @@ func checkPinParity(opts pinParityOptions) []string {
 	}
 
 	var manifest *trainManifest
-	manifestPath := opts.ManifestPath
+	manifestPath, explicit := opts.ManifestPath, opts.ManifestPath != ""
 	if manifestPath == "" && opts.LocalWorkspace != "" {
 		manifestPath = filepath.Join(opts.LocalWorkspace, "DevCouncil", "release-train.json")
 	}
-	if manifestPath != "" {
-		if raw, err := os.ReadFile(manifestPath); err == nil {
-			var m trainManifest
-			if err := json.Unmarshal(raw, &m); err != nil {
-				problems = append(problems, fmt.Sprintf("failed to parse manifest %s: %v", manifestPath, err))
-			} else {
-				manifest = &m
-				if m.Toolchains.Go != "" {
-					expectedGo = m.Toolchains.Go
-				}
-				if m.Toolchains.GoToolchain != "" {
-					expectedTC = m.Toolchains.GoToolchain
-				}
-				if opts.MaxLag <= 0 && m.LagLimits.MaxCommits > 0 {
-					maxLag = m.LagLimits.MaxCommits
-				}
+	if manifestPath == "" {
+		note("no release-train manifest given (--manifest); only Jarvis's own pins were compared")
+	} else if raw, err := os.ReadFile(manifestPath); errors.Is(err, fs.ErrNotExist) && !explicit {
+		note(fmt.Sprintf("no release-train manifest at %s; only Jarvis's own pins were compared", manifestPath))
+	} else if err != nil {
+		problems = append(problems, fmt.Sprintf("cannot read manifest: %v", err))
+	} else {
+		var m trainManifest
+		if err := json.Unmarshal(raw, &m); err != nil {
+			problems = append(problems, fmt.Sprintf("failed to parse manifest %s: %v", manifestPath, err))
+		} else {
+			manifest = &m
+			if m.Toolchains.Go != "" {
+				expectedGo = m.Toolchains.Go
+			}
+			if m.Toolchains.GoToolchain != "" {
+				expectedTC = m.Toolchains.GoToolchain
+			}
+			if opts.MaxLag <= 0 && m.LagLimits.MaxCommits > 0 {
+				maxLag = m.LagLimits.MaxCommits
 			}
 		}
 	}
@@ -110,8 +132,9 @@ func checkPinParity(opts pinParityOptions) []string {
 		"Manvi":      l.Manvi.Revision,
 		"gusset":     l.Gusset.Revision,
 	}
-	for name, sha := range lockPins {
-		if !reSHA40.MatchString(sha) {
+	names := slices.Sorted(maps.Keys(lockPins))
+	for _, name := range names {
+		if sha := lockPins[name]; !reSHA40.MatchString(sha) {
 			problems = append(problems, fmt.Sprintf("upstream.lock.json: %s revision %q is not a 40-char lowercase SHA", name, sha))
 		}
 	}
@@ -148,7 +171,8 @@ func checkPinParity(opts pinParityOptions) []string {
 		"Manvi":      "github.com/bharathvbcr/Manvi/manvi",
 		"gusset":     "github.com/bharathvbcr/gusset",
 	}
-	for name, modPath := range moduleMap {
+	for _, name := range names {
+		modPath := moduleMap[name]
 		ver, ok := requires[modPath]
 		if !ok {
 			problems = append(problems, fmt.Sprintf("go.mod: missing require for %s", modPath))
@@ -163,8 +187,11 @@ func checkPinParity(opts pinParityOptions) []string {
 		}
 	}
 
-	if manifest != nil {
-		for name, sha := range lockPins {
+	if manifest != nil && manifest.Paused {
+		note(fmt.Sprintf("release train %q is paused, so its revisions were not compared: %s", manifest.TrainID, manifest.PauseReason))
+	} else if manifest != nil {
+		for _, name := range names {
+			sha := lockPins[name]
 			if up, ok := manifest.Upstreams[name]; ok && up.Commit != "" && sha != up.Commit {
 				problems = append(problems, fmt.Sprintf(
 					"manifest mismatch: upstream.lock.json pins %s at %s but release-train manifest expects %s",
@@ -174,18 +201,24 @@ func checkPinParity(opts pinParityOptions) []string {
 		}
 	}
 
-	for name, sha := range lockPins {
+	if opts.LagOverrides == nil && opts.LocalWorkspace == "" {
+		note("no sibling checkouts given (--local-workspace); how far the pins lag their upstreams was not measured")
+		return problems
+	}
+	for _, name := range names {
+		sha := lockPins[name]
 		if !reSHA40.MatchString(sha) {
 			continue
 		}
-		var lag int
-		var have bool
-		if opts.LagOverrides != nil {
-			lag, have = opts.LagOverrides[name]
-		} else if opts.LocalWorkspace != "" {
-			lag, have = measureLocalCommitLag(filepath.Join(opts.LocalWorkspace, name), sha)
+		lag, measured := opts.LagOverrides[name]
+		if !measured {
+			var err error
+			if lag, err = measureLocalCommitLag(filepath.Join(opts.LocalWorkspace, name), sha); err != nil {
+				problems = append(problems, fmt.Sprintf("cannot measure how far the %s pin lags: %v", name, err))
+				continue
+			}
 		}
-		if have && lag > maxLag {
+		if lag > maxLag {
 			problems = append(problems, fmt.Sprintf(
 				"upstream %s pin %s lags HEAD by %d commits (limit: %d)",
 				name, sha[:12], lag, maxLag,

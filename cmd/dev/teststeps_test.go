@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// manviGo stands for isolateManvi's copy of the Manvi checkout in plan tests.
+const manviGo = "/cache/jarvis/manvi-test/run-1/Manvi"
+
 // dc-verify's json_contract audits DevCouncil's Go host and fails, by design,
 // when there is none. `dev test` ran it without one, so it failed on every
 // clean bootstrap. The plan must build the host first and hand it over.
@@ -19,7 +22,7 @@ func TestTestStepsBuildTheDevCouncilHostBeforeDcVerify(t *testing.T) {
 	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
 	host := filepath.Join(t.TempDir(), "devcouncil")
 	engine := []string{"CGO_ENABLED=1", "CGO_LDFLAGS=-L/x", "CGO_CFLAGS=-DKEY=1"}
-	steps := testSteps(root, manvi, dc, host, engine)
+	steps := testSteps(root, manvi, manviGo, dc, host, engine)
 
 	build := slices.IndexFunc(steps, func(s testStep) bool {
 		return s.name == "go" && slices.Contains(s.args, "./cmd/devcouncil")
@@ -65,7 +68,7 @@ func TestDevCouncilHostBuildsUnderAnEnclosingWorkspace(t *testing.T) {
 	writeFixture(t, orchestrator, "cmd/devcouncil/main.go", []byte("package main\n\nfunc main() {}\n"))
 	host := filepath.Join(t.TempDir(), "devcouncil")
 
-	steps := testSteps(root, manvi, dc, host, nil)
+	steps := testSteps(root, manvi, manviGo, dc, host, nil)
 	i := slices.IndexFunc(steps, func(s testStep) bool { return slices.Contains(s.args, "./cmd/devcouncil") })
 	if i < 0 {
 		t.Fatal("plan has no host build")
@@ -125,7 +128,7 @@ func TestLintStepsIncludeAllFourChecksAndValidateWithoutCycles(t *testing.T) {
 
 func TestTestStepsIncludeAllLintChecksAndOrderClippyAfterGoJarvis(t *testing.T) {
 	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
-	steps := testSteps(root, manvi, dc, "/tmp/h/devcouncil", nil)
+	steps := testSteps(root, manvi, manviGo, dc, "/tmp/h/devcouncil", nil)
 	for _, serial := range []bool{false, true} {
 		if err := validateSteps(steps, serial); err != nil {
 			t.Fatalf("testSteps validateSteps(serial=%v): %v", serial, err)
@@ -254,7 +257,7 @@ func TestTestStepsRunsCheckSpecsAfterDevCouncilHost(t *testing.T) {
 	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
 	host := filepath.Join(t.TempDir(), "devcouncil")
 	for _, hostEnv := range [][]string{nil, {"CGO_ENABLED=1", "CGO_LDFLAGS=-L/x", "CGO_CFLAGS=-DKEY=1"}} {
-		steps := testSteps(root, manvi, dc, host, hostEnv)
+		steps := testSteps(root, manvi, manviGo, dc, host, hostEnv)
 		for _, serial := range []bool{false, true} {
 			if err := validateSteps(steps, serial); err != nil {
 				t.Fatalf("hostEnv=%v serial=%v: %v", hostEnv, serial, err)
@@ -283,7 +286,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 	host := filepath.Join(t.TempDir(), "devcouncil")
 	engine := []string{"CGO_ENABLED=1", "CGO_LDFLAGS=-L/x", "CGO_CFLAGS=-DKEY=1"}
 
-	withEngine := testSteps(root, manvi, dc, host, engine)
+	withEngine := testSteps(root, manvi, manviGo, dc, host, engine)
 	for _, serial := range []bool{false, true} {
 		if err := validateSteps(withEngine, serial); err != nil {
 			t.Fatalf("with engine serial=%v: %v", serial, err)
@@ -295,7 +298,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		args []string
 	}{
 		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}},
-		{"gusset-manvi", filepath.Join(manvi, "manvi"), []string{"test", "-count=1", "./gussetcheck", "./serve"}},
+		{"gusset-manvi", filepath.Join(manviGo, "manvi"), []string{"test", "-count=1", "./gussetcheck", "./serve"}},
 		{"gusset-check", root, []string{"run", "./cmd/jarvis", "gusset-check"}},
 	}
 	for _, want := range wantSteps {
@@ -307,8 +310,12 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		if s.name != "go" || s.dir != want.dir || !slices.Equal(s.args, want.args) {
 			t.Fatalf("step %q = %+v, want dir=%q args=%q", want.id, s, want.dir, want.args)
 		}
-		if !slices.Equal(s.env, engine) {
-			t.Fatalf("step %q env = %q, want exact match %q", want.id, s.env, engine)
+		wantEnv := engine
+		if want.id == "gusset-manvi" {
+			wantEnv = append(isolatedManviEnv(manvi), engine...)
+		}
+		if !slices.Equal(s.env, wantEnv) {
+			t.Fatalf("step %q env = %q, want exact match %q", want.id, s.env, wantEnv)
 		}
 	}
 
@@ -323,7 +330,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 	}
 
 	for _, emptyEnv := range [][]string{nil, {}} {
-		withoutEngine := testSteps(root, manvi, dc, host, emptyEnv)
+		withoutEngine := testSteps(root, manvi, manviGo, dc, host, emptyEnv)
 		for _, want := range wantSteps {
 			if slices.IndexFunc(withoutEngine, func(s testStep) bool { return s.id == want.id }) >= 0 {
 				t.Fatalf("plan with empty hostEnv=%v unexpectedly included cgo step %q", emptyEnv, want.id)
@@ -334,7 +341,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 
 func TestTestStepsIncludeSafeFileRuntimeTests(t *testing.T) {
 	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
-	steps := testSteps(root, manvi, dc, "/tmp/h/devcouncil", nil)
+	steps := testSteps(root, manvi, manviGo, dc, "/tmp/h/devcouncil", nil)
 	for _, serial := range []bool{false, true} {
 		if err := validateSteps(steps, serial); err != nil {
 			t.Fatalf("validateSteps(serial=%v): %v", serial, err)
@@ -343,6 +350,9 @@ func TestTestStepsIncludeSafeFileRuntimeTests(t *testing.T) {
 	manviIdx := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "go-manvi" })
 	if manviIdx < 0 {
 		t.Fatal("testSteps missing go-manvi")
+	}
+	if s := steps[manviIdx]; s.dir != filepath.Join(manviGo, "manvi") || !slices.Contains(s.env, "GOWORK=off") {
+		t.Fatalf("go-manvi runs in %q with env %q, want the isolated checkout with GOWORK=off", s.dir, s.env)
 	}
 	for _, pkg := range []string{"./internal/treefile", "./internal/winpath"} {
 		if !slices.Contains(steps[manviIdx].args, pkg) {
