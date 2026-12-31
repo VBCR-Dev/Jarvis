@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
 - `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.
 - Local desktop memory (`jarvis.memory.*`), profiles and policies for applications beyond the bank, and `jarvis browser-check`.
-- Agents may not set `base_url` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
+- Agents may not set `provider`, `base_url`, `assist_provider` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
 - `jarvis-safety` crate and `desktop/gusset-umbrella`: one archive holding DevCouncil's engine and the `jarvis.safety` opcode, built from a checked-in lockfile that `dev audit` covers.
 - Qualification operator bridge (`internal/qualifybridge`): a loopback page behind a bearer token for takeover, human acts, handback and digest-bound approval, used by `cmd/qualify --interactive` and `jarvis serve --qualify-bridge` (terminal only). New scenarios `session-expired`, `visual-click` and `uncertain-delivery`, and `--compare` for finished reports.
 - `dev test` fails when `evidence/build-verification.json` names other upstream revisions than `upstream.lock.json`.

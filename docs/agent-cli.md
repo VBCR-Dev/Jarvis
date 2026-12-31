@@ -255,10 +255,11 @@ underscores (`jarvis_run_list`), for clients that allow no dots.
   operations admitted: a person's decisions stay refused, `run.control` takes
   only the safe kinds, and path params must resolve inside the root and outside
   `.local/`.
-- `base_url` (`jarvis.discovery.start`, `jarvis.task.run`) and `assist_base_url`
-  (`jarvis.run.start`) are refused outside yolo mode, because they choose which
-  host is sent the screen. A person sets them with the CLI flags or
-  `.local/model-profile.json`.
+- `provider` and `base_url` (`jarvis.discovery.start`, `jarvis.task.run`), and
+  `assist_provider` and `assist_base_url` (`jarvis.run.start`), are refused
+  outside yolo mode, because they choose which host is sent the screen. Only the
+  fixture providers, which send nothing, may be named. A person sets the others
+  with the CLI flags or `.local/model-profile.json`.
 - A refused or failed operation is a tool result with `isError: true` and
   `{"op","code","message"}`. A JSON-RPC error means the message was malformed.
 - Background operations are polled to their result. `jarvis.frame.get` returns

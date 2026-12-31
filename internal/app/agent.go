@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -89,8 +90,9 @@ type opPolicy struct {
 	// inside the product root and outside its private .local state.
 	paths []string
 	// personal names the params only a person may set: they choose which host
-	// is sent the screen and the task. Yolo mode may set them; every host but a
-	// loopback one still needs a key bound to it.
+	// is sent the screen and the task. A fixture provider sends nothing, so an
+	// agent may name one. Yolo mode may set them all; every host but a loopback
+	// one still needs a key bound to it.
 	personal []string
 }
 
@@ -129,7 +131,7 @@ var agentOps = map[string]opPolicy{
 	// disclosure, not a skipped approval, and no run needs it: runs read
 	// inputs through --inputs. It stays refused in every mode.
 	"jarvis.inputs.get":        {class: OpHumanOnly},
-	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path"}, personal: []string{"assist_base_url"}},
+	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path"}, personal: []string{"assist_base_url", "assist_provider"}},
 	"jarvis.run.list":          {class: OpProcessScoped},
 	"jarvis.run.get":           {class: OpProcessScoped},
 	"jarvis.run.control":       {class: OpProcessScoped},
@@ -139,9 +141,9 @@ var agentOps = map[string]opPolicy{
 	"jarvis.evidence.verify":   {class: OpProcessScoped, async: true},
 	"jarvis.job.get":           {class: OpProcessScoped},
 	"jarvis.job.cancel":        {class: OpProcessScoped},
-	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session", "contract_path"}, personal: []string{"base_url"}},
+	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session", "contract_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
-	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path"}, personal: []string{"base_url"}},
+	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.task.get":          {class: OpProcessScoped},
 	"jarvis.task.cancel":       {class: OpProcessScoped},
 	"jarvis.voice.start":       {class: OpHumanOnly, live: true},
@@ -261,7 +263,7 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 		return refuse(serve.ErrBadRequest, "%s params: %v", op, err)
 	}
 	for key, value := range fields {
-		if mode != AgentModeYolo && !isEmptyParam(value) && slices.ContainsFunc(p.personal, func(name string) bool { return strings.EqualFold(key, name) }) {
+		if mode != AgentModeYolo && !sendsNothing(value) && slices.ContainsFunc(p.personal, func(name string) bool { return strings.EqualFold(key, name) }) {
 			return refuse(ErrAgentRefused, "%s param %q chooses where the screen is sent, so only a person may set it: use the CLI flag or .local/model-profile.json", op, key)
 		}
 		for _, name := range p.paths {
@@ -282,10 +284,11 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	return nil
 }
 
-// isEmptyParam reports a value that decodes to an unset string.
-func isEmptyParam(value json.RawMessage) bool {
+// sendsNothing reports a value that is unset, or that names a recorded fixture
+// in place of a model.
+func sendsNothing(value json.RawMessage) bool {
 	var text string
-	return json.Unmarshal(value, &text) == nil && text == ""
+	return json.Unmarshal(value, &text) == nil && (text == "" || llmrouter.IsFixture(text))
 }
 
 // runDecisions are the ops, besides an unsafe jarvis.run.control, that decide

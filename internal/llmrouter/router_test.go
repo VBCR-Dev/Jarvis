@@ -243,6 +243,20 @@ func TestPriceOfNeverFallsBackToACheapTable(t *testing.T) {
 	if custom.Revision != CustomPriceRevision || custom.ZeroCost || custom.Prices.Rates.Input != 2 || custom.Prices.Rates.Output != 2000 {
 		t.Fatalf("custom rates = %+v", custom)
 	}
+	keyed := price(Target{Provider: OpenAICompat, Model: "m", Endpoint: "http://127.0.0.1:9/v1", KeyEnv: "GATEWAY_KEY"})
+	if keyed.Revision != CeilingPriceRevision || keyed.ZeroCost {
+		t.Fatalf("a keyed loopback gateway priced at %+v", keyed)
+	}
+	for _, provider := range []string{OpenAICompat, Ollama} {
+		if free := price(Target{Provider: provider, Model: "m", Endpoint: "http://127.0.0.1:9/v1"}); !free.ZeroCost {
+			t.Fatalf("a local server priced at %+v", free)
+		}
+	}
+	for variant, revision := range map[string]string{"": CatalogPriceRevision, ":free": CatalogPriceRevision, ":online": CeilingPriceRevision, ":nitro": CeilingPriceRevision, ":later": CeilingPriceRevision} {
+		if got := price(Target{Provider: OpenRouter, Model: "google/gemini-3.8-flash" + variant}); got.Revision != revision {
+			t.Errorf("variant %q priced by %s, want %s", variant, got.Revision, revision)
+		}
+	}
 	if anth := price(Target{Provider: Anthropic}); anth.Revision != CatalogPriceRevision || anth.Prices.Validate() != nil {
 		t.Fatalf("anthropic price = %+v", anth)
 	}

@@ -82,6 +82,14 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 		wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params[0]), AgentModeYolo), "")
 		wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params[1]), AgentModeDefault), "")
 	}
+	// Naming a provider picks its host just as well. A fixture has none.
+	for op, param := range map[string]string{"jarvis.discovery.start": "provider", "jarvis.task.run": "Provider", "jarvis.run.start": "assist_provider"} {
+		for value, code := range map[string]string{"openrouter": ErrAgentRefused, "ollama:llava": ErrAgentRefused, "local": ErrAgentRefused, "fixture": "", "stream-fixture": ""} {
+			params := json.RawMessage(`{"tenant":"north","` + param + `":"` + value + `"}`)
+			wantCode(t, a.AdmitAgentLive(op, params, AgentModeDefault), code)
+			wantCode(t, a.AdmitAgentLive(op, params, AgentModeYolo), "")
+		}
+	}
 	// Task and discovery contracts and fixtures are bounded like every path.
 	for _, params := range []string{`{"contract_path":".local/model-profile.json"}`, `{"contract_path":"/etc/hostname"}`, `{"fixture":"/etc/hostname"}`} {
 		for _, op := range []string{"jarvis.task.run", "jarvis.discovery.start"} {

@@ -364,7 +364,9 @@ func PriceOf(t Target) Price {
 		in, out := int64(math.Ceil(t.InputUSDPerMTok*1000)), int64(math.Ceil(t.OutputUSDPerMTok*1000))
 		return Price{Prices: budget.Prices{Rates: budget.Rates{Input: in, Output: out, CacheWrite: in, CacheRead: in}}, Revision: CustomPriceRevision}
 	}
-	if (IsLocal(t.Provider) || t.Provider == OpenAICompat) && IsLoopbackEndpoint(t.Endpoint) {
+	// A loopback openaicompat server that takes a key of its own may be a gateway
+	// to a billed vendor, so only an unkeyed one is known to be free.
+	if IsLoopbackEndpoint(t.Endpoint) && (IsLocal(t.Provider) || t.Provider == OpenAICompat && t.KeyEnv == "") {
 		return Price{Revision: LocalPriceRevision, ZeroCost: true}
 	}
 	if t.Provider == Gemini {
@@ -378,7 +380,12 @@ func PriceOf(t Target) Price {
 	routed := false
 	if provider == OpenRouter {
 		if vendor, name, ok := strings.Cut(model, "/"); ok {
-			name, _, _ = strings.Cut(name, ":")
+			// A variant can add to the vendor's price (":online" bills searches),
+			// so only those known not to keep the table's price.
+			name, variant, _ := strings.Cut(name, ":")
+			if variant != "" && variant != "free" && variant != "floor" {
+				vendor = ""
+			}
 			switch vendor {
 			case "google":
 				provider = Gemini
