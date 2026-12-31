@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -73,6 +74,7 @@ type App struct {
 	publishMu      sync.Mutex // serializes revision allocation
 	decideRouter   *decide.Router
 	tasks          taskRegistry
+	background     backgroundWork
 	// The two hooks stand in for a real run in tests.
 	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
@@ -348,6 +350,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, err
 		}
 	}
+	childenv.Withhold(profile.keyEnvs()...)
 	resolver := credentials.NewResolver()
 	llmrouter.RegisterCredentials(resolver)
 	ctx, cancel := context.WithCancel(ctx)
@@ -381,6 +384,7 @@ func (a *App) SetModelProfile(p ModelProfile) error {
 	if err != nil {
 		return err
 	}
+	childenv.Withhold(saved.keyEnvs()...)
 	a.mu.Lock()
 	a.modelProfile = saved
 	a.mu.Unlock()
@@ -450,6 +454,9 @@ func (a *App) Close() error {
 	}
 	if c != nil {
 		err = errors.Join(err, closeBroker(c))
+	}
+	if !a.background.close(5 * time.Second) {
+		err = errors.Join(err, errors.New("close left background work unfinished"))
 	}
 	err = errors.Join(err, a.closeMemoryStore())
 	return err
@@ -748,7 +755,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	var recorder *Recorder
 	// Runs once the session is closed, on every exit, so failed runs are
 	// remembered with the error they ended on.
-	defer func() { a.ingestFinishedRun(ctx, e, binding, "replay", recorder, failure) }()
+	defer func() { a.rememberRun(ctx, e, binding, "replay", recorder, failure) }()
 	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
 		Application:     binding.Profile.Application,

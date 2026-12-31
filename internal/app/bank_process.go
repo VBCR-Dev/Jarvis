@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 )
 
 type ownedBank struct {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -131,6 +132,29 @@ func DefaultModelProfile() ModelProfile {
 			},
 		},
 	}
+}
+
+// keyEnvs names the variables the profile takes keys from.
+func (p ModelProfile) keyEnvs() []string {
+	names := []string{p.Planner.KeyEnv, p.Decider.KeyEnv}
+	for _, b := range p.Decider.Backends {
+		names = append(names, b.KeyEnv)
+	}
+	if p.Decider.Shadow != nil {
+		names = append(names, p.Decider.Shadow.KeyEnv)
+	}
+	return names
+}
+
+// newScrubber removes every credential this App can hold: the resolver's, and
+// those the profile names in key_env, which no resolver slot has.
+func (a *App) newScrubber() *credentials.Scrubber {
+	s := credentials.NewScrubber()
+	s.WatchAll(a.credentials)
+	for _, name := range a.ModelProfile().keyEnvs() {
+		llmrouter.WatchKeyEnv(s, name)
+	}
+	return s
 }
 
 func modelProfilePath(root string) string {

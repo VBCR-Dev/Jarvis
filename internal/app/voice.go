@@ -118,10 +118,7 @@ func (a *App) configureVoice(register opRegistrar) error {
 // scrubVoiceText redacts resolved credentials from voice transcripts and error
 // strings. It cannot recognise other sensitive speech, such as a member's data.
 func (a *App) scrubVoiceText(text string) string {
-	scrubber := credentials.NewScrubber()
-	if a.credentials != nil {
-		scrubber.WatchAll(a.credentials)
-	}
+	scrubber := a.newScrubber()
 	return scrubber.Clean(text)
 }
 

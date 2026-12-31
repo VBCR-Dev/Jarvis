@@ -380,8 +380,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		failure = errors.New("no unique enabled Back or Dismiss button is observed")
 		return
 	}
-	scrubber := credentials.NewScrubber()
-	scrubber.WatchAll(a.credentials)
+	scrubber := a.newScrubber()
 	clean = func(s string) string { return redactWatched(scrubber.Clean(s), privacy.Watched) }
 	evidence := AssistanceEvidence{Role: RoleDecider, EligibleTargets: eligible}
 	defer func() {

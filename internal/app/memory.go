@@ -13,12 +13,17 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
-const memoryOpTimeout = 3 * time.Second
+const (
+	memoryOpTimeout = 3 * time.Second
+	// memoryIngestTimeout bounds remembering one run, which nobody waits for.
+	memoryIngestTimeout = 30 * time.Second
+	// memoryPromptTimeout is what a discovery waits for what is remembered.
+	memoryPromptTimeout = 200 * time.Millisecond
+)
 
 // MemoryStore opens (lazily) and returns Jarvis's dedicated SQLite memory store
 // at .local/memory/jarvis-memory.sqlite.
@@ -52,10 +57,7 @@ func (a *App) closeMemoryStore() error {
 }
 
 func (a *App) memoryCleaner(privacy computer.PrivacyPolicy) (func(string) string, memory.WriteGuard) {
-	scrubber := credentials.NewScrubber()
-	if a.credentials != nil {
-		scrubber.WatchAll(a.credentials)
-	}
+	scrubber := a.newScrubber()
 	watched := append([]string(nil), privacy.Watched...)
 	clean := func(text string) string {
 		if text == "" {
@@ -81,7 +83,17 @@ func (a *App) memoryCleaner(privacy computer.PrivacyPolicy) (func(string) string
 // Screenshot.Base64 is immediately cleared before any memory write.
 const minimal1x1PNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 
-func sanitizeObservationForMemory(o computer.Observation, privacy computer.PrivacyPolicy, clean func(string) string) (computer.Observation, error) {
+// Every field is cleaned whole, then cut to the store's bound, since a cut may
+// split a secret past recognition. One field the guard still refuses is left
+// out: it would make the store refuse the whole run.
+func sanitizeObservationForMemory(o computer.Observation, privacy computer.PrivacyPolicy, clean func(string) string, guard memory.WriteGuard) (computer.Observation, error) {
+	field := func(text string) string {
+		text = truncateForMemory(clean(text))
+		if guard.ValidateText("node", text) != nil {
+			return "[omitted]"
+		}
+		return text
+	}
 	// Never feed real screenshots into memory sanitization; supply a 1x1
 	// placeholder so computer.Sanitize runs its full node redaction pipeline.
 	o.Screenshot.Base64 = minimal1x1PNGBase64
@@ -93,22 +105,20 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 		return computer.Observation{}, err
 	}
 	sanitized.Screenshot.Base64 = ""
-	sanitized.Window.Title = clean(sanitized.Window.Title)
+	sanitized.Window.Title = field(sanitized.Window.Title)
 	for i := range sanitized.Nodes {
-		// Identities are cleaned with the text: one that happens to contain a
-		// watched value would make the store refuse the whole run.
-		sanitized.Nodes[i].ID = clean(sanitized.Nodes[i].ID)
+		sanitized.Nodes[i].ID = field(sanitized.Nodes[i].ID)
 		if sanitized.Nodes[i].Parent != nil {
-			v := clean(*sanitized.Nodes[i].Parent)
+			v := field(*sanitized.Nodes[i].Parent)
 			sanitized.Nodes[i].Parent = &v
 		}
-		sanitized.Nodes[i].Name = clean(sanitized.Nodes[i].Name)
+		sanitized.Nodes[i].Name = field(sanitized.Nodes[i].Name)
 		if sanitized.Nodes[i].Identifier != nil {
-			v := clean(*sanitized.Nodes[i].Identifier)
+			v := field(*sanitized.Nodes[i].Identifier)
 			sanitized.Nodes[i].Identifier = &v
 		}
 		if sanitized.Nodes[i].Value != nil {
-			v := clean(*sanitized.Nodes[i].Value)
+			v := field(*sanitized.Nodes[i].Value)
 			sanitized.Nodes[i].Value = &v
 		}
 	}
@@ -116,28 +126,30 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 }
 
 // readFramesForMemory reads redacted frame-NNNNNN.json files from an evidence
-// directory without modifying any files under evidence/private/<run_id>/.
-func readFramesForMemory(dir string, privacy computer.PrivacyPolicy, clean func(string) string) []memory.FrameSnapshot {
+// directory without modifying any files under evidence/private/<run_id>/. It
+// returns the newest ones, in order, up to as many nodes as the store keeps for
+// an application, and how many there are.
+func readFramesForMemory(ctx context.Context, dir string, privacy computer.PrivacyPolicy, clean func(string) string, guard memory.WriteGuard) ([]memory.FrameSnapshot, int) {
 	if dir == "" {
-		return nil
+		return nil, 0
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, "frame-") && strings.HasSuffix(name, ".json") {
+		if strings.HasPrefix(name, "frame-") && strings.HasSuffix(name, ".json") && validFramePrefix(strings.TrimSuffix(name, ".json")) {
 			names = append(names, name)
 		}
 	}
 	slices.Sort(names)
-	frames := make([]memory.FrameSnapshot, 0, len(names))
-	for _, name := range names {
-		prefix := strings.TrimSuffix(name, ".json")
-		if !validFramePrefix(prefix) {
-			continue
+	var frames []memory.FrameSnapshot
+	nodes := 0
+	for _, name := range slices.Backward(names) {
+		if nodes >= memory.DefaultMaxNodesPerApp || ctx.Err() != nil {
+			break
 		}
 		raw, err := readBounded(filepath.Join(dir, name), 2<<20)
 		if err != nil {
@@ -147,16 +159,18 @@ func readFramesForMemory(dir string, privacy computer.PrivacyPolicy, clean func(
 		if err := json.Unmarshal(raw, &obs); err != nil {
 			continue
 		}
-		sanitized, err := sanitizeObservationForMemory(obs, privacy, clean)
+		sanitized, err := sanitizeObservationForMemory(obs, privacy, clean, guard)
 		if err != nil {
 			continue
 		}
 		frames = append(frames, memory.FrameSnapshot{
-			FramePrefix: prefix,
+			FramePrefix: strings.TrimSuffix(name, ".json"),
 			Observation: sanitized,
 		})
+		nodes += len(sanitized.Nodes)
 	}
-	return frames
+	slices.Reverse(frames)
+	return frames, len(names)
 }
 
 // truncateForMemory keeps an error inside the store's per-field bound.
@@ -167,17 +181,32 @@ func truncateForMemory(s string) string {
 	return s
 }
 
+// rememberRun records a run once it has been reported finished. The run's caller
+// and Close's wait for the run never wait for the store.
+func (a *App) rememberRun(runCtx context.Context, e *runEntry, binding tenantBinding, kind string, recorder *Recorder, failure error) {
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
+	a.background.start(func(ctx context.Context) {
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return
+		}
+		a.ingestFinishedRun(ctx, timedOut, e, binding, kind, recorder, failure)
+	})
+}
+
 // ingestFinishedRun persists a finished replay or discovery run's redacted UI
 // nodes, locator hits, recoveries, and run summary into SQLite. It uses a
 // bounded timeout and never modifies evidence/private/<run_id>/ files.
 //
 // Memory is a convenience, never evidence: a failure to record is dropped so it
 // cannot change a run's result.
-func (a *App) ingestFinishedRun(runCtx context.Context, e *runEntry, binding tenantBinding, kind string, recorder *Recorder, failure error) {
+func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry, binding tenantBinding, kind string, recorder *Recorder, failure error) {
 	if e == nil {
 		return
 	}
-	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
+	ctx, cancel := context.WithTimeout(ctx, memoryIngestTimeout)
+	defer cancel()
 	errorText := ""
 	if failure != nil {
 		errorText = failure.Error()
@@ -208,7 +237,7 @@ func (a *App) ingestFinishedRun(runCtx context.Context, e *runEntry, binding ten
 	}
 
 	clean, guard := a.memoryCleaner(privacy)
-	frames := readFramesForMemory(view.EvidenceDir, privacy, clean)
+	frames, frameCount := readFramesForMemory(ctx, view.EvidenceDir, privacy, clean, guard)
 
 	var hits []evidence.LocatorHit
 	var recoveries []evidence.RecoveryApplied
@@ -247,8 +276,6 @@ func (a *App) ingestFinishedRun(runCtx context.Context, e *runEntry, binding ten
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), memoryOpTimeout)
-	defer cancel()
 	_ = store.IngestRun(ctx, memory.RunIngestion{
 		Profile: profileRec,
 		Run: memory.RunRecord{
@@ -262,10 +289,10 @@ func (a *App) ingestFinishedRun(runCtx context.Context, e *runEntry, binding ten
 			Outcome:            clean(outcome),
 			Finished:           true,
 			TimedOut:           timedOut,
-			ErrorText:          clean(truncateForMemory(errorText)),
+			ErrorText:          truncateForMemory(clean(errorText)),
 			Operator:           view.Operator,
 			EvidenceDir:        view.EvidenceDir,
-			FrameCount:         len(frames),
+			FrameCount:         frameCount,
 			StartedAt:          startedAt,
 			FinishedAt:         time.Now().UTC(),
 		},
@@ -328,12 +355,25 @@ func (a *App) memoryPromptContext(ctx context.Context, application, tenant, quer
 	if application == "" {
 		return ""
 	}
-	store, err := a.MemoryStore()
-	if err != nil {
+	qctx, cancel := context.WithTimeout(ctx, memoryPromptTimeout)
+	defer cancel()
+	// Opening the store can wait for another process much longer than that.
+	opened := make(chan *memory.Store, 1)
+	go func() {
+		store, err := a.MemoryStore()
+		if err != nil {
+			store = nil
+		}
+		opened <- store
+	}()
+	var store *memory.Store
+	select {
+	case store = <-opened:
+	case <-qctx.Done():
+	}
+	if store == nil {
 		return ""
 	}
-	qctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer cancel()
 	res, err := store.QueryContext(qctx, memory.QueryOptions{
 		Application:  application,
 		Tenant:       tenant,

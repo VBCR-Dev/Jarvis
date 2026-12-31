@@ -150,6 +150,7 @@ func TestMemoryIngestionAndPrivacyBoundary(t *testing.T) {
 	}
 
 	// Query via host-plane RPC ops.
+	a.background.wait(10 * time.Second)
 	resps := invokeServeRequests(t, a, []serve.Request{
 		{ID: "runs", Op: "jarvis.memory.runs", Params: json.RawMessage(`{"application":"jarvis-bank","tenant":"north"}`)},
 		{ID: "query", Op: "jarvis.memory.query", Params: json.RawMessage(`{"application":"jarvis-bank","tenant":"north"}`)},
@@ -442,8 +443,15 @@ func TestMemoryRemembersFailedRunsAndStaysClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	const secret = "sk-watched-value"
-	e := &runEntry{startedAt: time.Now(), view: RunView{RunID: "run-failed"}, privacy: computer.PrivacyPolicy{Watched: []string{secret, "run"}}}
-	a.ingestFinishedRun(context.Background(), e, binding, "replay", nil, fmt.Errorf("attach refused %s: %w", secret, context.DeadlineExceeded))
+	e := &runEntry{done: make(chan struct{}), startedAt: time.Now(), view: RunView{RunID: "run-failed"}, privacy: computer.PrivacyPolicy{Watched: []string{secret, "run"}}}
+	a.rememberRun(context.Background(), e, binding, "replay", nil, fmt.Errorf("attach refused %s: %w", secret, context.DeadlineExceeded))
+	if a.background.wait(20 * time.Millisecond) {
+		t.Fatal("the run was recorded before it was reported finished")
+	}
+	close(e.done)
+	if !a.background.wait(10 * time.Second) {
+		t.Fatal("the run was not recorded")
+	}
 	store, err := a.MemoryStore()
 	if err != nil {
 		t.Fatal(err)

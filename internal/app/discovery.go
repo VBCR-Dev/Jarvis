@@ -14,7 +14,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -228,7 +227,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		return
 	}
 	var recorder *Recorder
-	defer func() { a.ingestFinishedRun(ctx, e, binding, "discovery", recorder, failure) }()
+	defer func() { a.rememberRun(ctx, e, binding, "discovery", recorder, failure) }()
 	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.runOperator(e))
 	if err != nil {
 		failure = err
@@ -314,8 +313,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	e.expected, e.lock = pinned.request(e.view.EvidenceDir, digest(contract), capabilitySHA, s, s.Epoch)
 	e.mu.Unlock()
 	unattended := a.actsForAgent(a.runOperator(e))
-	scrubber := credentials.NewScrubber()
-	scrubber.WatchAll(a.credentials)
+	scrubber := a.newScrubber()
 	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
 	privacy.PID = s.Window.PID

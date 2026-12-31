@@ -103,6 +103,9 @@ type PurgeResult struct {
 	NodesDeleted     int64 `json:"nodes_deleted"`
 	SelectorsDeleted int64 `json:"selectors_deleted"`
 	ProfilesDeleted  int64 `json:"profiles_deleted"`
+	// Scrubbed is false when another process was using the database, so deleted
+	// text may stay in its write-ahead log until that is next emptied.
+	Scrubbed bool `json:"scrubbed"`
 }
 
 // ExportOptions configures explicit Markdown lesson export.
@@ -497,7 +500,7 @@ func (s *Store) Purge(ctx context.Context, opts PurgeOptions) (PurgeResult, erro
 			return out, err
 		}
 		out.QuirksDeleted, _ = res.RowsAffected()
-		return out, tx.Commit()
+		return out, s.commitPurge(ctx, tx, &out)
 	}
 
 	del := func(table string) (int64, error) {
@@ -542,7 +545,23 @@ func (s *Store) Purge(ctx context.Context, opts PurgeOptions) (PurgeResult, erro
 	if out.ProfilesDeleted, err = del("app_profiles"); err != nil {
 		return out, err
 	}
-	return out, tx.Commit()
+	return out, s.commitPurge(ctx, tx, &out)
+}
+
+// commitPurge commits a purge and removes what the deleted rows leave behind:
+// their words in the full-text index, which keeps a deleted row's terms until
+// it is merged, and their pages in the write-ahead log.
+func (s *Store) commitPurge(ctx context.Context, tx *sql.Tx, out *PurgeResult) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_quirks_fts(app_quirks_fts) VALUES ('rebuild')`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	var busy, logged, moved int
+	err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &moved)
+	out.Scrubbed = err == nil && busy == 0
+	return nil
 }
 
 // FormatPromptContext renders a bounded, fenced untrusted-reference block for

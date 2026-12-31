@@ -302,45 +302,6 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		return fmt.Errorf("upsert runs: %w", err)
 	}
 
-	if len(in.Frames) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO ui_nodes (
-				run_id, application, tenant, observation_id, frame_prefix,
-				node_id, role, name, identifier, ancestor_name, ui_path,
-				enabled, editable, value_redacted, seen_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`)
-		if err != nil {
-			return fmt.Errorf("prepare ui_nodes insert: %w", err)
-		}
-		seenAt := finishedAt.UTC().Format(timeLayout)
-		for _, f := range in.Frames {
-			paths, ancestors := buildNodePaths(f.Observation.Window.Title, f.Observation.Nodes)
-			for i, n := range f.Observation.Nodes {
-				idStr := ""
-				if n.Identifier != nil {
-					idStr = *n.Identifier
-				}
-				valStr := ""
-				if n.Value != nil {
-					valStr = *n.Value
-				}
-				if _, err := stmt.ExecContext(ctx,
-					in.Run.RunID, in.Run.Application, in.Run.Tenant,
-					f.Observation.ID, f.FramePrefix,
-					n.ID, n.Role, n.Name, idStr, ancestors[i], paths[i],
-					boolToInt(n.Enabled), boolToInt(n.Editable), valStr, seenAt,
-				); err != nil {
-					_ = stmt.Close()
-					return fmt.Errorf("insert ui_node: %w", err)
-				}
-			}
-		}
-		if err := stmt.Close(); err != nil {
-			return err
-		}
-	}
-
 	if len(in.LocatorHits) > 0 {
 		seenAt := finishedAt.UTC().Format(timeLayout)
 		for _, h := range in.LocatorHits {
@@ -383,7 +344,82 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 	if err := pruneBoundedTx(ctx, tx, in.Run.Application); err != nil {
 		return fmt.Errorf("prune bounded tables: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.ingestFrames(ctx, in, finishedAt)
+}
 
+// ingestBatchNodes bounds one transaction of nodes, so a long run neither loses
+// everything at its deadline nor holds the database from other processes.
+const ingestBatchNodes = 2000
+
+// ingestFrames adds the nodes of a run that is already recorded. Only the newest
+// frames are written, since the per-application cap would drop the others again.
+func (s *Store) ingestFrames(ctx context.Context, in RunIngestion, finishedAt time.Time) error {
+	frames := in.Frames
+	nodes := 0
+	for i := len(frames) - 1; i >= 0; i-- {
+		if nodes += len(frames[i].Observation.Nodes); nodes >= DefaultMaxNodesPerApp {
+			frames = frames[i:]
+			break
+		}
+	}
+	for len(frames) > 0 {
+		n := 0
+		for size := 0; n < len(frames) && size < ingestBatchNodes; n++ {
+			size += len(frames[n].Observation.Nodes)
+		}
+		if err := s.ingestFrameBatch(ctx, in.Run, frames[:n], finishedAt); err != nil {
+			return err
+		}
+		frames = frames[n:]
+	}
+	return nil
+}
+
+func (s *Store) ingestFrameBatch(ctx context.Context, run RunRecord, frames []FrameSnapshot, finishedAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO ui_nodes (
+			run_id, application, tenant, observation_id, frame_prefix,
+			node_id, role, name, identifier, ancestor_name, ui_path,
+			enabled, editable, value_redacted, seen_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare ui_nodes insert: %w", err)
+	}
+	defer stmt.Close()
+	seenAt := finishedAt.UTC().Format(timeLayout)
+	for _, f := range frames {
+		paths, ancestors := buildNodePaths(f.Observation.Window.Title, f.Observation.Nodes)
+		for i, n := range f.Observation.Nodes {
+			idStr := ""
+			if n.Identifier != nil {
+				idStr = *n.Identifier
+			}
+			valStr := ""
+			if n.Value != nil {
+				valStr = *n.Value
+			}
+			if _, err := stmt.ExecContext(ctx,
+				run.RunID, run.Application, run.Tenant,
+				f.Observation.ID, f.FramePrefix,
+				n.ID, n.Role, n.Name, idStr, ancestors[i], paths[i],
+				boolToInt(n.Enabled), boolToInt(n.Editable), valStr, seenAt,
+			); err != nil {
+				return fmt.Errorf("insert ui_node: %w", err)
+			}
+		}
+	}
+	if err := pruneBoundedTx(ctx, tx, run.Application); err != nil {
+		return fmt.Errorf("prune bounded tables: %w", err)
+	}
 	return tx.Commit()
 }
 

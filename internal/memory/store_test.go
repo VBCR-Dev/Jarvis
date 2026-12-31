@@ -1,12 +1,14 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -352,5 +354,79 @@ func TestStoreFilesAreOwnerOnly(t *testing.T) {
 		if info.Mode().Perm() != want {
 			t.Fatalf("%s mode = %v, want %v", name, info.Mode().Perm(), want)
 		}
+	}
+}
+
+// Deleting a row leaves its words in the full-text index and its pages in the
+// write-ahead log unless a purge clears both.
+func TestPurgeLeavesNoTrace(t *testing.T) {
+	for name, opts := range map[string]PurgeOptions{"all": {All: true}, "one tenant": {Application: "app", Tenant: "north"}} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "m.sqlite")
+			s, err := OpenPath(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			for _, tenant := range []string{"north", "south"} {
+				if _, err := s.UpsertQuirk(context.Background(), QuirkRecord{Application: "app", Tenant: tenant, Kind: "manual", Cue: "cue", Description: "zebra" + tenant + "word"}, WriteGuard{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := s.Purge(context.Background(), opts)
+			if err != nil || !out.Scrubbed {
+				t.Fatalf("purge = %+v, %v", out, err)
+			}
+			for _, suffix := range []string{"", "-wal"} {
+				raw, err := os.ReadFile(path + suffix)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				// FTS5 prefix-compresses terms, so look for the distinct tail.
+				if bytes.Contains(raw, []byte("northword")) {
+					t.Errorf("%s still holds purged text", "db"+suffix)
+				}
+			}
+			if !opts.All {
+				res, err := s.QueryContext(context.Background(), QueryOptions{Application: "app", Tenant: "south", Query: "zebrasouthword"})
+				if err != nil || len(res.Quirks) != 1 {
+					t.Fatalf("the other tenant's quirk is no longer found: %+v, %v", res, err)
+				}
+			}
+		})
+	}
+}
+
+// The deadline of a long run used to roll back everything known about it.
+func TestARunIsRecordedEvenWhenItsFramesAreNot(t *testing.T) {
+	s, err := OpenPath(filepath.Join(t.TempDir(), "m.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec(`CREATE TRIGGER full BEFORE INSERT ON ui_nodes WHEN new.frame_prefix = 'frame-000002' BEGIN SELECT RAISE(ABORT, 'no more'); END`); err != nil {
+		t.Fatal(err)
+	}
+	frame := func(prefix string) FrameSnapshot {
+		nodes := make([]computer.Node, ingestBatchNodes)
+		for i := range nodes {
+			nodes[i] = computer.Node{ID: strconv.Itoa(i), Role: "button", Name: "n"}
+		}
+		return FrameSnapshot{FramePrefix: prefix, Observation: computer.Observation{ID: prefix, Nodes: nodes}}
+	}
+	err = s.IngestRun(context.Background(), RunIngestion{
+		Run:    RunRecord{RunID: "r", Application: "app", Tenant: "north", Kind: "replay"},
+		Frames: []FrameSnapshot{frame("frame-000001"), frame("frame-000002")},
+	})
+	if err == nil {
+		t.Fatal("the failed frame was not reported")
+	}
+	list, listErr := s.ListRuns(context.Background(), RunFilter{})
+	var nodes int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM ui_nodes`).Scan(&nodes); err != nil {
+		t.Fatal(err)
+	}
+	if listErr != nil || len(list.Runs) != 1 || nodes != ingestBatchNodes {
+		t.Fatalf("runs = %+v (%v), nodes = %d", list, listErr, nodes)
 	}
 }

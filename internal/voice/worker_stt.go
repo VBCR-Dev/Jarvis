@@ -15,26 +15,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 )
 
 const (
 	maxWorkerFrameBytes = 32 << 20 // 32 MiB
 	workerKillDeadline  = 2 * time.Second
 )
-
-// extraStrippedWorkerEnv lists additional provider/workspace secret names
-// stripped as defense-in-depth on top of childenv.Inherit().
-var extraStrippedWorkerEnv = []string{
-	"GEMINI_API_KEY",
-	"GOOGLE_API_KEY",
-	"OPENAI_API_KEY",
-	"ANTHROPIC_API_KEY",
-	"ANTHROPIC_AUTH_TOKEN",
-	"XAI_API_KEY",
-	"DEEPGRAM_API_KEY",
-	"ELEVENLABS_API_KEY",
-}
 
 // WorkerRequest is one length-prefixed JSON frame sent to the speech worker.
 type WorkerRequest struct {
@@ -87,39 +74,6 @@ func NewSubprocessTranscriber(cfg SubprocessSTTConfig) (*SubprocessTranscriber, 
 	return &SubprocessTranscriber{cfg: cfg}, nil
 }
 
-// SanitizedWorkerEnv builds the credential-stripped environment for a speech
-// worker subprocess using childenv.Inherit() plus defense-in-depth stripping
-// of cloud API keys.
-func SanitizedWorkerEnv(extra ...string) []string {
-	base := childenv.Inherit()
-	blocked := make(map[string]struct{}, len(extraStrippedWorkerEnv))
-	for _, k := range extraStrippedWorkerEnv {
-		blocked[strings.ToUpper(k)] = struct{}{}
-	}
-	out := make([]string, 0, len(base)+len(extra))
-	for _, entry := range base {
-		name, _, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if _, deny := blocked[strings.ToUpper(name)]; deny {
-			continue
-		}
-		out = append(out, entry)
-	}
-	for _, entry := range extra {
-		name, _, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if _, deny := blocked[strings.ToUpper(name)]; deny {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return out
-}
-
 func (w *SubprocessTranscriber) ensureStarted(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -134,7 +88,7 @@ func (w *SubprocessTranscriber) ensureStarted(ctx context.Context) error {
 	}
 	cmd := exec.Command(w.cfg.Command, w.cfg.Args...)
 	ownWorkerGroup(cmd)
-	cmd.Env = SanitizedWorkerEnv(w.cfg.ExtraEnv...)
+	cmd.Env = childenv.Inherit(w.cfg.ExtraEnv...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

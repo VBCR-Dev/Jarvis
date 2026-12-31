@@ -75,9 +75,9 @@ func (a *App) StartTask(req TaskRunRequest) (TaskView, error) {
 		r.mu.Unlock()
 	})
 	started := job.view
-	go func() {
+	if !a.background.start(func(context.Context) {
 		defer cancel()
-		result, err := a.RunTask(ctx, req)
+		result, err := a.runTaskContained(ctx, req)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		job.view.Result = &result
@@ -89,8 +89,25 @@ func (a *App) StartTask(req TaskRunRequest) (TaskView, error) {
 		default:
 			job.view.Status, job.view.Error = "failed", err.Error()
 		}
-	}()
+	}) {
+		cancel()
+		delete(r.jobs, id)
+		r.order = r.order[:len(r.order)-1]
+		return TaskView{}, errors.New("the host is closing")
+	}
 	return started, nil
+}
+
+// runTaskContained runs a task and turns a panic into its error. A task left
+// "running" would refuse every later one, and an uncaught panic would end the
+// host with everyone's runs in it.
+func (a *App) runTaskContained(ctx context.Context, req TaskRunRequest) (result TaskRunResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = errors.New("the task stopped on an internal error")
+		}
+	}()
+	return a.RunTask(ctx, req)
 }
 
 func (r *taskRegistry) get(id string) (TaskView, error) {

@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 )
 
 type Predicate struct {

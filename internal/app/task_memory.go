@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -188,10 +187,7 @@ func IntentHash(tenant, application, task string) string {
 // buildTaskScrubber constructs a scrubber combining credential secrets and all
 // input values not declared safe, so no secret ever enters task memory or semantic indexes.
 func (a *App) buildTaskScrubber(profile Profile, inputs map[string]workflow.Value) func(string) string {
-	scrubber := credentials.NewScrubber()
-	if a.credentials != nil {
-		scrubber.WatchAll(a.credentials)
-	}
+	scrubber := a.newScrubber()
 	watched := sensitiveInputValues(profile, inputs)
 	return func(text string) string {
 		return redactWatched(scrubber.Clean(text), watched)

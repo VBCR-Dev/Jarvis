@@ -46,7 +46,7 @@ func (a *App) ScheduleDistillation(in DistillInput) {
 	a.mu.Unlock()
 	go func() {
 		defer a.distillWG.Done()
-		entry, dedup, err := a.DistillNow(in)
+		entry, dedup, err := a.distillContained(in)
 		if err != nil {
 			a.mu.Lock()
 			a.distillErrs = append(a.distillErrs, fmt.Errorf("distill run %s: %w", in.RunID, err))
@@ -60,6 +60,17 @@ func (a *App) ScheduleDistillation(in DistillInput) {
 			a.onQualificationNeeded(entry)
 		}
 	}()
+}
+
+// distillContained turns a panic into an error: nobody waits on this work, so it
+// must not end the host.
+func (a *App) distillContained(in DistillInput) (entry catalog.Entry, dedup bool, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = errors.New("distillation stopped on an internal error")
+		}
+	}()
+	return a.DistillNow(in)
 }
 
 // WaitDistillations blocks until every scheduled distillation has finished and

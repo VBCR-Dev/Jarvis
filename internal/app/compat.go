@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 )
 
 const (
@@ -139,6 +141,7 @@ func runCompatCommand(ctx context.Context, budget time.Duration, bin string, std
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = os.TempDir()
+	cmd.Env = childenv.Inherit()
 	// A grandchild that kept the output pipe open would otherwise hold Run past
 	// the budget.
 	cmd.WaitDelay = 2 * time.Second

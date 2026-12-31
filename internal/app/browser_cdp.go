@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
 )
 
 const maxCDPFrameBytes = 16 << 20
