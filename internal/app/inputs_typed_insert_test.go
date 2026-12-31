@@ -385,6 +385,14 @@ func TestBrokerInjectorTypesOnlyIntoReviewedEditableFields(t *testing.T) {
 	if err := json.Unmarshal(raw, &action); err != nil {
 		t.Fatal(err)
 	}
+	// A finished insert gives the desktop back, and one must not start beside a run.
+	if err := a.acquireDesktop("someone-else"); err != nil {
+		t.Fatal(err)
+	}
+	if err := insert(good); err == nil || !strings.Contains(err.Error(), "already owned") {
+		t.Fatalf("typed into a window while a run owned the desktop: %v", err)
+	}
+	a.releaseDesktop("someone-else")
 	t.Setenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY", "unknown")
 	if err := a.discardBroker(a.client); err != nil {
 		t.Fatal(err)
