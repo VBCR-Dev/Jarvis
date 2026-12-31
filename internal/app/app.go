@@ -73,6 +73,7 @@ type App struct {
 	defaultAdapter TargetAdapter
 	assistDecider  func() *DeciderRouter
 	taskMemory     *TaskMemoryStore
+	hints          *HintStore
 	distillWG      sync.WaitGroup
 	distillErrs    []error    // guarded by mu
 	stabilityMu    sync.Mutex // serializes read-fold-write of stability
@@ -332,6 +333,8 @@ type runEntry struct {
 	assistCancel      context.CancelFunc
 	frameIndex        map[string]string
 	frameIndexScanned bool
+	policy            *PolicyDocument // the reviewed policy of a replay
+	learning          runLearning
 	lastUsed          time.Time // guarded by App.mu
 }
 
@@ -397,6 +400,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		credentials:    resolver,
 		modelProfile:   profile,
 		taskMemory:     newTaskMemoryStore(root),
+		hints:          NewHintStore(root),
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
@@ -786,6 +790,7 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 	entry.mu.Lock()
 	entry.application = binding.Profile.Application
 	entry.tenant = binding.Profile.Tenant
+	entry.policy = &binding.Policy
 	entry.mu.Unlock()
 	go a.execute(ctx, entry, plans, binding, contract, req)
 	return id, nil
@@ -875,6 +880,11 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 	if err := binding.Policy.gateExecScripts(ctx, p, req.Inputs, a.cfg.Root); err != nil {
 		return err
 	}
+	hintKey := hintKeyFor(p, binding.Profile.Tenant)
+	hints, err := a.runHints(e, hintKey, p, binding.Policy, headless, req)
+	if err != nil {
+		return err
+	}
 	// A nil desktop, not a nil client in it, is what makes a run headless.
 	var desktop computer.Desktop
 	var client *computer.Client
@@ -951,6 +961,12 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 			return err
 		}
 	}
+	if hints != nil {
+		if err = recorder.RecordHints(hints); err != nil {
+			recorder.file.Close()
+			return err
+		}
+	}
 	e.mu.Lock()
 	e.session = session
 	contractDigest := digest(contract)
@@ -982,7 +998,26 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 	timings.StartupMillis = time.Since(startupStart).Milliseconds()
 	startupRecorded = true
 	workflowStart := time.Now()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: desktop, Session: session, Privacy: privacy, ScriptRunner: binding.Policy.newScriptRunner(), OffDesktop: binding.Policy.offDesktopPolicy(), OnRecord: onRecord, Assisted: req.Assisted})
+	learning := runLearning{started: workflowStart}
+	if hints != nil {
+		learning.waited = time.Duration(hints.StartupSettleMillis) * time.Millisecond
+	}
+	e.mu.Lock()
+	e.learning = learning
+	e.mu.Unlock()
+	run, err := computer.StartRun(ctx, computer.RunOptions{
+		Program:           p,
+		Inputs:            req.Inputs,
+		Desktop:           desktop,
+		Session:           session,
+		Privacy:           privacy,
+		ScriptRunner:      binding.Policy.newScriptRunner(),
+		OffDesktop:        binding.Policy.offDesktopPolicy(),
+		OnRecord:          onRecord,
+		Assisted:          req.Assisted,
+		Hints:             hints,
+		ReadOnlyAllowlist: binding.Policy.readOnlyAllowlist(),
+	})
 	if err != nil {
 		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		recorder.file.Close()
@@ -1045,7 +1080,41 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	if !headless && !seededRun(req) {
+		e.mu.Lock()
+		view := e.view
+		if failure != nil {
+			view.Error = failure.Error()
+		}
+		learned := e.learning.update(replaySucceeded(view))
+		e.mu.Unlock()
+		if req.PID != 0 {
+			learned.SettleMillis = 0 // the window was open already
+		}
+		// Advisory: a store that cannot be written leaves the older hints.
+		_, _ = a.hints.Record(hintKey, p, binding.Policy, learned)
+	}
 	return failure
+}
+
+// runHints reads what earlier runs of p measured. A seeded fault or variant is
+// run as if there were none, and teaches nothing. A damaged store only costs an
+// attended run its hints; a run nobody attends is refused.
+func (a *App) runHints(e *runEntry, key HintKey, p *workflow.Program, policy PolicyDocument, headless bool, req StartRequest) (*computer.RuntimeHints, error) {
+	if headless || seededRun(req) {
+		return nil, nil
+	}
+	entry, digest, _, err := a.hints.Load(key)
+	if err != nil {
+		if a.actsForAgent(a.runOperator(e)) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if req.PID != 0 {
+		entry.Settle = SettleStats{} // the window was open already
+	}
+	return BuildHints(entry, digest, p, policy), nil
 }
 
 // An interrupted admission may have created a session whose identity never
@@ -1324,6 +1393,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	program := e.program
 	assistanceRunning := e.assistanceRunning
 	assistanceUsed := e.assistanceUsed
+	policy := e.policy
 	e.mu.Unlock()
 
 	total := len(snap.records)
@@ -1343,7 +1413,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadinessFrom(v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
+	v.AssistanceReadiness = computeAssistanceReadinessFrom(policy, v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if program != nil {
 			v.PendingActionID = v.State.ActionID(program)

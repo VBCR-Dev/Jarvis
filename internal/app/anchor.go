@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -14,6 +15,9 @@ type AnchorRequest struct {
 	Crop          workflow.PixelRect  `json:"crop"`
 	Search        workflow.PixelRect  `json:"search"`
 	Click         workflow.PixelPoint `json:"click"`
+	// Target names the capability target to keep the anchor for. Later runs try
+	// it last, and only for a click that needs approval.
+	Target string `json:"target,omitempty"`
 }
 type AnchorResponse struct {
 	Visual workflow.VisualAnchor `json:"visual"`
@@ -40,6 +44,9 @@ func (a *App) CreateAnchor(ctx context.Context, req AnchorRequest) (AnchorRespon
 	if err := ctx.Err(); err != nil {
 		return AnchorResponse{}, err
 	}
+	if req.Target != "" && a.actsForAgent(a.requestOperator(ctx)) {
+		return AnchorResponse{}, errors.New("only a person may keep an anchor for later runs; omit target to create one")
+	}
 	e, err := a.entry(req.RunID)
 	if err != nil {
 		return AnchorResponse{}, err
@@ -56,6 +63,21 @@ func (a *App) CreateAnchor(ctx context.Context, req AnchorRequest) (AnchorRespon
 		return AnchorResponse{}, err
 	}
 	if _, _, err = anchorSnapshot(e, req); err != nil {
+		return AnchorResponse{}, err
+	}
+	if req.Target == "" {
+		return AnchorResponse{Visual: visual}, nil
+	}
+	e.mu.Lock()
+	p, tenant := e.program, e.tenant
+	e.mu.Unlock()
+	if p == nil || tenant == "" {
+		return AnchorResponse{}, errors.New("this run has no capability to keep an anchor for")
+	}
+	if _, ok := p.Capability().Targets[req.Target]; !ok {
+		return AnchorResponse{}, fmt.Errorf("unknown capability target %q", req.Target)
+	}
+	if _, err = a.hints.RecordVisualAnchor(hintKeyFor(p, tenant), req.Target, visual); err != nil {
 		return AnchorResponse{}, err
 	}
 	return AnchorResponse{Visual: visual}, nil

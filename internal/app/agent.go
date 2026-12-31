@@ -90,7 +90,7 @@ type opPolicy struct {
 	// inside the product root and outside its private .local state.
 	paths []string
 	// personal names the params only a person may set: they choose which host
-	// is sent the screen and the task. A fixture provider sends nothing, so an
+	// is sent the screen and the task, or keep something for later runs. A fixture provider sends nothing, so an
 	// agent may name one. Yolo mode may set them all; every host but a loopback
 	// one still needs a key bound to it.
 	personal []string
@@ -137,7 +137,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.run.get":           {class: OpProcessScoped},
 	"jarvis.run.control":       {class: OpProcessScoped},
 	"jarvis.intervention.list": {class: OpProcessScoped},
-	"jarvis.anchor.create":     {class: OpProcessScoped, async: true},
+	"jarvis.anchor.create":     {class: OpProcessScoped, async: true, personal: []string{"target"}},
 	"jarvis.frame.get":         {class: OpProcessScoped, async: true},
 	"jarvis.evidence.verify":   {class: OpProcessScoped, async: true},
 	"jarvis.job.get":           {class: OpProcessScoped},
@@ -265,7 +265,7 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	}
 	for key, value := range fields {
 		if mode != AgentModeYolo && !sendsNothing(value) && slices.ContainsFunc(p.personal, func(name string) bool { return strings.EqualFold(key, name) }) {
-			return refuse(ErrAgentRefused, "%s param %q chooses where the screen is sent, so only a person may set it: use the CLI flag or .local/model-profile.json", op, key)
+			return refuse(ErrAgentRefused, "%s param %q may be set only by a person", op, key)
 		}
 		for _, name := range p.paths {
 			// encoding/json matches field names case-insensitively, so "PATH"

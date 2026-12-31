@@ -573,6 +573,9 @@ func (a *App) admitTaskMatch(req TaskRunRequest, match *TaskMatch) error {
 	if err := a.RequireApprovedForUnattended(match.CapabilityPath); err != nil {
 		return fmt.Errorf("capability %s revision %s blocked for unattended execution: %w", match.CapabilityID, match.Revision, err)
 	}
+	if err := a.RequireValidHintsForUnattended(match.CapabilityPath, req.Tenant); err != nil {
+		return fmt.Errorf("capability %s revision %s blocked for unattended execution: %w", match.CapabilityID, match.Revision, err)
+	}
 	return nil
 }
 

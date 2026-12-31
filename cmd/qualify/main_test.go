@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 func TestExactReliabilityBound(t *testing.T) {
@@ -401,5 +402,35 @@ func TestQualificationReportBackwardCompatibleWithSchemaV3(t *testing.T) {
 	summarize(&got)
 	if got.LatencyPercentiles == nil || got.LatencyPercentiles.Total.P50Millis <= 0 {
 		t.Fatalf("expected total latency percentiles from v3 fixture, got %+v", got.LatencyPercentiles)
+	}
+}
+
+func TestTrialRungsAndRecoveriesReachTheCatalog(t *testing.T) {
+	observed := func(target string, tried int, rung *int) computer.Record {
+		return computer.Record{Kind: "event", Event: &workflow.Event{Kind: "observed", Observation: workflow.Observation{Complete: true, Matches: 1, Target: target, StrategyIndex: tried, LadderRung: rung}}}
+	}
+	compiled := 2
+	rungs, recoveries := app.RungCounts([]computer.Record{
+		observed("member_id", 0, nil),
+		{Kind: "action_started", ActionID: "r1:s1", RecoveryID: "dismiss_session_notice"},
+		// Learned hints tried the third reviewed rung first.
+		observed("balance_field", 0, &compiled),
+	})
+	if len(rungs) != 2 || rungs[0] != 0 || rungs[1] != 2 || recoveries != 1 {
+		t.Fatalf("RungCounts = %v, %d; want [0 2], 1", rungs, recoveries)
+	}
+	raw, err := json.Marshal(report{Passed: 2, FirstAttemptSuccesses: 2, Results: []result{
+		{Outcome: "passed", Recoveries: recoveries, RungIndexes: rungs},
+		{Outcome: "passed", RungIndexes: []int{0, 0}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stability, err := catalog.ParseQualifyReport(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stability.MeanRungIndex != 0.5 || stability.RecoveriesPerRun != 0.5 {
+		t.Fatalf("unexpected stability: %+v", stability)
 	}
 }

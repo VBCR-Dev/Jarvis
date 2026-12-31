@@ -168,6 +168,21 @@ func RetryCounts(records []computer.Record) (observations, inputs int) {
 	return observations, inputs
 }
 
+// RungCounts lists the compiled ladder rung each captured target resolved on, and
+// counts the recoveries, declared or learned, that were started.
+func RungCounts(records []computer.Record) (rungs []int, recoveries int) {
+	started := map[string]bool{}
+	for _, record := range records {
+		if e := record.Event; e != nil && e.Kind == "observed" && e.Observation.Complete && e.Observation.Matches == 1 && e.Observation.Target != "" {
+			rungs = append(rungs, compiledRung(record))
+		}
+		if record.Kind == "action_started" && record.RecoveryID != "" {
+			started[record.ActionID] = true
+		}
+	}
+	return rungs, len(started)
+}
+
 // replaySucceeded reports a run that ended in a declared outcome and passed
 // independent verification. A business outcome such as "member not found"
 // (Concluded) is an answer, not a failure.
@@ -225,13 +240,15 @@ func (a *App) recordReplayOutcome(p *workflow.Program, view RunView) {
 		return // the run passed; what failed came after it
 	}
 	observations, inputs := RetryCounts(view.Records)
-	recoveries := 0
+	rungs, recoveries := RungCounts(view.Records)
+	declared := 0
 	for _, n := range view.State.RecoveryCounts {
-		recoveries += n
+		declared += n
 	}
+	recoveries = max(recoveries, declared)
 	// Telemetry is advisory. A store that cannot be written leaves the older
 	// figures, and unattended replay reads only what was stored.
-	_, _ = a.RecordReplayTelemetry(p, succeeded, view.FallbackReason == "" && observations == 0 && inputs == 0 && recoveries == 0, recoveries, nil)
+	_, _ = a.RecordReplayTelemetry(p, succeeded, view.FallbackReason == "" && observations == 0 && inputs == 0 && recoveries == 0, recoveries, rungs)
 }
 
 // storedStability reads the figures of one exact capability revision from the

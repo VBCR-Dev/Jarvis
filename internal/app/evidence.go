@@ -25,7 +25,11 @@ type Recorder struct {
 	program      *workflow.Program
 	pendingHuman []pendingHumanAction
 	seenRecovery map[string]bool
-	closed       bool
+	// recovery is an automatic recovery whose effect has not been captured yet,
+	// and heldRead the read step it interrupted, which reads the screen anew.
+	recovery string
+	heldRead string
+	closed   bool
 }
 
 type pendingHumanAction struct {
@@ -83,6 +87,58 @@ func NewRecorder(dir string, program *workflow.Program, contract []byte, session
 	}
 	return r, nil
 }
+
+// RecordHints seals the learned hints a run was given as an artifact, before the
+// run starts. The bundle has no field for them: the verifier refuses one it does
+// not know, and the artifact's digest is in the bundle.
+func (r *Recorder) RecordHints(hints *computer.RuntimeHints) error {
+	raw, err := json.MarshalIndent(hints, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := writeAtomic(filepath.Join(r.dir, "run-hints.json"), raw); err != nil {
+		return err
+	}
+	r.bundle.Artifacts = append(r.bundle.Artifacts, evidence.Artifact{ID: "run-hints", Path: "run-hints.json", SHA256: digest(raw), SizeBytes: uint64(len(raw))})
+	return nil
+}
+
+// recoveryReceipt settles an automatic recovery. Manvi makes one inside another
+// step, so a read step that is waiting for its capture already has its place in
+// the bundle; it is held back until the recovery has a capture of its own, since
+// every dispatched action needs one and a read is of the screen after it.
+func (r *Recorder) recoveryReceipt(record computer.Record) error {
+	i := r.actionIndex(record.ActionID)
+	if i < 0 {
+		return errors.New("recovery receipt has no durable action admission")
+	}
+	r.bundle.Actions[i].Disposition = dispositionOf(record.Receipt.Delivery)
+	if r.bundle.Actions[i].Disposition == "not_dispatched" {
+		return nil
+	}
+	r.recovery = record.ActionID
+	if i > 0 {
+		before := r.bundle.Actions[i-1]
+		observed := slices.ContainsFunc(r.bundle.Observations, func(o evidence.Observation) bool { return o.AfterActionID == before.ID })
+		if before.Disposition == "unknown" && !observed {
+			r.heldRead = before.ID
+			r.bundle.Actions = slices.Delete(r.bundle.Actions, i-1, i)
+		}
+	}
+	return nil
+}
+
+// resumeHeldRead puts the read a recovery interrupted after that recovery.
+func (r *Recorder) resumeHeldRead() {
+	if r.heldRead != "" {
+		r.appendAction(r.heldRead, "unknown")
+		r.heldRead = ""
+	}
+}
+
 func (r *Recorder) appendAction(id, disposition string) {
 	r.sequence++
 	r.bundle.Actions = append(r.bundle.Actions, evidence.Action{ID: id, Sequence: r.sequence, Disposition: disposition})
@@ -161,6 +217,11 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			})
 		}
 	}
+	if record.Kind == "receipt" && record.Stage == "runtime_recovery" && record.Receipt != nil {
+		if err := r.recoveryReceipt(record); err != nil {
+			return "", err
+		}
+	}
 	if record.Kind == "event" && record.Event != nil && record.Event.NextEpoch > record.Event.Epoch {
 		r.sequence++
 		r.bundle.EpochTransitions = append(r.bundle.EpochTransitions, evidence.EpochTransition{Sequence: r.sequence, FromEpoch: record.Event.Epoch, ToEpoch: record.Event.NextEpoch, Reason: record.Event.Kind})
@@ -206,7 +267,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			r.sideSequence++
 			r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
 				Target:        target,
-				StrategyIndex: uint64(record.Event.Observation.StrategyIndex),
+				StrategyIndex: uint64(compiledRung(record)),
 				Sequence:      r.sideSequence,
 			})
 		}
@@ -229,10 +290,10 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	}
 	if record.Kind == "observation" && record.Observation != nil {
 		r.sequence++
-		if record.StrategyIndex > 0 || (record.RecoveryID == "" && record.Stage != "" && record.Stage != "outcome_reconciliation") {
+		if compiledRung(record) > 0 || (record.RecoveryID == "" && record.Stage != "" && record.Stage != "outcome_reconciliation") {
 			// Ladder hits are authoritative on observed events; observation
 			// StrategyIndex still records drift when the runner resolves a fallback rung.
-			if record.StrategyIndex > 0 {
+			if rung := compiledRung(record); rung > 0 {
 				target := ""
 				if record.ActionID != "" {
 					target = stepIDFromAction(record.ActionID, r.bundle.RunID)
@@ -241,7 +302,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 					r.sideSequence++
 					r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
 						Target:        target,
-						StrategyIndex: uint64(record.StrategyIndex),
+						StrategyIndex: uint64(rung),
 						Sequence:      r.sideSequence,
 					})
 				}
@@ -267,6 +328,12 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			framePrefix = artifacts[0].ID
 		}
 		o := *stored.Observation
+		if r.recovery != "" {
+			r.sequence++
+			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: r.recovery, Facts: factsFromObservation(o), ArtifactIDs: artifactIDs(artifacts)})
+			r.recovery = ""
+			r.resumeHeldRead()
+		}
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
 		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead || workflow.IsOffDesktopStepKind(record.StepKind) {
 			r.sequence++
@@ -495,6 +562,7 @@ func (r *Recorder) RecordScriptExecution(actionID string, epoch uint64, delivery
 // flush for verification can be followed by a later finish. slices.Clone keeps
 // empty lists as [], which the verifier requires; null is a protocol error.
 func (r *Recorder) finalizeBundleLocked(result computer.RunResult, interventions []computer.InterventionRequest) evidence.Bundle {
+	r.resumeHeldRead()
 	bundle := r.bundle
 	bundle.Degraded = slices.Clone(r.bundle.Degraded)
 	bundle.Actions = slices.Clone(r.bundle.Actions)

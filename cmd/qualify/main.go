@@ -66,6 +66,8 @@ type result struct {
 	Timings                  *trialTimings  `json:"timings,omitempty"`
 	ObservationRetries       int            `json:"observation_retries"`
 	InputRetries             int            `json:"input_retries"`
+	Recoveries               int            `json:"recoveries,omitempty"`
+	RungIndexes              []int          `json:"rung_indexes,omitempty"`
 	Error                    string         `json:"error,omitempty"`
 	EvidenceDir              string         `json:"evidence_dir"`
 	Oracle                   string         `json:"oracle"`
@@ -142,9 +144,13 @@ func run() (returnErr error) {
 	timeout := flag.Duration("run-timeout", 60*time.Second, "per-run timeout, 1s..5m, followed by at most8s cleanup")
 	idleWait := flag.Duration("idle-wait", -1, "required continuous desktop idle duration before starting trials (-1=auto: 3s on macOS non-interactive, 0=skip)")
 	idleTimeout := flag.Duration("idle-timeout", 15*time.Second, "maximum time to wait for an idle desktop during the pre-campaign check")
+	applyCatalog := flag.Bool("apply-catalog", false, "fail when the campaign's stability cannot be recorded on the registered capability; without it that is only reported")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
+	}
+	if *applyCatalog && *scenario != "balance" && *scenario != "creation" {
+		return errors.New("--apply-catalog needs --scenario balance or creation: the others seed a fault or deny the change, which says nothing about the capability")
 	}
 	if *compare != "" {
 		return compareReports(*compare, os.Stdout)
@@ -377,6 +383,7 @@ func run() (returnErr error) {
 					haltReason = "prior native run did not finish bounded cancellation"
 				}
 				item.ObservationRetries, item.InputRetries = app.RetryCounts(view.Records)
+				item.RungIndexes, item.Recoveries = app.RungCounts(view.Records)
 				item.FaultReached = faultReached(*scenario, view.Records, item.ApprovalDenied)
 				statePath := *oracleState
 				if statePath == "" {
@@ -423,9 +430,10 @@ func run() (returnErr error) {
 		}
 	}
 	summarize(&r)
-	if err = applyStabilityToCatalog(a, *scenario, r); err != nil {
+	stabilityErr := applyStabilityToCatalog(a, *scenario, r)
+	if stabilityErr != nil && !*applyCatalog {
 		// The campaign stands on its own; the capability may not be registered.
-		fmt.Fprintln(os.Stderr, "stability not recorded in the catalog:", err)
+		fmt.Fprintln(os.Stderr, "stability not recorded in the catalog:", stabilityErr)
 	}
 	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		return err
@@ -435,6 +443,9 @@ func run() (returnErr error) {
 	}
 	if !r.CampaignPassed {
 		return errors.New("campaign contains failed or blocked trials; see preserved report")
+	}
+	if *applyCatalog && stabilityErr != nil {
+		return fmt.Errorf("--apply-catalog: %w", stabilityErr)
 	}
 	return nil
 }
@@ -878,3 +889,7 @@ func refuseAgentEnvironment(getenv func(string) string) error {
 	}
 	return nil
 }
+
+// trialMetricsFromRecords extracts per-trial locator rung indexes and applied
+// recovery count so catalog.Store.ApplyQualifyReport computes MeanRungIndex and
+// RecoveriesPerRun.

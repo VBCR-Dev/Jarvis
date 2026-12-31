@@ -101,6 +101,9 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 		if prefix != "" && record.Observation != nil {
 			e.recordFrame(record.Observation.ID, prefix)
 		}
+		e.mu.Lock()
+		e.learning.observe(record)
+		e.mu.Unlock()
 		return e.appendRecord(record)
 	}
 }

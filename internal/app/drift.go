@@ -137,6 +137,16 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	// fail where execution succeeds: every campaign run needed exactly one
 	// retry, so drift reported observation_inconsistent almost every time. Reuse
 	// the engine's own definition of a transient capture failure and its budget.
+	key := hintKeyFor(p, binding.Profile.Tenant)
+	opened, waited, retries := time.Now(), time.Duration(0), 0
+	if entry, _, _, err := a.hints.Load(key); err == nil && pid == 0 {
+		waited = time.Duration(boundedRecommendedSettle(entry.Settle.RecommendedMS, p.Capability().Limits)) * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-time.After(waited):
+		}
+	}
 	attempts := p.Capability().Limits.ObservationAttempts
 	if attempts < 1 {
 		attempts = 1
@@ -152,6 +162,7 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		if _, transient := computer.TransientObservation(err); !transient || attempt >= attempts {
 			return out, err
 		}
+		retries++
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
@@ -162,5 +173,12 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if windowTitle == "" {
 		windowTitle = binding.Profile.WindowTitle
 	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs), nil
+	settle := int64(0)
+	if pid == 0 {
+		settle = settleSample(time.Since(opened), waited, retries)
+	}
+	report := BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs)
+	// Advisory, like the hints a run records.
+	_, _ = a.hints.RecordDrift(key, report, settle, p.Capability().Limits)
+	return report, nil
 }

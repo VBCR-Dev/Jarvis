@@ -111,13 +111,17 @@ func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
 	if text != nil {
 		action.Text = text
 	}
-	return run.Send(ctx, computer.Control{
+	if err := run.Send(ctx, computer.Control{
 		Kind:          "human_act",
 		Epoch:         s.Epoch,
 		ActionID:      actionID,
 		ObservationID: o.ID,
 		Action:        action,
-	})
+	}); err != nil {
+		return err
+	}
+	a.noteRecovery(e, "human", kind, PolicySelector{Role: target.Role, Name: target.Name}, o)
+	return nil
 }
 
 func parseActSpec(spec string) (kind, name string, text *string, err error) {
