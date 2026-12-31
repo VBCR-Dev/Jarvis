@@ -18,10 +18,7 @@ func (a *App) RequireApprovedForUnattended(capabilityPath string) error {
 	if err != nil {
 		return errors.New("unattended replay refuses capability not approved in catalog")
 	}
-	if err := catalog.CheckUnattended(entry); err != nil {
-		return err
-	}
-	return a.refuseAgentPromotion(entry)
+	return a.approvedByPerson(entry)
 }
 
 // refuseAgentPromotion refuses a revision whose latest promotion an agent made

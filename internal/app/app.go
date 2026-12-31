@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -31,6 +32,10 @@ type Config struct {
 	// Operator is empty for a person or OperatorAgent for an agent in yolo
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
+	// ModelProfile optionally overrides the workspace .local/model-profile.json
+	// configuration. When nil, App loads .local/model-profile.json or falls back
+	// to DefaultModelProfile().
+	ModelProfile *ModelProfile
 }
 type App struct {
 	jobs           jobRegistry
@@ -46,9 +51,12 @@ type App struct {
 	runs           map[string]*runEntry
 	client         *computer.Client
 	credentials    *credentials.Resolver
+	modelProfile   ModelProfile
+	rejectedKeys   authLatch
 	assistProvider func() llm.Provider
 	adapters       map[string]TargetAdapter
 	defaultAdapter TargetAdapter
+	assistDecider  func() *DeciderRouter
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -59,7 +67,12 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
-	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
+	// AssistProvider, AssistModel and AssistBaseURL replace the profile's
+	// decider for this run. Assisted is required with them.
+	AssistProvider string `json:"assist_provider,omitempty"`
+	AssistModel    string `json:"assist_model,omitempty"`
+	AssistBaseURL  string `json:"assist_base_url,omitempty"`
+	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -240,6 +253,7 @@ type runEntry struct {
 	expected          evidence.Request
 	done              chan struct{}
 	assisted          bool
+	assistOptions     AssistOptions
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
@@ -269,19 +283,54 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Bank == "" {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
+	var profile ModelProfile
+	if cfg.ModelProfile != nil {
+		profile, err = cfg.ModelProfile.NormalizeAndValidate()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		profile, err = LoadModelProfile(root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resolver := credentials.NewResolver()
+	llmrouter.RegisterCredentials(resolver)
 	ctx, cancel := context.WithCancel(ctx)
 	return &App{
-		cfg:         cfg,
-		ctx:         ctx,
-		cancel:      cancel,
-		runs:        map[string]*runEntry{},
-		credentials: credentials.NewResolver(),
+		cfg:          cfg,
+		ctx:          ctx,
+		cancel:       cancel,
+		runs:         map[string]*runEntry{},
+		credentials:  resolver,
+		modelProfile: profile,
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
 		},
 		defaultAdapter: &DesktopAdapter{},
 	}, nil
+}
+
+// ModelProfile returns the active workspace planner/decider ModelProfile.
+func (a *App) ModelProfile() ModelProfile {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.modelProfile
+}
+
+// SetModelProfile validates, persists, and activates a new workspace ModelProfile.
+func (a *App) SetModelProfile(p ModelProfile) error {
+	saved, err := SaveModelProfile(a.cfg.Root, p)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.modelProfile = saved
+	a.mu.Unlock()
+	a.rejectedKeys.clear()
+	return nil
 }
 func (a *App) Close() error {
 	a.cancel()
@@ -396,6 +445,7 @@ type runAdmission struct {
 	timeout           time.Duration
 	program           *workflow.Program
 	assisted          bool
+	assistOptions     AssistOptions
 	programGeneration uint64
 	inputs            map[string]workflow.Value
 }
@@ -426,13 +476,14 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		view.Capability = spec.program.Capability()
 	}
 	entry := &runEntry{
-		startedAt: time.Now().UTC(),
-		timeout:   spec.timeout,
-		program:   spec.program,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		assisted:  spec.assisted,
-		view:      view,
+		startedAt:     time.Now().UTC(),
+		timeout:       spec.timeout,
+		program:       spec.program,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		assisted:      spec.assisted,
+		assistOptions: spec.assistOptions,
+		view:          view,
 	}
 	inputs := make(map[string]workflow.Value, len(spec.inputs))
 	for k, v := range spec.inputs {
@@ -547,11 +598,21 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	assistOptions := AssistOptions{Provider: req.AssistProvider, Model: req.AssistModel, BaseURL: req.AssistBaseURL}
+	if assistOptions != (AssistOptions{}) {
+		if !req.Assisted {
+			return "", errors.New("assist_provider, assist_model and assist_base_url require assisted")
+		}
+		if _, err := a.deciderFor(assistOptions); err != nil {
+			return "", err
+		}
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
 		program:           p,
 		assisted:          req.Assisted,
+		assistOptions:     assistOptions,
 		programGeneration: 1,
 		inputs:            req.Inputs,
 	})
@@ -817,7 +878,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if err != nil {
 		return RunView{}, err
 	}
-	geminiConfigured := a.geminiConfigured()
+	deciderOK, missingReason := a.deciderReady(e.assistOptions)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cursor < 0 || cursor > len(e.view.Records) {
@@ -850,7 +911,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
+	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if e.program != nil {
 			v.PendingActionID = v.State.ActionID(e.program)
@@ -1315,15 +1376,21 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string                        `json:"platform"`
-	Architecture     string                        `json:"architecture"`
-	Broker           json.RawMessage               `json:"broker,omitempty"`
-	Error            string                        `json:"error,omitempty"`
-	GeminiConfigured bool                          `json:"gemini_configured"`
-	Binaries         map[string]bool               `json:"binaries"`
-	BinaryCompat     map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
-	CompatError      string                        `json:"compat_error,omitempty"`
-	Qualification    string                        `json:"qualification"`
+	Platform            string               `json:"platform"`
+	Architecture        string               `json:"architecture"`
+	Broker              json.RawMessage      `json:"broker,omitempty"`
+	Error               string               `json:"error,omitempty"`
+	GeminiConfigured    bool                 `json:"gemini_configured"`
+	ModelProfile        *ModelProfileSummary `json:"model_profile,omitempty"`
+	ProviderCredentials map[string]bool      `json:"provider_credentials,omitempty"`
+	// ProvidersConfigured lists every provider whose own host has a key, whether
+	// or not the profile uses it.
+	ProvidersConfigured     []string                      `json:"providers_configured,omitempty"`
+	ProfileCredentialsReady bool                          `json:"profile_credentials_ready,omitempty"`
+	Binaries                map[string]bool               `json:"binaries"`
+	BinaryCompat            map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
+	CompatError             string                        `json:"compat_error,omitempty"`
+	Qualification           string                        `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
@@ -1342,6 +1409,35 @@ func gussetStatus(err error) string {
 	default:
 		return "failed: " + err.Error()
 	}
+}
+
+// credentialStatus reports, for every provider the profile uses, whether the key
+// bound to each configured host is present.
+func (a *App) credentialStatus(profile ModelProfile) (status map[string]bool, ready bool) {
+	status, ready = map[string]bool{}, true
+	check := func(provider string, t llmrouter.Target) {
+		ok := provider == DeciderKindLappi
+		if !ok {
+			_, err := llmrouter.Credential(a.credentials, t)
+			ok = err == nil
+		}
+		if seen, known := status[provider]; known {
+			ok = ok && seen
+		}
+		status[provider] = ok
+		ready = ready && ok
+	}
+	if profile.Planner.Provider != ProviderFixture {
+		check(profile.Planner.Provider, profile.Planner.target())
+	}
+	backends := profile.Decider.EffectiveBackends()
+	if profile.Decider.Shadow != nil {
+		backends = append(backends, *profile.Decider.Shadow)
+	}
+	for _, b := range backends {
+		check(b.Provider, b.target())
+	}
+	return status, ready
 }
 
 func (a *App) Doctor(ctx context.Context) Diagnostic {
@@ -1370,8 +1466,16 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
 	cancelGusset()
-	_, err := a.credentials.Resolve("gemini")
-	d.GeminiConfigured = err == nil
+	d.GeminiConfigured = llmrouter.Configured(a.credentials, ProviderGemini)
+	profile := a.ModelProfile()
+	summary := profile.Summary()
+	d.ModelProfile = &summary
+	d.ProviderCredentials, d.ProfileCredentialsReady = a.credentialStatus(profile)
+	for _, provider := range llmrouter.Providers() {
+		if !llmrouter.IsLocal(provider) && llmrouter.Configured(a.credentials, provider) {
+			d.ProvidersConfigured = append(d.ProvidersConfigured, provider)
+		}
+	}
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()

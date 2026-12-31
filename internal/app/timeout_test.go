@@ -134,7 +134,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-ctx.Done()
-		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture})
+		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture}, PlannerConfig{Provider: DiscoveryProviderFixture}, catalogRouteResult{})
 
 		v, err := a.Get(entry.view.RunID)
 		if err != nil {

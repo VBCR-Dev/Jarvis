@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -23,7 +24,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
-const DiscoveryModel = "gemini-3.8-flash"
+const DiscoveryModel = llmrouter.DefaultModel
 const DiscoveryPromptRevision = "jarvis-desktop-v2"
 
 const (
@@ -43,6 +44,8 @@ type DiscoveryRequest struct {
 	PID           uint32                    `json:"pid,omitempty"`
 	ResumeSession string                    `json:"resume_session,omitempty"`
 	Provider      string                    `json:"provider,omitempty"`
+	Model         string                    `json:"model,omitempty"`
+	BaseURL       string                    `json:"base_url,omitempty"`
 	Fixture       string                    `json:"fixture,omitempty"`
 	ContractPath  string                    `json:"contract_path,omitempty"`
 	TimeoutMS     int64                     `json:"timeout_ms,omitempty"`
@@ -83,25 +86,24 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 	if req.Task == "" || len(req.Task) > 8192 {
 		return "", errors.New("task must contain 1..8192 bytes")
 	}
-	providerKind, err := normalizeDiscoveryProvider(req.Provider)
+	planner, err := a.planner(req)
 	if err != nil {
 		return "", err
 	}
-	req.Provider = providerKind
-	if providerKind == DiscoveryProviderGemini {
-		if _, err := a.credentials.Resolve("gemini"); err != nil {
-			return "", errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
-		}
-	} else if req.Fixture != "" {
+	if planner.Provider == ProviderFixture && req.Fixture != "" {
 		// An empty fixture path means the embedded transcript, which needs no
 		// admission check. Only an explicitly supplied file is validated here.
 		if _, err := resolveDiscoveryFixture(req.Fixture); err != nil {
 			return "", err
 		}
 	}
+	var keyErr error
+	if planner.Provider != ProviderFixture {
+		_, keyErr = llmrouter.Credential(a.credentials, planner.target())
+	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
-		return "", err
+		return "", errors.Join(keyErr, err)
 	}
 	adapter := a.adapterFor(binding.Profile.Application)
 	if err = adapter.ValidateDiscoveryOptions(req, binding); err != nil {
@@ -114,6 +116,14 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		if _, err = a.loadDiscoveryContract(req.ContractPath); err != nil {
 			return "", err
 		}
+	}
+	route, err := a.routeDiscovery(binding, planner, req)
+	if err != nil {
+		return "", err
+	}
+	if route.Exact == nil && keyErr != nil {
+		// Only a run that will ask the model needs its key.
+		return "", keyErr
 	}
 	ctx, e, inputs, err := a.admitRun(runAdmission{
 		phase:   "discovering",
@@ -134,11 +144,31 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		Budget:        discoveryBudgetSummary(budget.Snapshot{}),
 	}
 	e.mu.Unlock()
-	go a.discover(ctx, e, req)
+	go a.discover(ctx, e, req, planner, route)
 	return id, nil
 }
-func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
+
+// routeDiscovery decides, before any model is asked, whether an approved catalog
+// capability already does the task. A replayed transcript and a resumed session
+// are both requests for the model loop, so neither is routed.
+func (a *App) routeDiscovery(binding tenantBinding, planner PlannerConfig, req DiscoveryRequest) (catalogRouteResult, error) {
+	route, err := a.routeDiscoveryCatalog(binding, req.Task, req.Inputs)
+	if planner.Provider == ProviderFixture || req.ResumeSession != "" {
+		route.Exact = nil
+	}
+	// A run is verified against its contract, and the default one asks for a
+	// declared success. A capability that never declares one could only fail it.
+	if route.Exact != nil && req.ContractPath == "" && !concludesInSuccess(route.Exact.Program.Capability()) {
+		route.Exact = nil
+	}
+	return route, err
+}
+
+// discover runs one admitted discovery. planner and route are what Discover
+// checked, so a profile changed meanwhile cannot swap the model or skip a check.
+func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, planner PlannerConfig, route catalogRouteResult) {
 	var failure error
+	clean := func(text string) string { return text }
 	defer func() {
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
 		a.finishRun(e, func(e *runEntry) {
@@ -146,6 +176,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			if timedOut {
 				e.view.TimedOut = true
 				failure = timeoutFailure(e.timeout, failure)
+			}
+			if failure != nil {
+				// Error() is shown in the view and the run list.
+				failure = &cleanedError{text: clean(failure.Error()), err: failure}
 			}
 			finishDiscoveryView(&e.view, failure)
 		})
@@ -176,7 +210,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			finalResult = *publishedResult
 		} else {
 			if failure != nil {
-				finalResult.Error = failure.Error()
+				finalResult.Error = clean(failure.Error())
 			} else if !published {
 				finalResult.Error = "discovery ended without a compiled capability"
 			}
@@ -190,6 +224,11 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	}()
 	record := a.discoverySink(recorder, e)
 	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	if err != nil {
+		failure = err
+		return
+	}
+	auth, err := roleAuthorizer(ctx, a.cfg.Root, RolePlanner, planner.Provider, planner.DailyCapUSD, ledger)
 	if err != nil {
 		failure = err
 		return
@@ -235,6 +274,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	unattended := a.cfg.Operator == OperatorAgent
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
+	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
 	privacy := bankPrivacy(binding.Policy, req.Inputs)
 	privacy.PID = s.Window.PID
 	privacy.WindowID = s.Window.ID
@@ -246,7 +286,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	clean := func(text string) string {
+	clean = func(text string) string {
 		return redactWatched(scrubber.Clean(text), privacy.Watched)
 	}
 	log := session.NewLog()
@@ -263,6 +303,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		log, err = session.RestoreSensitiveLog(events, clean)
 		if err != nil {
+			failure = err
+			return
+		}
+		if err = checkCrossProviderResume(log, planner.Provider); err != nil {
 			failure = err
 			return
 		}
@@ -331,185 +375,276 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
-		var args discoveryStepArgs
-		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+	runEnv := func() planRunEnv {
+		return planRunEnv{
+			Binding:    binding,
+			Unattended: unattended,
+			Desktop:    client,
+			Session:    &s,
+			Privacy:    privacy,
+			Inputs:     req.Inputs,
+			OnRecord:   record,
+			Recorder:   recorder,
+			Entry:      e,
+			Cancel:     e.cancel,
+			Gen:        uint64(actions),
 		}
-		if published {
-			return tools.Result{Text: "capability already frozen", IsError: true}
+	}
+	// verify asks the independent verifier about this run's evidence, bound to
+	// the program p. Nothing is frozen or reported as done unless it passes.
+	verify := func(ctx context.Context, p *workflow.Program, result computer.RunResult) error {
+		report, expected, err := verifyDiscoveryBundle(ctx, a.cfg.Verifier, recorder, e.view.EvidenceDir, contract, p, s, result)
+		e.mu.Lock()
+		e.expected = expected
+		if report.SchemaVersion != 0 || report.Verdict != "" || report.RunID != "" || len(report.Issues) > 0 || len(report.Criteria) > 0 || report.OK {
+			e.view.Report = &report
 		}
-		if actions >= discoveryMaxActions {
-			return tools.Result{Text: "40 action limit reached", IsError: true}
+		e.mu.Unlock()
+		return err
+	}
+	var outcome agent.Outcome
+	catalogRouted := false
+	catalogCapabilityID := ""
+	opened := plannerProvider{}
+
+	if route.Exact != nil {
+		// Look the entry up again: it may have been revoked since admission.
+		exact, err := a.findApprovedCapability(binding, route.Exact.Entry.ID, route.Exact.Entry.Revision)
+		if err == nil {
+			err = exact.Program.ValidateInputs(req.Inputs)
 		}
-		actions++
+		if err != nil {
+			failure = err
+			return
+		}
+		catalogRouted = true
+		catalogCapabilityID = exact.Entry.ID
+		actions += len(exact.Program.Capability().Steps)
 		e.mu.Lock()
 		if e.view.DiscoveryProgress != nil {
 			e.view.DiscoveryProgress.DesktopActions = actions
 			e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
 		}
 		e.mu.Unlock()
-		ladder, err := discoveryTargetSelector(args)
+		if err := attachDiscoveryBinding(e.view.EvidenceDir, recorder, exact.Binding); err != nil {
+			failure = err
+			return
+		}
+		_, res, execErr := executeDiscoveryProgram(ctx, runEnv(), exact.Program, exact.Program.Capability())
+		lastResult = res
+		if execErr != nil {
+			failure = execErr
+		} else if err := verify(ctx, exact.Program, res); err != nil {
+			failure = err
+		} else if err := writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), exact.Program.Bytes()); err != nil {
+			failure = err
+		} else {
+			published, publishedResult = true, &res
+			e.mu.Lock()
+			e.view.Capability = exact.Program.Capability()
+			e.mu.Unlock()
+		}
+	} else {
+		opened, err = openPlannerProvider(planner, req.Fixture, a.credentials, auth, clean)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			failure = err
+			return
 		}
-		target := ""
-		if args.Kind != "conclude" {
-			target = fmt.Sprintf("target_%02d", actions)
+		runPlan := func(ctx context.Context, planSteps []discoveryStepArgs) tools.Result {
+			if published {
+				return tools.Result{Text: "capability already frozen", IsError: true}
+			}
+			compiled, err := compileDiscoveryPlan(binding, params, planSteps, req.Inputs, actions)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			actions += compiled.ActionCount
+			e.mu.Lock()
+			if e.view.DiscoveryProgress != nil {
+				e.view.DiscoveryProgress.DesktopActions = actions
+				e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+			}
+			e.mu.Unlock()
+			if compiled.ConcludeOnly {
+				steps = append(steps, compiled.Steps...)
+				return tools.Result{Text: "recorded conclude " + planSteps[0].Outcome}
+			}
+			obs, res, execErr := executeDiscoveryProgram(ctx, runEnv(), compiled.Program, compiled.Capability)
+			lastResult = res
+			if execErr != nil {
+				return tools.Result{Text: clean(execErr.Error()), IsError: true}
+			}
+			for k, v := range compiled.Targets {
+				targets[k] = v
+			}
+			steps = append(steps, compiled.Steps...)
+			if obs != nil {
+				return observedResult(*obs)
+			}
+			rawOut, err := json.Marshal(res.State.Outputs)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return tools.Result{Text: string(rawOut)}
 		}
-		step, err := discoveryStepFromArgs(fmt.Sprintf("step_%02d", actions), target, args, ladder, binding.Profile, binding.Policy, req.Inputs)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+
+		if err = register("desktop_plan_execute", "Compile and execute a multi-step typed desktop plan in one workflow.Program pass. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Mutating actions (Effect: change) require a plan boundary and human approval. Returns the runner's final sanitized observation.", desktopPlanExecuteSchema, func(ctx context.Context, call tools.Call) tools.Result {
+			var args discoveryPlanArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return runPlan(ctx, args.Steps)
+		}); err != nil {
+			failure = err
+			return
 		}
-		if args.Kind == "conclude" {
-			steps = append(steps, step)
-			return tools.Result{Text: "recorded conclude " + args.Outcome}
+		if err = register("desktop_step", "Execute one typed desktop step. Declare ladder rationale and stability for every control. Fill by input parameter reference; never send literal sensitive values. Confirm creation requires human approval. Extract Balance as money/USD. Prefer strategies from semantic to identifier. Use wait/branch/conclude when declaring routing and business outcomes. Every step is recorded for the frozen capability.", desktopStepSchema, func(ctx context.Context, call tools.Call) tools.Result {
+			var args discoveryStepArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return runPlan(ctx, []discoveryStepArgs{args})
+		}); err != nil {
+			failure = err
+			return
 		}
-		if (step.Kind == "set_value" || step.Kind == "type_text") && !policyAllowsEditableLadder(binding.Policy, ladder) {
-			return tools.Result{Text: "binding permits value entry only in reviewed editable fields", IsError: true}
-		}
-		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}}
-		currentSteps := []workflow.Step{step}
-		if args.Kind != "extract" && args.Kind != "assert" && args.Kind != "wait" && args.Kind != "branch" {
-			currentSteps = append(currentSteps, workflow.Step{ID: fmt.Sprintf("checkpoint_%02d", actions), Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
-		}
-		capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(actions), Application: binding.Profile.Application, Description: "Scoped discovery activity", Parameters: params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
-		raw, err := json.Marshal(capability)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		program, err := workflow.Compile(raw)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if err = validateProgram(program, binding.Profile, binding.Policy, unattended); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if err = recorder.SetProgram(program, false); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		run, err := computer.StartRun(ctx, computer.RunOptions{Program: program, Inputs: req.Inputs, Desktop: client, Session: s, Privacy: privacy, OnRecord: record})
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		e.mu.Lock()
-		e.run = run
-		e.program = program
-		e.view.ProgramGeneration = uint64(actions)
-		e.view.Capability = capability
-		e.mu.Unlock()
-		result, err := run.Wait(context.Background())
-		lastResult = result
-		e.mu.Lock()
-		e.view.State = result.State
-		e.session.Epoch = result.State.Epoch
-		e.run = nil
-		e.mu.Unlock()
-		s.Epoch = result.State.Epoch
-		if result.State.Phase == workflow.Unknown {
-			if recErr := reconcileUnknownOutcome(ctx, reconciliationRequest{
-				observer: client,
-				session:  s,
-				privacy:  privacy,
-				state:    result.State,
-				actionID: recorder.lastActionID(),
-				onRecord: record,
-				persist:  recorder.RecordReconciliation,
-				entry:    e,
-				failFast: false,
-			}); recErr != nil {
-				err = errors.Join(err, recErr)
+		if len(route.Hints) > 0 {
+			if err = register("catalog_search", "Search approved, human-promoted catalog capabilities for the active application and return capability metadata and stable selector hints.", catalogSearchSchema, func(_ context.Context, call tools.Call) tools.Result {
+				var args catalogSearchArgs
+				if len(call.Arguments) > 0 {
+					if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+						return tools.Result{Text: err.Error(), IsError: true}
+					}
+				}
+				found := filterCatalogHints(route.Hints, args.Query)
+				raw, err := json.Marshal(struct {
+					Matches []catalogHint `json:"matches"`
+					Total   int           `json:"total"`
+				}{found[:min(len(found), maxCatalogHints)], len(found)})
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				return tools.Result{Text: string(raw)}
+			}); err != nil {
+				failure = err
+				return
+			}
+			if err = register("capability_invoke", "Invoke an approved, human-promoted catalog capability by ID (and optional revision) after enforcing unattended and human-promotion gates.", capabilityInvokeSchema, func(ctx context.Context, call tools.Call) tools.Result {
+				if published {
+					return tools.Result{Text: "capability already frozen", IsError: true}
+				}
+				var args capabilityInvokeArgs
+				if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				matched, err := a.findApprovedCapability(binding, args.ID, args.Revision)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				if err := matched.Program.ValidateInputs(req.Inputs); err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				// Checked before anything runs: steps that could not be frozen
+				// afterwards must not touch the application.
+				reused, err := reuseCatalogSteps(matched.Program.Capability(), actions)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				actions += reused.ActionCount
+				e.mu.Lock()
+				if e.view.DiscoveryProgress != nil {
+					e.view.DiscoveryProgress.DesktopActions = actions
+					e.view.DiscoveryProgress.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+				}
+				e.mu.Unlock()
+				obs, res, execErr := executeDiscoveryProgram(ctx, runEnv(), reused.Program, reused.Capability)
+				lastResult = res
+				if execErr != nil {
+					return tools.Result{Text: clean(execErr.Error()), IsError: true}
+				}
+				for k, v := range reused.Targets {
+					targets[k] = v
+				}
+				steps = append(steps, reused.Steps...)
+				if obs != nil {
+					return observedResult(*obs)
+				}
+				rawOut, err := json.Marshal(res.State.Outputs)
+				if err != nil {
+					return tools.Result{Text: err.Error(), IsError: true}
+				}
+				return tools.Result{Text: string(rawOut)}
+			}); err != nil {
+				failure = err
+				return
 			}
 		}
-		if stopErr := stopDiscoveryAfterStep(e.cancel, result, err); stopErr != nil {
-			return tools.Result{Text: clean(stopErr.Error()), IsError: true}
+		if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(ctx context.Context, call tools.Call) tools.Result {
+			if published {
+				return tools.Result{Text: "capability already frozen", IsError: true}
+			}
+			var args discoveryPublishArgs
+			if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			capability, err := assemblePublishedCapability(binding.Profile.Application, args, params, targets, steps)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			raw, err := json.MarshalIndent(capability, "", "  ")
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			p, err := workflow.Compile(raw)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			if err = validateProgram(p, binding.Profile, binding.Policy, unattended); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			pubResult := discoveryPublishResult(p, s, lastResult)
+			if err = verify(ctx, p, pubResult); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			entry, err := a.Catalog().Put(p)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), p.Bytes()); err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			published, publishedResult = true, &pubResult
+			e.mu.Lock()
+			e.view.Capability = capability
+			e.mu.Unlock()
+			data, err := json.Marshal(entry)
+			if err != nil {
+				return tools.Result{Text: err.Error(), IsError: true}
+			}
+			return tools.Result{Text: string(data)}
+		}); err != nil {
+			failure = err
+			return
 		}
-		targets[target] = ladder
-		steps = append(steps, step)
-		o, err := capture(ctx)
+
+		system := discoverySystemPrompt(DiscoveryPromptRevision)
+		loop, err := agent.NewLoop(agent.Config{Provider: opened.Provider, Model: planner.Model, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			failure = err
+			return
 		}
-		return observedResult(o)
-	}); err != nil {
-		failure = err
-		return
-	}
-	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(ctx context.Context, call tools.Call) tools.Result {
-		var args discoveryPublishArgs
-		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+		names := []string{}
+		for _, p := range params {
+			names = append(names, p.Name)
 		}
-		capability, err := assemblePublishedCapability(binding.Profile.Application, args, params, targets, steps)
+		initialPrompt := clean(discoveryInitialPrompt(req.Task, names, route.Hints))
+		if memory := a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean); memory != "" {
+			initialPrompt += "\n\n" + memory
+		}
+		outcome, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: initialPrompt}}})
 		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
+			failure = err
 		}
-		raw, err := json.MarshalIndent(capability, "", "  ")
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		p, err := workflow.Compile(raw)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if err = validateProgram(p, binding.Profile, binding.Policy, unattended); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		pubResult := discoveryPublishResult(p, s, lastResult)
-		report, expected, err := verifyDiscoveryBundle(ctx, a.cfg.Verifier, recorder, e.view.EvidenceDir, contract, p, s, pubResult)
-		e.mu.Lock()
-		e.expected = expected
-		if report.SchemaVersion != 0 || report.Verdict != "" || report.RunID != "" || len(report.Issues) > 0 || len(report.Criteria) > 0 || report.OK {
-			r := report
-			e.view.Report = &r
-		}
-		e.mu.Unlock()
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		entry, err := a.Catalog().Put(p)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "discovered-capability.json"), p.Bytes()); err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		published = true
-		publishedResult = &pubResult
-		e.mu.Lock()
-		e.view.Capability = capability
-		e.mu.Unlock()
-		data, err := json.Marshal(entry)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}
-		}
-		return tools.Result{Text: string(data)}
-	}); err != nil {
-		failure = err
-		return
-	}
-	provider, fixtureUsed, err := newDiscoveryLLMProvider(req.Provider, req.Fixture, func() (credentials.Secret, error) { return a.credentials.Resolve("gemini") }, ledger)
-	if err != nil {
-		failure = err
-		return
-	}
-	system := discoverySystemPrompt(DiscoveryPromptRevision)
-	loop, err := agent.NewLoop(agent.Config{Provider: provider, Model: DiscoveryModel, SystemPrompt: system, MaxSteps: discoveryMaxModelSteps, MaxTokens: 8192, AssertInvariant: true}, b, log, registry)
-	if err != nil {
-		failure = err
-		return
-	}
-	names := []string{}
-	for _, p := range params {
-		names = append(names, p.Name)
-	}
-	userPrompt := clean(req.Task) + "\nAvailable input references: " + strings.Join(names, ", ")
-	if memBlock := a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean); memBlock != "" {
-		userPrompt += "\n\n" + memBlock
-	}
-	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}})
-	if err != nil {
-		failure = err
 	}
 	if !published && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
@@ -534,20 +669,40 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 	}
 	e.mu.Unlock()
+	identity := discoveryIdentity(planner, opened, catalogRouted)
 	metadata := struct {
-		Model          string          `json:"model"`
-		PromptRevision string          `json:"prompt_revision"`
-		Provider       string          `json:"provider"`
-		Fixture        string          `json:"fixture,omitempty"`
-		Live           bool            `json:"live"`
-		EvidenceClass  string          `json:"evidence_class"`
-		Published      bool            `json:"published"`
-		Steps          int             `json:"model_steps"`
-		ToolCalls      int             `json:"tool_calls"`
-		Usage          llm.Usage       `json:"usage"`
-		Budget         budget.Snapshot `json:"budget"`
-		PriceRevision  string          `json:"price_revision"`
-	}{DiscoveryModel, DiscoveryPromptRevision, req.Provider, fixtureUsed, discoveryLive(req.Provider), discoveryEvidenceClass(req.Provider), published, outcome.Steps, outcome.ToolCalls, outcome.Usage, snapshot, campaignPriceRevision}
+		Role                ModelRole       `json:"role"`
+		Model               string          `json:"model"`
+		PromptRevision      string          `json:"prompt_revision"`
+		Provider            string          `json:"provider"`
+		Fixture             string          `json:"fixture,omitempty"`
+		Live                bool            `json:"live"`
+		EvidenceClass       string          `json:"evidence_class"`
+		Published           bool            `json:"published"`
+		CatalogRouted       bool            `json:"catalog_routed,omitempty"`
+		CatalogCapabilityID string          `json:"catalog_capability_id,omitempty"`
+		Steps               int             `json:"model_steps"`
+		ToolCalls           int             `json:"tool_calls"`
+		Usage               llm.Usage       `json:"usage"`
+		Budget              budget.Snapshot `json:"budget"`
+		PriceRevision       string          `json:"price_revision"`
+	}{
+		Role:                RolePlanner,
+		Model:               identity.Model,
+		PromptRevision:      DiscoveryPromptRevision,
+		Provider:            identity.Provider,
+		Fixture:             opened.Fixture,
+		Live:                identity.Live,
+		EvidenceClass:       identity.EvidenceClass,
+		Published:           published,
+		CatalogRouted:       catalogRouted,
+		CatalogCapabilityID: catalogCapabilityID,
+		Steps:               outcome.Steps,
+		ToolCalls:           outcome.ToolCalls,
+		Usage:               outcome.Usage,
+		Budget:              snapshot,
+		PriceRevision:       identity.PriceRevision,
+	}
 	if err := writeJSON(filepath.Join(e.view.EvidenceDir, "discovery.json"), metadata); err != nil && failure == nil {
 		failure = err
 	}
@@ -556,7 +711,18 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = publicErr
 	}
 	if publicErr == nil {
-		if err := writeJSON(filepath.Join(e.view.EvidenceDir, "model-session.json"), public); err != nil && failure == nil {
+		sessionArtifact := struct {
+			Provider      string          `json:"provider"`
+			Model         string          `json:"model"`
+			PriceRevision string          `json:"price_revision"`
+			Events        []session.Event `json:"events"`
+		}{
+			Provider:      identity.Provider,
+			Model:         identity.Model,
+			PriceRevision: identity.PriceRevision,
+			Events:        public,
+		}
+		if err := writeJSON(filepath.Join(e.view.EvidenceDir, "model-session.json"), sessionArtifact); err != nil && failure == nil {
 			failure = err
 		}
 	}
@@ -569,6 +735,33 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 	}
 }
+
+type discoveryRunIdentity struct {
+	Provider, Model, PriceRevision, EvidenceClass string
+	Live                                          bool
+}
+
+// discoveryIdentity says who did the work. A catalog-routed run asked no model,
+// so it is never live-model evidence.
+func discoveryIdentity(planner PlannerConfig, opened plannerProvider, catalogRouted bool) discoveryRunIdentity {
+	if catalogRouted {
+		return discoveryRunIdentity{Provider: discoveryProviderCatalog, EvidenceClass: DiscoveryEvidenceNotLive}
+	}
+	return discoveryRunIdentity{
+		Provider: planner.Provider, Model: planner.Model, PriceRevision: opened.PriceRevision,
+		EvidenceClass: discoveryEvidenceClass(planner.Provider), Live: discoveryLive(planner.Provider),
+	}
+}
+
+// cleanedError prints with secrets and private inputs removed, and still answers
+// errors.Is.
+type cleanedError struct {
+	text string
+	err  error
+}
+
+func (e *cleanedError) Error() string        { return e.text }
+func (e *cleanedError) Is(target error) bool { return errors.Is(e.err, target) }
 
 func finishDiscoveryView(view *RunView, failure error) {
 	view.Finished = true
@@ -608,6 +801,40 @@ func refreshDiscoveryBudget(ctx context.Context, ledger *budget.Ledger) (Discove
 		return DiscoveryBudgetSummary{}, false
 	}
 	return discoveryBudgetSummary(snap), true
+}
+
+// checkCrossProviderResume fails closed when resuming a saved session under a
+// different provider if the saved history contains non-portable provider
+// reasoning blocks or opaque adapter replay state.
+func checkCrossProviderResume(log *session.Log, targetProvider string) error {
+	if log == nil || targetProvider == "" || targetProvider == DiscoveryProviderFixture {
+		return nil
+	}
+	msgs, err := log.DeriveMessages()
+	if err != nil {
+		return fmt.Errorf("resume session: inspect saved history: %w", err)
+	}
+	for i, msg := range msgs {
+		if msg.Role != llm.RoleAssistant || msg.Provenance == nil {
+			continue
+		}
+		fromProvider := strings.ToLower(strings.TrimSpace(msg.Provenance.Provider))
+		if fromProvider == "" || fromProvider == strings.ToLower(strings.TrimSpace(targetProvider)) {
+			continue
+		}
+		hasReasoning := false
+		for _, block := range msg.Content {
+			if block.Kind() == llm.KindReasoning {
+				hasReasoning = true
+				break
+			}
+		}
+		hasReplayState := len(msg.Provenance.ReplayState) > 0
+		if hasReasoning || hasReplayState {
+			return fmt.Errorf("cannot resume session across providers (%s -> %s): message %d contains non-portable provider reasoning or replay state", fromProvider, targetProvider, i)
+		}
+	}
+	return nil
 }
 
 func attachDiscoveryTelemetry(b *bus.Bus, log *session.Log, ledger *budget.Ledger, e *runEntry) error {
@@ -684,7 +911,7 @@ func attachDiscoveryTelemetry(b *bus.Bus, log *session.Log, ledger *budget.Ledge
 	return nil
 }
 func stopDiscoveryAfterStep(cancel context.CancelFunc, result computer.RunResult, runErr error) error {
-	if runErr == nil && result.State.Phase == workflow.Completed {
+	if runErr == nil && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded) {
 		return nil
 	}
 	cancel()

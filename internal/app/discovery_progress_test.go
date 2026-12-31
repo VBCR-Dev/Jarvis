@@ -36,10 +36,11 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, _, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", nil, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := opened.Provider
 
 	e := &runEntry{
 		startedAt: time.Now().UTC(),

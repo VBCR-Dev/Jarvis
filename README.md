@@ -11,7 +11,7 @@
 
 Jarvis is the computer-use agent arm for Manvi and Vani, with more agents to follow. It is the computer-use capability that Manvi-based agents call: an agent decides what to do, and Jarvis observes and operates a native desktop on its behalf, under approval gates and with recorded evidence. This is the owner's direction as of 2026-11-22.
 
-Jarvis discovers desktop capabilities with Gemini, freezes them into typed artifacts, and executes those artifacts through Manvi with zero model decisions. DevCouncil evaluates an independent acceptance contract against the resulting evidence. The native bank has two tenant layouts; the native workbench exposes catalog, editing, execution, approvals, takeover, diagnostics, and evidence inspection.
+Jarvis discovers desktop capabilities with a vision model (Gemini unless you choose another), freezes them into typed artifacts, and executes those artifacts through Manvi with zero model decisions. DevCouncil evaluates an independent acceptance contract against the resulting evidence. The native bank has two tenant layouts; the native workbench exposes catalog, editing, execution, approvals, takeover, diagnostics, and evidence inspection.
 
 ## How an agent uses Jarvis
 
@@ -335,7 +335,31 @@ Enter a Gemini credential in the workbench, or set `GEMINI_API_KEY` in the proce
 ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
 ```
 
-Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. For live Gemini runs, the initial model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v2`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. The conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
+Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. With no other configuration the model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v2`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. For the default model the conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
+
+A discovery whose task is a plain order to run one approved capability (`run bank.balance`), or repeats its description, replays that capability from the catalog. It asks no model, needs no key, and is recorded with provider `catalog` and `"live":false`. Any other task goes to the planner, which is shown the approved capabilities and may reuse their steps.
+
+### Other models
+
+`.local/model-profile.json` chooses the model for each role: the `planner` runs discovery and the `decider` makes the assisted-recovery choice. Without the file both are Gemini.
+
+```json
+{
+  "planner": {"provider": "anthropic", "model": "claude-sonnet-5", "daily_cap_usd": 2},
+  "decider": {
+    "backends": [
+      {"name": "desk", "provider": "ollama", "model": "qwen2.5-vl:7b"},
+      {"name": "cloud", "provider": "gemini", "model": "gemini-3.8-flash"}
+    ]
+  }
+}
+```
+
+`gemini`, `anthropic`, `bedrock`, `openai`, `xai` and `openrouter` are hosted; `local`, `ollama`, `lmstudio` and `vllm` are servers on this computer and need no key; `openaicompat` is any other server with that API. Backends are asked in order until one answers. For one run, use `discover --provider --model --base-url`, or `replay --assisted --assist-provider --assist-model --assist-base-url`. A provider can carry its model, as in `ollama:qwen2.5-vl:7b`. An assist choice replaces the whole chain, so the screen goes to that model only. The workbench still asks for a Gemini key before it starts a discovery; start one with another planner from the CLI.
+
+Vendor key variables such as `ANTHROPIC_API_KEY` are sent only to that vendor's own host. For any other host, name the variable in the profile's `key_env`, or call `jarvis.key.set` with `provider`, `endpoint` and `key`. Plain HTTP works only on loopback. `doctor` reports the key of each provider the profile names; `doctor --require-provider` fails when one is missing, and `--provider NAME` checks that provider instead.
+
+Every charge from both roles lands in one $25 campaign ledger, `.local/gemini-campaign.json`. `daily_cap_usd` adds a second limit in `.local/spend/ROLE-BACKEND.json`. A model Jarvis has no price for is charged at a high ceiling; set `input_usd_per_mtok` and `output_usd_per_mtok` to use its real rates. No live provider has been qualified from this checkout.
 
 Enable `--assisted` or the workbench checkbox for one explicitly requested safe model recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
 

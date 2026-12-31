@@ -10,11 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -202,11 +205,19 @@ func runDoctor(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 		return err
 	}
 	defer a.Close()
+	provider, model, err := llmrouter.ParseProvider(opts.provider)
+	if err != nil || model != "" || provider == llmrouter.Fixture {
+		return &exitError{code: exitUsage, err: errors.New("--provider takes one live provider name: " + strings.Join(llmrouter.Providers(), ", "))}
+	}
 	diag := a.Doctor(ctx)
+	credentialReady := diag.ProfileCredentialsReady
+	if provider != "" {
+		credentialReady = llmrouter.IsLocal(provider) || slices.Contains(diag.ProvidersConfigured, provider)
+	}
 	if err := writeJSON(stdout, doctorReport{Diagnostic: diag, Log: currentLogStatus()}); err != nil {
 		return err
 	}
-	if !diag.Ready || (opts.requireGemini && !diag.GeminiConfigured) {
+	if !diag.Ready || (opts.requireGemini && !diag.GeminiConfigured) || (opts.requireProvider && !credentialReady) {
 		return &exitError{code: exitFailed}
 	}
 	return nil
@@ -403,6 +414,9 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		Fault:          opts.fault,
 		Variant:        opts.variant,
 		Assisted:       opts.assisted,
+		AssistProvider: opts.assistProvider,
+		AssistModel:    opts.assistModel,
+		AssistBaseURL:  opts.assistBaseURL,
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
@@ -445,6 +459,8 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		PID:           uint32(opts.pid),
 		ResumeSession: opts.resumeSession,
 		Provider:      opts.provider,
+		Model:         opts.model,
+		BaseURL:       opts.baseURL,
 		Fixture:       opts.fixture,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
 	})

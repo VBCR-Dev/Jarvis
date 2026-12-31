@@ -11,7 +11,6 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -27,15 +26,12 @@ func TestDiscoveryFixtureProviderLoadsWithoutGeminiKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, path, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", func() (credentials.Secret, error) {
-		t.Fatal("fixture provider must not resolve Gemini credentials")
-		return credentials.Secret{}, nil
-	}, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if provider == nil || path == "" {
-		t.Fatalf("missing provider or fixture path: provider=%v path=%q", provider, path)
+	if opened.Provider == nil || opened.Fixture == "" {
+		t.Fatalf("missing provider or fixture path: %+v", opened)
 	}
 	if discoveryEvidenceClass(DiscoveryProviderFixture) != DiscoveryEvidenceNotLive {
 		t.Fatalf("fixture evidence class = %q", discoveryEvidenceClass(DiscoveryProviderFixture))
@@ -43,7 +39,7 @@ func TestDiscoveryFixtureProviderLoadsWithoutGeminiKey(t *testing.T) {
 	if discoveryLive(DiscoveryProviderFixture) {
 		t.Fatal("fixture provider labelled live")
 	}
-	if _, _, err := newDiscoveryLLMProvider("unknown", "", nil, ledger); err == nil {
+	if _, err := openPlannerProvider(PlannerConfig{Provider: "unknown"}, "", nil, ledger, nil); err == nil {
 		t.Fatal("unknown provider accepted")
 	}
 }
@@ -152,10 +148,11 @@ func TestDiscoveryFixtureTranscriptDrivesPublishAssembly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, _, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", nil, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := opened.Provider
 	inner, ok := provider.(*replay.Provider)
 	if !ok {
 		t.Fatalf("provider type %T", provider)
@@ -270,8 +267,11 @@ func TestDiscoverRejectsUnknownProviderWithoutCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: "openai", Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "provider") {
+	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: "unknown-vendor", Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "provider") {
 		t.Fatalf("err = %v", err)
+	}
+	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: "openai", Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "OpenAI credential") {
+		t.Fatalf("openai without key err = %v", err)
 	}
 	if _, err := a.Discover(DiscoveryRequest{Tenant: "north", Task: "x", Provider: DiscoveryProviderGemini, Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}}); err == nil || !strings.Contains(err.Error(), "Gemini credential") {
 		t.Fatalf("gemini without key err = %v", err)
@@ -318,20 +318,20 @@ func TestDefaultDiscoveryFixtureNeedsNoSourceTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, source, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", nil, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatalf("embedded fixture unavailable from an unrelated directory: %v", err)
 	}
-	if _, ok := provider.(*replay.Provider); !ok {
-		t.Fatalf("provider type %T", provider)
+	if _, ok := opened.Provider.(*replay.Provider); !ok {
+		t.Fatalf("provider type %T", opened.Provider)
 	}
-	if source != defaultDiscoveryFixtureName {
-		t.Fatalf("source = %q, want the embedded name", source)
+	if opened.Fixture != defaultDiscoveryFixtureName {
+		t.Fatalf("source = %q, want the embedded name", opened.Fixture)
 	}
 
 	// An explicitly supplied path must still be read from disk, and a missing
 	// one must fail loudly rather than silently falling back to the embedded copy.
-	if _, _, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, filepath.Join(dir, "absent.json"), nil, ledger); err == nil {
+	if _, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, filepath.Join(dir, "absent.json"), nil, ledger, nil); err == nil {
 		t.Fatal("missing explicit fixture accepted")
 	}
 }
