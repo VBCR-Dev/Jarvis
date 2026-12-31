@@ -350,7 +350,7 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 - **Drift:** if a read-only replay cannot find one of its controls, it is stopped, the drift is counted against that revision, and the task is discovered again. The new draft revision is preferred from then on. Any other failure is returned and nothing is discovered.
 - **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted, or that has no promotion record, is refused. A good replay record ranks a revision higher but does not replace that approval.
 
-Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. Two Jarvis processes that write it at the same moment can lose one update; the catalog itself is not affected.
+Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. It is bounded: past 16 MiB the oldest traces go first. Processes that share a checkout take turns writing it.
 
 In the host, `jarvis.task.run` returns a `task_id` at once; poll `jarvis.task.get` for the run in progress and the result. It accepts no approval token. Its runs belong to whoever asked: a yolo agent's task on a person's host is marked agent-operated and held to `unattended_change`.
 

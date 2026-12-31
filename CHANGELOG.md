@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
 - Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
 
+- `jarvis.memory.purge` also rebuilds the full-text index and empties the write-ahead log; `scrubbed: false` says another process was using the database and the log may still hold deleted text.
+- The qualification bridge takes a `human_act` only by `target_id`; it no longer accepts an act spec.
+- A finished run is written to desktop memory in the background, so `jarvis.memory.runs` can show it a moment after the run ends.
+
 ### Added
 
 - Model providers (`internal/llmrouter`) for the planner and decider roles of `.local/model-profile.json`: Gemini, Anthropic, Bedrock, OpenAI, xAI, OpenRouter and OpenAI-compatible or local servers, charged to one campaign ledger. A vendor's key goes only to that vendor's host.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -47,11 +48,29 @@ func (a *App) ApplyQualifyStability(capabilityPath string, reportJSON []byte) (c
 	if err != nil {
 		return catalog.Stability{}, err
 	}
+	unlock, err := a.lockStability()
+	if err != nil {
+		return catalog.Stability{}, err
+	}
+	defer unlock()
 	st, err := a.Catalog().ApplyQualifyReport(entry.ID, entry.Revision, entry.SHA256, reportJSON)
 	if err != nil && !errors.Is(err, catalog.ErrPublishedUnsynced) {
 		return catalog.Stability{}, err
 	}
 	return st, errors.Join(err, a.taskMemory.UpdateStability(entry.ID, entry.Revision, entry.SHA256, st))
+}
+
+// lockStability takes the figures of every capability for one read, fold and
+// write, in this process and against others: a workbench and a qualification can
+// share a checkout.
+func (a *App) lockStability() (unlock func(), err error) {
+	a.stabilityMu.Lock()
+	release, err := lockLocalState(filepath.Join(filepath.Dir(a.taskMemory.path), "stability.lock"))
+	if err != nil {
+		a.stabilityMu.Unlock()
+		return nil, err
+	}
+	return func() { release(); a.stabilityMu.Unlock() }, nil
 }
 
 // RecordReplayTelemetry folds a single live replay run outcome into the
@@ -64,8 +83,11 @@ func (a *App) RecordReplayTelemetry(p *workflow.Program, succeeded bool, firstAt
 	c := p.Capability()
 	sha := p.Digest()
 
-	a.stabilityMu.Lock()
-	defer a.stabilityMu.Unlock()
+	unlock, err := a.lockStability()
+	if err != nil {
+		return catalog.Stability{}, err
+	}
+	defer unlock()
 	prior := a.storedStability(c.ID, c.Revision, sha)
 	next := foldStability(prior, succeeded, firstAttempt, recoveries, rungIndexes)
 	// The catalog keeps stability only on its current pointer, so for a draft or

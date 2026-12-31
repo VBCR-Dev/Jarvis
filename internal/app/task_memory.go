@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
@@ -21,6 +23,8 @@ import (
 const (
 	taskMemorySchemaVersion = 1
 	maxTaskMemoryBytes      = 16 << 20
+	// taskMemoryLockTimeout bounds the wait for another process's write.
+	taskMemoryLockTimeout   = 5 * time.Second
 	maxTrajectoriesStored   = 256
 	maxDescriptionsPerEntry = 32
 )
@@ -267,8 +271,33 @@ func scrubJSON[T any](v T, clean func(string) string) T {
 	return out
 }
 
+// lock takes the store for one read, change and write, in this process and
+// against others. Reads need neither: the file is replaced whole.
+func (s *TaskMemoryStore) lock() (unlock func(), err error) {
+	s.mu.Lock()
+	release, err := lockLocalState(s.path + ".lock")
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	return func() { release(); s.mu.Unlock() }, nil
+}
+
+// lockLocalState takes a cross-process lock on one advisory file under .local.
+// A platform without such locks keeps the lock within the process.
+func lockLocalState(path string) (unlock func(), err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), taskMemoryLockTimeout)
+	defer cancel()
+	unlock, err = filelock.Lock(ctx, path)
+	if errors.Is(err, filelock.ErrUnsupported) {
+		return func() {}, nil
+	}
+	return unlock, err
+}
+
 func (s *TaskMemoryStore) loadLocked() (taskMemoryDoc, error) {
-	raw, err := readBounded(s.path, maxTaskMemoryBytes)
+	// A store from before saves were bounded can be larger; the next save trims it.
+	raw, err := readBounded(s.path, 8*maxTaskMemoryBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return taskMemoryDoc{SchemaVersion: taskMemorySchemaVersion}, nil
 	}
@@ -287,7 +316,55 @@ func (s *TaskMemoryStore) loadLocked() (taskMemoryDoc, error) {
 
 func (s *TaskMemoryStore) saveLocked(doc taskMemoryDoc) error {
 	doc.SchemaVersion = taskMemorySchemaVersion
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(data) >= maxTaskMemoryBytes {
+		if doc, err = trimTaskMemory(doc); err != nil {
+			return err
+		}
+	}
 	return writeJSON(s.path, doc)
+}
+
+// trimTaskMemory keeps the most recent records that fit: capabilities first,
+// since routing needs them, then traces.
+func trimTaskMemory(doc taskMemoryDoc) (taskMemoryDoc, error) {
+	room := maxTaskMemoryBytes - 4096 // for the document around the records
+	size := func(v any) (int, error) {
+		// Records sit two levels deep, so each line is indented by four more.
+		raw, err := json.MarshalIndent(v, "    ", "  ")
+		return len(raw) + 6, err
+	}
+	newest := slices.Clone(doc.Entries)
+	slices.SortStableFunc(newest, func(a, b TaskMemoryEntry) int { return strings.Compare(b.UpdatedAt, a.UpdatedAt) })
+	doc.Entries = nil
+	for _, e := range newest {
+		n, err := size(e)
+		if err != nil {
+			return doc, err
+		}
+		if n <= room {
+			room -= n
+			doc.Entries = append(doc.Entries, e)
+		}
+	}
+	slices.Reverse(doc.Entries)
+	recent := doc.Trajectories
+	doc.Trajectories = nil
+	for _, rec := range slices.Backward(recent) {
+		n, err := size(rec)
+		if err != nil {
+			return doc, err
+		}
+		if n <= room {
+			room -= n
+			doc.Trajectories = append(doc.Trajectories, rec)
+		}
+	}
+	slices.Reverse(doc.Trajectories)
+	return doc, nil
 }
 
 // Entries reads all indexed task-memory entries.
@@ -341,8 +418,11 @@ func (s *TaskMemoryStore) UpsertEntry(entry TaskMemoryEntry, clean func(string) 
 	}
 	entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	doc, err := s.loadLocked()
 	if err != nil {
 		return err
@@ -397,8 +477,11 @@ func (s *TaskMemoryStore) Drifted(tenant string, entry catalog.Entry) (bool, err
 // UpdateStability updates the stored stability metrics for every task-memory
 // entry matching (capabilityID, revision, sha256).
 func (s *TaskMemoryStore) UpdateStability(capabilityID, revision, sha256 string, st catalog.Stability) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	doc, err := s.loadLocked()
 	if err != nil {
 		return err
@@ -426,8 +509,11 @@ func (s *TaskMemoryStore) SetDrifted(entry TaskMemoryEntry, drifted bool) error 
 	if drifted {
 		at = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	doc, err := s.loadLocked()
 	if err != nil {
 		return err
@@ -497,8 +583,11 @@ func (s *TaskMemoryStore) AppendTrajectory(rec TrajectoryRecord, clean func(stri
 		rec.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	doc, err := s.loadLocked()
 	if err != nil {
 		return err
