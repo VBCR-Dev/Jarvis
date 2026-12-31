@@ -371,8 +371,8 @@ func (a *App) agentPath(path string) error {
 	}
 	first, _, _ := strings.Cut(rel, string(filepath.Separator))
 	// EqualFold: the default macOS filesystem is case-insensitive, so
-	// ".LOCAL" is the same directory.
-	if strings.EqualFold(first, ".local") {
+	// ".LOCAL" is the same directory, and on Windows so is ".local:stream".
+	if strings.EqualFold(nativeSegment(first), ".local") {
 		return errors.New("path resolves into .local, which holds private state")
 	}
 	return nil

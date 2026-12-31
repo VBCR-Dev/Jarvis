@@ -183,6 +183,31 @@ func TestHostStepsStayOutOfPrivateState(t *testing.T) {
 	}
 }
 
+// The system takes ".." from where a link leads, not from where it stands, and a
+// file URL names a file.
+func TestArgumentsAreFollowedAsTheSystemDoes(t *testing.T) {
+	product, work := t.TempDir(), t.TempDir()
+	for _, dir := range []string{"evidence/private", "evidence/public"} {
+		if err := os.MkdirAll(filepath.Join(product, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	private := privateLocations(product)
+	hidden := filepath.ToSlash(filepath.Join(product, "evidence", "private", "k.txt"))
+	for _, arg := range []string{"file://" + hidden, "file:" + hidden, "file://localhost" + hidden, "--url=file://" + hidden, "file:" + strings.Replace(hidden, "private", "%70rivate", 1)} {
+		if err := refusePrivateArguments(work, []string{arg}, private); err == nil {
+			t.Errorf("%q was admitted", arg)
+		}
+	}
+	linkFolder(t, filepath.Join(product, "evidence", "public"), filepath.Join(work, "link"))
+	if err := refusePrivateArguments(work, []string{"link/../private/k.txt"}, private); err == nil {
+		t.Error(`a path through a link and ".." was admitted`)
+	}
+	if err := refusePrivateArguments(work, []string{"link/k.txt", "link/../public/k.txt", "file:notes.txt"}, private); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestGateExecScriptsJudgesTheRealArguments(t *testing.T) {
 	root := t.TempDir()
 	doc := hostPolicy(root)

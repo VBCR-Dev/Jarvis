@@ -432,25 +432,35 @@ func pathWithin(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// reachesPrivateState reports a path that is, is inside, or holds private state. A
+// privatePlaces are private locations as they are named and where they lead.
+type privatePlaces struct{ named, real []string }
+
+func placesAt(private []string) privatePlaces {
+	p := privatePlaces{named: private}
+	for _, place := range private {
+		p.real = append(p.real, followed(place))
+	}
+	return p
+}
+
+// reachedBy reports a path that is, is inside, or holds private state. A
 // program told to read a folder reads what is under it, without naming it.
-func reachesPrivateState(path string, private []string) bool {
+func (p privatePlaces) reachedBy(path string) bool {
+	if refused, ok := shellOnly(path); ok {
+		return refused || pathHitsDefaultDenied(path)
+	}
 	// Before anything opens it: opening a path on a share signs in to its server.
-	if onForeignShare(path, private) {
+	if onForeignShare(path, p.named) {
 		return true
 	}
 	path = followed(path)
-	if pathHitsDefaultDenied(path) {
+	if pathHitsDefaultDenied(path) || onForeignShare(path, p.real) {
 		return true
 	}
-	places := make([]string, len(private))
-	for i, place := range private {
-		if places[i] = followed(place); pathWithin(path, places[i]) || pathWithin(places[i], path) {
+	for _, place := range p.real {
+		if pathWithin(path, place) || pathWithin(place, path) {
 			return true
 		}
-	}
-	if onForeignShare(path, places) {
-		return true
 	}
 	for _, name := range defaultDeniedSandboxSegments {
 		if _, err := os.Lstat(filepath.Join(path, name)); err == nil {
@@ -460,31 +470,147 @@ func reachesPrivateState(path string, private []string) bool {
 	return false
 }
 
+// hostPath is one way to read an argument: below, taken from the folder start.
+// shell marks the reading of the tools that Git for Windows brings.
+type hostPath struct {
+	start, below string
+	shell        bool
+}
+
+func pathSegments(path string) []string {
+	return strings.FieldsFunc(path, func(r rune) bool { return r < 0x80 && os.IsPathSeparator(uint8(r)) })
+}
+
+// named is the path as text, where ".." takes the segment before it away.
+func (h hostPath) named() string {
+	cur := h.start
+	for _, seg := range pathSegments(h.below) {
+		switch seg = plainSegment(seg); seg {
+		case "", ".":
+		case "..":
+			cur = parentFolder(cur, h.shell)
+		default:
+			cur = childPath(cur, seg)
+		}
+	}
+	return cur
+}
+
+// maxPatternNames bounds the names looked at for the wildcards of one argument.
+// An argument that needs more is refused.
+const maxPatternNames = 1 << 14
+
+// reachedThrough reports whether h leads to private state. A program may read
+// ".." as text or as the parent of the folder a link leads to, so both count.
+func (p privatePlaces) reachedThrough(h hostPath) bool {
+	names := maxPatternNames
+	segs := pathSegments(h.below)
+	if p.walk(h.start, segs, h.shell, &names) {
+		return true
+	}
+	if !slices.ContainsFunc(segs, func(seg string) bool { return plainSegment(seg) == ".." }) {
+		return false
+	}
+	named := h.named()
+	if _, ok := shellOnly(named); ok {
+		return p.reachedBy(named)
+	}
+	root := filepath.VolumeName(named) + string(filepath.Separator)
+	return p.walk(root, pathSegments(named[len(root)-1:]), h.shell, &names)
+}
+
+func (p privatePlaces) walk(cur string, segs []string, shell bool, names *int) bool {
+	for i, seg := range segs {
+		seg = plainSegment(seg)
+		_, virtual := shellOnly(cur)
+		switch {
+		case seg == "" || seg == ".":
+		case seg == "..":
+			if !virtual {
+				if onForeignShare(cur, p.named) {
+					return true
+				}
+				cur = followed(cur)
+			}
+			cur = parentFolder(cur, shell)
+		case strings.ContainsAny(seg, wildcards) && !virtual:
+			// The folder itself holds nothing private once this passes, so only
+			// a link in it can lead there. Which names match depends on the
+			// program, so every name counts.
+			if p.reachedBy(cur) {
+				return true
+			}
+			rest := segs[i+1:]
+			// "*" passes over the parent folder, and ".*" finds it.
+			if parent, _ := filepath.Match(strings.ReplaceAll(seg, "[!", "[^"), ".."); parent && seg[0] == '.' && p.walk(cur, append([]string{".."}, rest...), shell, names) {
+				return true
+			}
+			entries, _ := os.ReadDir(cur) // what cannot be listed matches nothing
+			for _, entry := range entries {
+				if *names--; *names < 0 || p.walk(filepath.Join(cur, entry.Name()), rest, shell, names) {
+					return true
+				}
+			}
+			return false
+		default:
+			cur = childPath(cur, seg)
+		}
+	}
+	return p.reachedBy(cur)
+}
+
 // keepsOutOfPrivateState refuses a working folder that holds private state. It
 // looks at the disk, so it is asked whenever a binding is loaded.
 func (sp *ScriptPolicy) keepsOutOfPrivateState(productRoot string) error {
 	if sp == nil {
 		return nil
 	}
-	private := privateLocations(productRoot)
+	private := placesAt(privateLocations(productRoot))
 	for _, root := range sp.AllowedRoots {
-		if slices.ContainsFunc(hostPaths(root, root), func(path string) bool { return reachesPrivateState(path, private) }) {
+		if slices.ContainsFunc(hostPaths(root, root), private.reachedBy) {
 			return fmt.Errorf("script_policy allowed_roots entry %q holds or reaches private state or credentials; name a folder without them", root)
 		}
 	}
 	return nil
 }
 
-// argumentPaths is what a program may read arg as a path: the argument, the value
-// of an option written with "=" or right after its letter, and a file named
-// after "@".
+// fileURLPath is the file that a file URL in arg names, in any of the spellings
+// "file:/x", "file:///x" and "file://localhost/x". Another host is left to be
+// read as a share.
+func fileURLPath(arg string) (string, bool) {
+	i := strings.Index(strings.ToLower(arg), "file:")
+	if i < 0 {
+		return "", false
+	}
+	path := arg[i+len("file:"):]
+	if end := strings.IndexAny(path, "?#"); end >= 0 {
+		path = path[:end]
+	}
+	if plain, err := url.PathUnescape(path); err == nil {
+		path = plain
+	}
+	if rest, ok := strings.CutPrefix(path, "//"); ok {
+		host, below, _ := strings.Cut(rest, "/")
+		if host == "" || strings.EqualFold(host, "localhost") || host == "127.0.0.1" {
+			path = "/" + below
+		}
+	}
+	return path, true
+}
+
+// argumentPaths is what a program may read arg as a path: the argument, the file
+// of a URL, the value of an option written with "=" or right after its letter,
+// and a file named after "@".
 func argumentPaths(arg string) []string {
 	out := []string{arg}
+	if path, ok := fileURLPath(arg); ok {
+		out = append(out, path)
+	}
 	if _, value, ok := strings.Cut(arg, "="); ok {
 		out = append(out, value)
 	}
 	if strings.HasPrefix(arg, "-") {
-		if i := strings.IndexAny(arg, "./~"); i > 0 && !restOfURL(arg[:i], arg[i:]) {
+		if i := strings.IndexAny(arg, "./"); i > 0 && !restOfURL(arg[:i], arg[i:]) {
 			out = append(out, arg[i:])
 		}
 		if len(arg) > 2 {
@@ -505,13 +631,14 @@ var errPrivateArgument = errors.New("the command names a path that holds or reac
 // refusePrivateArguments holds the arguments of a program started in dir to what
 // it may read.
 func refusePrivateArguments(dir string, args, private []string) error {
+	places := placesAt(private)
 	for _, arg := range args {
-		for _, path := range argumentPaths(arg) {
-			if path == "" || strings.ContainsRune(path, 0) {
-				continue
-			}
-			for _, path := range hostPaths(dir, path) {
-				if reachesPrivateState(path, private) {
+		for _, word := range argumentWords(arg) {
+			for _, path := range argumentPaths(word) {
+				if path == "" || strings.ContainsRune(path, 0) {
+					continue
+				}
+				if slices.ContainsFunc(readings(dir, path), places.reachedThrough) {
 					return errPrivateArgument
 				}
 			}
