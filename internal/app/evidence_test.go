@@ -1,9 +1,13 @@
 package app
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
@@ -109,5 +113,145 @@ func TestEvidenceFactsDistinguishLabelsFromValueFields(t *testing.T) {
 	o.Nodes = append(o.Nodes, computer.Node{Role: "text_field", Name: "Balance", Value: &balance})
 	if facts := factsFromObservation(o); facts["balance_minor"] != nil || facts["ui.Balance"] != nil {
 		t.Fatal("duplicate value fields accepted")
+	}
+}
+
+func TestRecordScriptExecutionAndDCVerifyBundle(t *testing.T) {
+	r := testRecorder(t)
+
+	exitZero := 0
+	stdoutSum := sha256.Sum256([]byte("hello sandbox\n"))
+	stderrSum := sha256.Sum256(nil)
+	art, err := r.RecordScriptExecution("run:script-1", 1, "sent", evidence.ScriptExecution{
+		ExitCode:       &exitZero,
+		StdoutSHA256:   hex.EncodeToString(stdoutSum[:]),
+		StdoutBytes:    14,
+		StdoutPreview:  "hello sandbox\n",
+		StderrSHA256:   hex.EncodeToString(stderrSum[:]),
+		StderrBytes:    0,
+		DurationMillis: 19,
+		SandboxBackend: "linux-ns-seccomp",
+	})
+	if err != nil {
+		t.Fatalf("RecordScriptExecution failed: %v", err)
+	}
+	if !strings.HasPrefix(art.ID, "script-") || len(art.SHA256) != 64 {
+		t.Fatalf("unexpected script artifact: %+v", art)
+	}
+
+	// Also record a violation and ensure bundle.Degraded captures it.
+	exitDenied := 1
+	if _, err := r.RecordScriptExecution("run:script-2", 1, "sent", evidence.ScriptExecution{
+		ExitCode:       &exitDenied,
+		StdoutSHA256:   hex.EncodeToString(stderrSum[:]),
+		StderrSHA256:   hex.EncodeToString(stdoutSum[:]),
+		StderrBytes:    14,
+		DurationMillis: 7,
+		SandboxBackend: "linux-ns-seccomp",
+		Violations: []evidence.SandboxViolation{
+			{Kind: "fs_denied", Detail: "cat: /etc/shadow: Permission denied"},
+		},
+	}); err != nil {
+		t.Fatalf("RecordScriptExecution violation failed: %v", err)
+	}
+
+	if err := r.Finish(computer.RunResult{State: workflow.State{Phase: workflow.Completed, Epoch: 1}}, nil); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+
+	bundlePath := filepath.Join(r.dir, "bundle.json")
+	rawBundle, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundle evidence.Bundle
+	if err := json.Unmarshal(rawBundle, &bundle); err != nil {
+		t.Fatal(err)
+	}
+	if len(bundle.Actions) != 2 || len(bundle.Artifacts) != 2 || len(bundle.Observations) != 2 {
+		t.Fatalf("unexpected bundle counts: actions=%d artifacts=%d observations=%d", len(bundle.Actions), len(bundle.Artifacts), len(bundle.Observations))
+	}
+	if len(bundle.Degraded) != 1 || bundle.Degraded[0] != "sandbox_violation" {
+		t.Fatalf("expected sandbox_violation in degraded, got %v", bundle.Degraded)
+	}
+
+	// Verify artifact bytes on disk match recorded SHA-256.
+	scriptBytes, err := os.ReadFile(filepath.Join(r.dir, art.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := digest(scriptBytes); got != art.SHA256 {
+		t.Fatalf("artifact digest mismatch: got %s want %s", got, art.SHA256)
+	}
+
+	// Verify the bundle passes evidence.Verify (dcverify contract) with a verifier
+	// that validates bundle.json schema, artifact digests, and script.* facts.
+	verifierPath := filepath.Join(t.TempDir(), "dcverify")
+	verifierScript := `#!/bin/sh
+set -eu
+BUNDLE=""
+CONTRACT=""
+ROOT=""
+RUN_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bundle) BUNDLE="$2"; shift 2 ;;
+    --contract) CONTRACT="$2"; shift 2 ;;
+    --artifacts-root) ROOT="$2"; shift 2 ;;
+    --expected-run-id) RUN_ID="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+python3 - "$BUNDLE" "$CONTRACT" "$ROOT" "$RUN_ID" <<'PY'
+import hashlib, json, os, sys
+bundle_path, contract_path, root, run_id = sys.argv[1:5]
+with open(bundle_path, "rb") as f:
+    raw = f.read()
+bundle = json.loads(raw)
+assert bundle["schema_version"] == 1
+assert bundle["run_id"] == run_id
+assert len(bundle["artifacts"]) == 2
+for art in bundle["artifacts"]:
+    p = os.path.join(root, art["path"])
+    with open(p, "rb") as af:
+        data = af.read()
+    assert hashlib.sha256(data).hexdigest() == art["sha256"]
+    assert len(data) == art["size_bytes"]
+obs = bundle["observations"][0]
+assert obs["facts"]["script.exit_code"] == 0
+assert obs["facts"]["script.sandbox_backend"] == "linux-ns-seccomp"
+assert len(obs["facts"]["script.stdout_sha256"]) == 64
+report = {
+    "ok": True,
+    "evidence_schema_version": 1,
+    "verdict": "passed",
+    "contract_sha256": bundle["contract_sha256"],
+    "bundle_sha256": hashlib.sha256(raw).hexdigest(),
+    "run_id": run_id,
+    "criteria": [],
+    "issues": [],
+}
+print(json.dumps(report))
+PY
+`
+	if err := os.WriteFile(verifierPath, []byte(verifierScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report, err := evidence.Verify(context.Background(), evidence.Request{
+		Binary:           verifierPath,
+		ContractPath:     filepath.Join(r.dir, "contract.json"),
+		BundlePath:       bundlePath,
+		ArtifactsRoot:    r.dir,
+		ContractSHA256:   bundle.ContractSHA256,
+		CapabilitySHA256: bundle.CapabilitySHA256,
+		RunID:            bundle.RunID,
+		SessionID:        bundle.SessionID,
+		Epoch:            bundle.Epoch,
+	})
+	if err != nil {
+		t.Fatalf("evidence.Verify failed on sandboxed script bundle: %v", err)
+	}
+	if report.Verdict != "passed" {
+		t.Fatalf("unexpected dcverify verdict: %+v", report)
 	}
 }

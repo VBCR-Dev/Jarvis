@@ -78,3 +78,46 @@ func TestVerifyBoundsVerifierOutput(t *testing.T) {
 		t.Fatal("oversized verifier output accepted")
 	}
 }
+
+func TestScriptExecutionFactsProjectsHashedStreamsAndViolations(t *testing.T) {
+	code := 0
+	exec := ScriptExecution{
+		ExitCode:        &code,
+		StdoutSHA256:    strings.Repeat("a", 64),
+		StdoutBytes:     12,
+		StdoutTruncated: false,
+		StderrSHA256:    strings.Repeat("b", 64),
+		StderrBytes:     0,
+		StderrTruncated: false,
+		TimedOut:        false,
+		DurationMillis:  25,
+		SandboxBackend:  "linux-ns-seccomp",
+		Violations: []SandboxViolation{
+			{Kind: "fs_denied", Detail: "permission denied"},
+		},
+	}
+	facts, err := ScriptExecutionFacts(exec)
+	if err != nil {
+		t.Fatalf("ScriptExecutionFacts failed: %v", err)
+	}
+	if string(facts["script.exit_code"]) != "0" {
+		t.Fatalf("exit_code = %s", facts["script.exit_code"])
+	}
+	if string(facts["script.violation_count"]) != "1" {
+		t.Fatalf("violation_count = %s", facts["script.violation_count"])
+	}
+	if _, ok := facts["script.violations"]; !ok {
+		t.Fatal("expected script.violations fact")
+	}
+	// Fail closed on missing/short digest or empty backend.
+	bad := exec
+	bad.StdoutSHA256 = "short"
+	if _, err := ScriptExecutionFacts(bad); err == nil {
+		t.Fatal("expected error for short stdout_sha256")
+	}
+	bad = exec
+	bad.SandboxBackend = ""
+	if _, err := ScriptExecutionFacts(bad); err == nil {
+		t.Fatal("expected error for empty sandbox_backend")
+	}
+}
