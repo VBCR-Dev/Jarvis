@@ -46,7 +46,17 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	taskMemory     *TaskMemoryStore
+	distillWG      sync.WaitGroup
+	distillErrs    []error    // guarded by mu
+	stabilityMu    sync.Mutex // serializes read-fold-write of stability
+	publishMu      sync.Mutex // serializes revision allocation
 	decideRouter   *decide.Router
+	tasks          taskRegistry
+	// The two hooks stand in for a real run in tests.
+	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
+	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
+	onQualificationNeeded func(catalog.Entry)
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -283,10 +293,15 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{cfg: cfg, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver(), taskMemory: newTaskMemoryStore(root)}, nil
 }
 func (a *App) Close() error {
 	a.cancel()
+	// ScheduleDistillation checks the context and joins the group under a.mu, so
+	// after this empty section no distillation can join while Close waits.
+	a.mu.Lock()
+	a.mu.Unlock()
+	a.distillWG.Wait()
 	a.mu.Lock()
 	c := a.client
 	pending := make([]*runEntry, 0, len(a.runs))
@@ -719,6 +734,16 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	}
 	if runErr != nil && failure == nil {
 		failure = runErr
+	}
+	if (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
+		// A seeded fault says nothing about how the capability behaves.
+		e.mu.Lock()
+		view := e.view
+		e.mu.Unlock()
+		if failure != nil {
+			view.Error = failure.Error()
+		}
+		a.recordReplayOutcome(p, view)
 	}
 }
 

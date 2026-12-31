@@ -14,11 +14,16 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 // discoverySettleWait bounds how long a step waits for a pushed accessibility
 // change before it captures. Only a desktop that pushes updates waits at all.
 const discoverySettleWait = 150 * time.Millisecond
+
+// discoveryStepCapability names the one-step program each discovery step runs
+// as. It is never published.
+const discoveryStepCapability = "discovery_step"
 
 // discoveryExecutor runs the three discovery tools. Tool calls, streamed line
 // commands and the no-model fast path all go through it, so every desktop step
@@ -202,7 +207,7 @@ func (x *discoveryExecutor) step(ctx context.Context, args discoveryStepArgs) di
 	if args.Kind != "extract" && args.Kind != "wait" && args.Kind != "branch" {
 		currentSteps = append(currentSteps, workflow.Step{ID: "checkpoint", Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
 	}
-	capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(x.actions), Application: x.application, Description: "Scoped discovery activity", Parameters: x.params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
+	capability := workflow.Capability{SchemaVersion: 1, ID: discoveryStepCapability, Revision: fmt.Sprint(x.actions), Application: x.application, Description: "Scoped discovery activity", Parameters: x.params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
 	raw, err := json.Marshal(capability)
 	if err != nil {
 		return toolError("%s", x.clean(err.Error()))
@@ -370,23 +375,34 @@ func (x *discoveryExecutor) dropAfterCommit(ctx context.Context, reason string) 
 
 // writePublishedCapability freezes a capability in the catalog and in the run's
 // evidence.
-func writePublishedCapability(a *App, evidenceDir string, capability workflow.Capability) ([]byte, error) {
+func writePublishedCapability(a *App, evidenceDir string, capability workflow.Capability) (catalog.Entry, error) {
 	raw, err := json.MarshalIndent(capability, "", "  ")
 	if err != nil {
-		return nil, err
+		return catalog.Entry{}, err
 	}
 	p, err := workflow.Compile(raw)
 	if err != nil {
-		return nil, err
+		return catalog.Entry{}, err
 	}
 	entry, err := a.Catalog().Put(p)
 	if err != nil {
-		return nil, err
+		return catalog.Entry{}, err
 	}
 	if err = writeAtomic(filepath.Join(evidenceDir, "discovered-capability.json"), p.Bytes()); err != nil {
-		return nil, err
+		return catalog.Entry{}, err
 	}
-	return json.Marshal(entry)
+	return entry, nil
+}
+
+// trace is a private copy of the steps that ran and the controls they used.
+func (x *discoveryExecutor) trace() (map[string]workflow.Selector, []workflow.Step) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	targets := make(map[string]workflow.Selector, len(x.targets))
+	for name, selector := range x.targets {
+		targets[name] = selector.Clone()
+	}
+	return targets, append([]workflow.Step(nil), x.steps...)
 }
 
 func (r *discoveryToolResult) appendText(text string) {

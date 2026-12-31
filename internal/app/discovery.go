@@ -280,7 +280,31 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		lastAction:  writer.lastActionID,
 		persist:     writer.reconciliation,
 		publish: func(capability workflow.Capability) ([]byte, error) {
-			return writePublishedCapability(a, e.view.EvidenceDir, capability)
+			entry, err := writePublishedCapability(a, e.view.EvidenceDir, capability)
+			if err != nil {
+				return nil, err
+			}
+			e.mu.Lock()
+			seen := e.view.Observation
+			e.mu.Unlock()
+			if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+				Tenant:            req.Tenant,
+				Application:       binding.Profile.Application,
+				TaskDescriptions:  []string{req.Task, capability.Description},
+				CapabilityID:      entry.ID,
+				Revision:          entry.Revision,
+				CapabilitySHA256:  entry.SHA256,
+				CapabilityPath:    entry.Path,
+				Parameters:        capability.Parameters,
+				ReadOnly:          isReadOnlyCapability(capability),
+				WindowFingerprint: FingerprintFromObservation(seen, clean),
+				Stability:         entry.Stability,
+			}, clean); err != nil {
+				// The capability is published either way; only routing to it by
+				// task text is lost.
+				_ = record(computer.Record{Kind: "warning", Stage: "task_memory", Actor: "discovery", Reason: clean(err.Error())})
+			}
+			return json.Marshal(entry)
 		},
 		splitter:  splitter,
 		frameGate: newLumaFrameGate(),
@@ -308,6 +332,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 	}
 	published := exec.isPublished()
+	a.rememberDiscovery(req, binding.Profile, e, exec, params, clean, failure)
 	if !published && !fast.completed && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
 	}

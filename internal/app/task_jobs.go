@@ -1,0 +1,129 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+
+	"github.com/bharathvbcr/Manvi/manvi/serve"
+)
+
+// maxRetainedTasks bounds the finished tasks jarvis.task.get can still report.
+const maxRetainedTasks = 16
+
+// TaskView is one task started with jarvis.task.run.
+type TaskView struct {
+	TaskID string `json:"task_id"`
+	// Status is running, succeeded, failed or cancelled.
+	Status string `json:"status"`
+	// RunID is the run in progress, for jarvis.run.get and jarvis.run.control.
+	// It changes when a drifted replay is followed by a discovery.
+	RunID  string         `json:"run_id,omitempty"`
+	Result *TaskRunResult `json:"result,omitempty"`
+	Error  string         `json:"error,omitempty"`
+}
+
+type taskJob struct {
+	view   TaskView
+	cancel context.CancelFunc
+}
+
+// taskRegistry holds the tasks of this process. The host answers every jarvis.*
+// op on one lane, in order, so a task that ran inside its request would hold up
+// the approval or the cancel it is waiting for.
+type taskRegistry struct {
+	mu    sync.Mutex
+	jobs  map[string]*taskJob
+	order []string
+}
+
+type taskRunIDKey struct{}
+
+// StartTask validates a task and runs it in the background.
+func (a *App) StartTask(req TaskRunRequest) (TaskView, error) {
+	if err := req.validate(); err != nil {
+		return TaskView{}, err
+	}
+	id, err := identifier()
+	if err != nil {
+		return TaskView{}, err
+	}
+	r := &a.tasks
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return TaskView{}, err
+	}
+	for _, job := range r.jobs {
+		if job.view.Status == "running" {
+			return TaskView{}, errors.New("task " + job.view.TaskID + " is still running")
+		}
+	}
+	for len(r.order) >= maxRetainedTasks {
+		delete(r.jobs, r.order[0])
+		r.order = slices.Delete(r.order, 0, 1)
+	}
+	if r.jobs == nil {
+		r.jobs = map[string]*taskJob{}
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	job := &taskJob{view: TaskView{TaskID: id, Status: "running"}, cancel: cancel}
+	r.jobs[id] = job
+	r.order = append(r.order, id)
+	ctx = context.WithValue(ctx, taskRunIDKey{}, func(run string) {
+		r.mu.Lock()
+		job.view.RunID = run
+		r.mu.Unlock()
+	})
+	started := job.view
+	go func() {
+		defer cancel()
+		result, err := a.RunTask(ctx, req)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		job.view.Result = &result
+		switch {
+		case err == nil:
+			job.view.Status = "succeeded"
+		case ctx.Err() != nil:
+			job.view.Status, job.view.Error = "cancelled", err.Error()
+		default:
+			job.view.Status, job.view.Error = "failed", err.Error()
+		}
+	}()
+	return started, nil
+}
+
+func (r *taskRegistry) get(id string) (TaskView, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	job := r.jobs[id]
+	if job == nil {
+		return TaskView{}, errors.New("unknown task")
+	}
+	return job.view, nil // Result is written once and never changed after
+}
+
+func (r *taskRegistry) cancel(id string) (TaskView, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	job := r.jobs[id]
+	if job == nil {
+		return TaskView{}, errors.New("unknown task")
+	}
+	job.cancel()
+	return job.view, nil
+}
+
+type taskIDRequest struct {
+	TaskID string `json:"task_id"`
+}
+
+func (a *App) configureTaskRouter(r *serve.Router) error {
+	return errors.Join(
+		r.Register("jarvis.task.run", handler(func(_ context.Context, p TaskRunRequest) (TaskView, error) { return a.StartTask(p) })),
+		r.Register("jarvis.task.get", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.get(p.TaskID) })),
+		r.Register("jarvis.task.cancel", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.cancel(p.TaskID) })),
+	)
+}

@@ -113,7 +113,7 @@ func (d *fakeStreamingDesktop) Resolve(_ context.Context, _ computer.Session, _ 
 			return n, nil
 		}
 	}
-	return computer.Node{}, fmt.Errorf("node not found: %+v", sel)
+	return computer.Node{}, &computer.BrokerError{Code: "target_missing", Delivery: "not_sent", Message: fmt.Sprintf("node not found: %+v", sel)}
 }
 
 func (d *fakeStreamingDesktop) Act(_ context.Context, s computer.Session, a computer.Action) (computer.Receipt, error) {
@@ -156,6 +156,7 @@ func (d *fakeStreamingDesktop) Approve(_ context.Context, _ computer.Session, a 
 }
 
 func (d *fakeStreamingDesktop) Control(_ context.Context, s computer.Session, _ string) (computer.Session, error) {
+	s.Epoch++
 	return s, nil
 }
 
@@ -238,7 +239,11 @@ func newLineRun(t *testing.T, desktop *fakeStreamingDesktop, provider llm.Provid
 		lastAction: func() string { return lastAction },
 		persist:    func(rec Reconciliation) error { r.reconciled = append(r.reconciled, rec); return nil },
 		publish: func(c workflow.Capability) ([]byte, error) {
-			return writePublishedCapability(a, evidenceDir, c)
+			entry, err := writePublishedCapability(a, evidenceDir, c)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(entry)
 		},
 		splitter: splitter, frameGate: newLumaFrameGate(), targets: map[string]workflow.Selector{},
 	}

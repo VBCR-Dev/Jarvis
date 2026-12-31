@@ -202,7 +202,7 @@ func run() (returnErr error) {
 				if !view.Finished {
 					haltReason = "prior native run did not finish bounded cancellation"
 				}
-				item.ObservationRetries, item.InputRetries = retryCounts(view.Records)
+				item.ObservationRetries, item.InputRetries = app.RetryCounts(view.Records)
 				item.FaultReached = faultReached(*scenario, view.Records, item.ApprovalDenied)
 				statePath := *oracleState
 				if statePath == "" {
@@ -232,6 +232,10 @@ func run() (returnErr error) {
 		}
 	}
 	summarize(&r)
+	if err = applyStabilityToCatalog(a, *scenario, r); err != nil {
+		// The campaign stands on its own; the capability may not be registered.
+		fmt.Fprintln(os.Stderr, "stability not recorded in the catalog:", err)
+	}
 	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		return err
 	}
@@ -242,6 +246,29 @@ func run() (returnErr error) {
 		return errors.New("campaign contains failed or blocked trials; see preserved report")
 	}
 	return nil
+}
+
+func applyStabilityToCatalog(a *app.App, scenario string, r report) error {
+	if a == nil || len(r.Results) == 0 {
+		return nil
+	}
+	capPath := ""
+	switch scenario {
+	case "balance":
+		capPath = "examples/balance.json"
+	case "creation":
+		capPath = "examples/create-subaccount.json"
+	default:
+		// The other scenarios seed a fault or deny the change; their outcome
+		// measures the harness, not the capability.
+		return nil
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = a.ApplyQualifyStability(capPath, raw)
+	return err
 }
 func optionalError(message string) error {
 	if message == "" {

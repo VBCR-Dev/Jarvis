@@ -7,8 +7,12 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
-// RequireApprovedForUnattended refuses draft/revoked/missing catalog entries
-// when replay runs with --unattended.
+// RequireApprovedForUnattended enforces unattended replay gating:
+//   - Revoked or unregistered capabilities are always refused.
+//   - Strictly read-only capabilities (every non-conclude step has effect "read")
+//     with qualifying Stability metrics may run unattended even in draft status.
+//   - Any capability with an effect "change" step (or without qualifying
+//     stability) requires human approval (StatusApproved and not agent-promoted).
 func (a *App) RequireApprovedForUnattended(capabilityPath string) error {
 	p, err := a.Compile(capabilityPath)
 	if err != nil {
@@ -18,10 +22,20 @@ func (a *App) RequireApprovedForUnattended(capabilityPath string) error {
 	if err != nil {
 		return errors.New("unattended replay refuses capability not approved in catalog")
 	}
-	if err := catalog.CheckUnattended(entry); err != nil {
+	if entry.Status == catalog.StatusRevoked {
+		return catalog.CheckUnattended(entry)
+	}
+	// An agent's promotion does not become acceptable because the revision also
+	// replayed well.
+	if err := a.refuseAgentPromotion(entry); err != nil {
 		return err
 	}
-	return a.refuseAgentPromotion(entry)
+	if isReadOnlyCapability(p.Capability()) {
+		if st := a.storedStability(entry.ID, entry.Revision, entry.SHA256); st != nil && qualifiesForUnattendedReadOnly(*st) {
+			return nil
+		}
+	}
+	return catalog.CheckUnattended(entry)
 }
 
 // refuseAgentPromotion refuses a revision whose latest promotion an agent made

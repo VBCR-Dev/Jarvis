@@ -1,0 +1,838 @@
+package app
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
+)
+
+const (
+	// DefaultSemanticThreshold is the minimum bounded semantic similarity score
+	// required for Stage-2 semantic routing to select a cached capability.
+	DefaultSemanticThreshold = 0.55
+
+	// Route constants reported in TaskRunResult.Route.
+	RouteReplayExact       = "replay_exact"
+	RouteReplaySemantic    = "replay_semantic"
+	RouteDiscoveryFallback = "discovery_fallback"
+	RouteDiscoveryMiss     = "discovery_miss"
+	RouteBlockedApproval   = "blocked_approval"
+)
+
+// TaskRunRequest is the unified execution request for `jarvis run` and
+// `jarvis.task.run`. It orchestrates cache lookup, deterministic Manvi replay,
+// drift detection, and LLM discovery fallback.
+type TaskRunRequest struct {
+	Tenant       string                    `json:"tenant"`
+	Task         string                    `json:"task"`
+	Inputs       map[string]workflow.Value `json:"inputs,omitempty"`
+	ContractPath string                    `json:"contract_path,omitempty"`
+	CapabilityID string                    `json:"capability_id,omitempty"`
+	PID          uint32                    `json:"pid,omitempty"`
+	Fault        string                    `json:"fault,omitempty"`
+	Variant      string                    `json:"variant,omitempty"`
+	Assisted     bool                      `json:"assisted,omitempty"`
+	Unattended   bool                      `json:"unattended,omitempty"`
+	Provider     string                    `json:"provider,omitempty"`
+	Fixture      string                    `json:"fixture,omitempty"`
+	// ApprovalTokenPath and ApproversPath let a person at the command line
+	// promote the matched revision with a signed token. They are not part of
+	// jarvis.task.run: a caller that names its own trust store approves itself.
+	ApprovalTokenPath string  `json:"-"`
+	ApproversPath     string  `json:"-"`
+	SemanticThreshold float64 `json:"semantic_threshold,omitempty"`
+	TimeoutMS         int64   `json:"timeout_ms,omitempty"`
+}
+
+// TaskRunResult reports how the unified router executed the task.
+// LLMCalls counts planner calls; the split decider's are in discovery.json.
+type TaskRunResult struct {
+	RunID        string             `json:"run_id,omitempty"`
+	Route        string             `json:"route"`
+	CapabilityID string             `json:"capability_id,omitempty"`
+	Revision     string             `json:"revision,omitempty"`
+	Similarity   float64            `json:"similarity,omitempty"`
+	FallbackFrom string             `json:"fallback_from,omitempty"`
+	LLMCalls     int                `json:"llm_calls"`
+	Stability    *catalog.Stability `json:"stability,omitempty"`
+}
+
+// TaskMatch describes a candidate capability matched by the two-stage router.
+type TaskMatch struct {
+	Stage          string // "exact" or "semantic"
+	CapabilityID   string
+	Revision       string
+	CapabilityPath string
+	CapabilitySHA  string
+	Similarity     float64
+	StabilityScore float64
+	ReadOnly       bool
+	Stability      *catalog.Stability
+	Entry          TaskMemoryEntry
+}
+
+// TaskRunWatcher follows one run a task started until it finishes, answering
+// its gates. An error stops the run and the task.
+type TaskRunWatcher func(ctx context.Context, runID string) error
+
+func (r TaskRunRequest) validate() error {
+	if r.Tenant != "north" && r.Tenant != "south" {
+		return errors.New("tenant must be north or south")
+	}
+	if strings.TrimSpace(r.Task) == "" || len(r.Task) > 8192 {
+		return errors.New("task must contain 1..8192 bytes")
+	}
+	if !(r.SemanticThreshold >= 0 && r.SemanticThreshold <= 1) { // NaN fails too
+		return errors.New("semantic_threshold must be within (0,1], or 0 for the default")
+	}
+	if _, err := validateTimeoutMS(r.TimeoutMS, MaxRunTimeout); err != nil {
+		return err
+	}
+	_, err := normalizeDiscoveryProvider(r.Provider)
+	return err
+}
+
+// MatchTask executes the two-stage matcher:
+//   - Stage 1: exact (tenant, application, intent_hash) or explicit capability_id.
+//   - Stage 2: bounded semantic similarity with strict confidence threshold.
+//
+// Every candidate is validated against the tenant's Application, Parameters,
+// and PolicyDocument allowlists before being returned.
+func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMatch, error) {
+	if err := req.validate(); err != nil {
+		return nil, err
+	}
+	binding, err := a.profile(req.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateTaskInputs(binding.Profile, req.Inputs); err != nil {
+		return nil, err
+	}
+
+	threshold := req.SemanticThreshold
+	if threshold == 0 {
+		threshold = DefaultSemanticThreshold
+	}
+
+	clean := a.buildTaskScrubber(binding.Profile, req.Inputs)
+	scrubbedTask := clean(req.Task)
+	wantHash := IntentHash(req.Tenant, binding.Profile.Application, scrubbedTask)
+	obsFP := FingerprintFromObservation(obs, clean)
+
+	candidates, err := a.collectRoutingCandidates(req.Tenant, binding)
+	if err != nil {
+		return nil, err
+	}
+
+	var exactMatches []TaskMatch
+	var semanticMatches []TaskMatch
+
+	for _, cand := range candidates {
+		if cand.Application != binding.Profile.Application {
+			continue
+		}
+		// A named capability is the only one the caller confirmed.
+		if req.CapabilityID != "" && cand.CapabilityID != req.CapabilityID {
+			continue
+		}
+		// The catalog decides what may run; task memory only finds it. An entry
+		// that is unregistered, revoked or changed on disk is not a candidate.
+		entry, err := a.Catalog().Get(cand.CapabilityID, cand.Revision)
+		if err != nil || entry.Status == catalog.StatusRevoked || entry.SHA256 != cand.CapabilitySHA256 {
+			continue
+		}
+		base, err := a.Compile(entry.Path)
+		if err != nil || base.Digest() != entry.SHA256 {
+			continue
+		}
+		// The tenant's reviewed policy and overlay must accept it.
+		prog, _, err := a.CompileForTenant(entry.Path, req.Tenant)
+		if err != nil || prog.ValidateInputs(req.Inputs) != nil {
+			continue
+		}
+		cand.CapabilityPath = entry.Path
+		cand.Stability = a.storedStability(entry.ID, entry.Revision, entry.SHA256)
+		match := TaskMatch{
+			Stage:          "exact",
+			CapabilityID:   cand.CapabilityID,
+			Revision:       cand.Revision,
+			CapabilityPath: entry.Path,
+			CapabilitySHA:  entry.SHA256,
+			Similarity:     1,
+			StabilityScore: stabilityRankScore(cand.Stability),
+			ReadOnly:       isReadOnlyCapability(prog.Capability()),
+			Stability:      cand.Stability,
+			Entry:          cand,
+		}
+		if req.CapabilityID != "" || (cand.Tenant == req.Tenant && cand.matchesPhrase(wantHash)) {
+			exactMatches = append(exactMatches, match)
+			continue
+		}
+		match.Stage = "semantic"
+		match.Similarity = bestSemanticSimilarity(scrubbedTask, cand.TaskDescriptions, obsFP, cand.WindowFingerprint)
+		if match.Similarity >= threshold {
+			semanticMatches = append(semanticMatches, match)
+		}
+	}
+
+	// A revision that drifted steps aside for another revision of the same
+	// capability, normally the one distilled after the drift.
+	current := map[string]bool{}
+	for _, m := range slices.Concat(exactMatches, semanticMatches) {
+		current[m.CapabilityID] = current[m.CapabilityID] || m.Entry.DriftedAt == ""
+	}
+	superseded := func(m TaskMatch) bool { return m.Entry.DriftedAt != "" && current[m.CapabilityID] }
+	exactMatches = slices.DeleteFunc(exactMatches, superseded)
+	semanticMatches = slices.DeleteFunc(semanticMatches, superseded)
+
+	// The closest intent wins; stability only chooses between candidates that
+	// fit about equally well.
+	sortMatches := func(list []TaskMatch) {
+		slices.SortStableFunc(list, func(x, y TaskMatch) int {
+			return cmp.Or(
+				cmp.Compare(math.Round(y.Similarity*10), math.Round(x.Similarity*10)),
+				cmp.Compare(y.StabilityScore, x.StabilityScore),
+				cmp.Compare(y.Similarity, x.Similarity),
+				compareRevisions(y.Revision, x.Revision),
+			)
+		})
+	}
+
+	if len(exactMatches) > 0 {
+		sortMatches(exactMatches)
+		m := exactMatches[0]
+		return &m, nil
+	}
+	if len(semanticMatches) > 0 {
+		sortMatches(semanticMatches)
+		m := semanticMatches[0]
+		return &m, nil
+	}
+	return nil, nil
+}
+
+// compareRevisions orders numeric revisions by value, so 10 follows 9.
+func compareRevisions(a, b string) int {
+	x, xErr := strconv.Atoi(a)
+	y, yErr := strconv.Atoi(b)
+	if xErr == nil && yErr == nil {
+		return cmp.Compare(x, y)
+	}
+	return strings.Compare(a, b)
+}
+
+func (a *App) collectRoutingCandidates(tenant string, binding tenantBinding) ([]TaskMemoryEntry, error) {
+	memEntries, err := a.taskMemory.Entries()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]TaskMemoryEntry, 0, len(memEntries))
+	for _, e := range memEntries {
+		if e.Tenant != "" && e.Tenant != tenant {
+			continue
+		}
+		key := e.CapabilityID + "@" + e.Revision
+		seen[key] = true
+		out = append(out, e)
+	}
+	// Also include registered catalog entries not yet indexed in task memory.
+	catEntries, listErr := a.Catalog().List()
+	var partial *catalog.PartialListError
+	if listErr != nil && !errors.As(listErr, &partial) {
+		return nil, listErr
+	}
+	for _, ce := range catEntries {
+		key := ce.ID + "@" + ce.Revision
+		if seen[key] || ce.Status == catalog.StatusRevoked {
+			continue
+		}
+		prog, compErr := a.Compile(ce.Path)
+		if compErr != nil {
+			continue
+		}
+		c := prog.Capability()
+		if c.Application != binding.Profile.Application {
+			continue
+		}
+		descs := []string{}
+		if strings.TrimSpace(c.Description) != "" {
+			descs = append(descs, c.Description)
+		}
+		out = append(out, TaskMemoryEntry{
+			Tenant:            tenant,
+			Application:       c.Application,
+			IntentHash:        IntentHash(tenant, c.Application, c.Description),
+			TaskDescriptions:  descs,
+			CapabilityID:      ce.ID,
+			Revision:          ce.Revision,
+			CapabilitySHA256:  ce.SHA256,
+			CapabilityPath:    ce.Path,
+			Parameters:        c.Parameters,
+			ReadOnly:          isReadOnlyCapability(c),
+			WindowFingerprint: FingerprintFromCapability(binding.Profile.WindowTitle, c),
+			Stability:         ce.Stability,
+		})
+	}
+	return out, nil
+}
+
+// RunTask executes a task through the unified router:
+//  1. Matches it against task memory and the catalog (exact, then semantic).
+//  2. Runs a match by deterministic replay, with no model call.
+//  3. If a read-only replay stops because a control is gone, records the drift
+//     and discovers the task again.
+//  4. If nothing matches, discovers the task.
+//
+// A capability that changes anything runs only when the caller names it, and
+// its replay still stops for a person at the change. Any other replay failure
+// is returned as it is: discovery would repeat work whose outcome is unknown.
+// With Unattended nothing is discovered, because a discovery runs steps nobody
+// has approved.
+func (a *App) RunTask(ctx context.Context, req TaskRunRequest) (TaskRunResult, error) {
+	return a.RunTaskWatched(ctx, req, nil)
+}
+
+// RunTaskWatched is RunTask with a watcher for each run it starts.
+func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch TaskRunWatcher) (TaskRunResult, error) {
+	if err := errors.Join(a.ctx.Err(), ctx.Err()); err != nil {
+		return TaskRunResult{}, err
+	}
+	if err := req.validate(); err != nil {
+		return TaskRunResult{}, err
+	}
+	binding, err := a.profile(req.Tenant)
+	if err != nil {
+		return TaskRunResult{}, err
+	}
+	match, err := a.MatchTask(req, nil)
+	if err != nil {
+		return TaskRunResult{}, err
+	}
+	if match == nil {
+		if req.CapabilityID != "" {
+			return TaskRunResult{}, fmt.Errorf("no registered revision of capability %s accepts these inputs for tenant %s", req.CapabilityID, req.Tenant)
+		}
+		return a.discoverTask(ctx, req, binding.Profile, watch, TaskRunResult{Route: RouteDiscoveryMiss})
+	}
+	res := TaskRunResult{
+		Route:        RouteReplaySemantic,
+		CapabilityID: match.CapabilityID,
+		Revision:     match.Revision,
+		Similarity:   match.Similarity,
+		Stability:    match.Stability,
+	}
+	if match.Stage == "exact" {
+		res.Route = RouteReplayExact
+	}
+	if err := a.admitTaskMatch(req, match); err != nil {
+		res.Route = RouteBlockedApproval
+		return res, err
+	}
+	contractPath := req.ContractPath
+	if contractPath == "" {
+		if contractPath, err = a.contractForTask(match.CapabilityID, req.Inputs); err != nil {
+			return res, err
+		}
+	}
+	prog, err := a.Compile(match.CapabilityPath)
+	if err != nil {
+		return res, err
+	}
+	seeded := (req.Fault != "" && req.Fault != "none") || (req.Variant != "" && req.Variant != "none")
+	view, replayErr := a.executeReplayForRouter(ctx, prog, StartRequest{
+		CapabilityPath: match.CapabilityPath,
+		ContractPath:   contractPath,
+		Tenant:         req.Tenant,
+		Inputs:         req.Inputs,
+		PID:            req.PID,
+		Fault:          req.Fault,
+		Variant:        req.Variant,
+		Assisted:       req.Assisted,
+		TimeoutMS:      req.TimeoutMS,
+	}, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted, stopOnPause: req.Unattended && watch == nil})
+	res.RunID = view.RunID
+	res.Stability = a.storedStability(match.CapabilityID, match.Revision, match.CapabilitySHA)
+	succeeded := replayErr == nil && replaySucceeded(view)
+	failureReason := ""
+	if !succeeded {
+		failureReason = replayFailureReason(view, replayErr)
+	}
+	clean := a.buildTaskScrubber(binding.Profile, req.Inputs)
+	if view.RunID != "" {
+		// History only feeds later generalization; the run stands without it.
+		_ = a.taskMemory.AppendTrajectory(TrajectoryRecord{
+			RunID:             view.RunID,
+			Tenant:            req.Tenant,
+			Application:       binding.Profile.Application,
+			Task:              req.Task,
+			Mode:              "replay",
+			Succeeded:         succeeded,
+			FailureReason:     failureReason,
+			CapabilityID:      match.CapabilityID,
+			Revision:          match.Revision,
+			NonSensitiveVals:  extractNonSensitiveStrings(binding.Profile, req.Inputs),
+			WindowFingerprint: FingerprintFromObservation(view.Observation, clean),
+		}, clean)
+	}
+	if succeeded {
+		// The new phrasing is not learned: it would match the same way next time
+		// anyway, and learning it would let one loose match vouch for the next.
+		if !seeded {
+			_ = a.taskMemory.SetDrifted(match.Entry, false)
+		}
+		return res, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if replayErr == nil {
+		replayErr = errors.New(failureReason)
+	}
+	if !replayDrifted(view) {
+		return res, replayErr
+	}
+	drift := fmt.Errorf("replay of %s revision %s could not find one of its controls", match.CapabilityID, match.Revision)
+	switch {
+	case seeded:
+		return res, fmt.Errorf("%w; discovery does not reproduce the seeded fault or variant, so it was not tried", drift)
+	case !match.ReadOnly:
+		return res, fmt.Errorf("%w; it changes the account, so a person has to look before anything runs again", drift)
+	}
+	if err := a.taskMemory.SetDrifted(match.Entry, true); err != nil {
+		drift = errors.Join(drift, err)
+	}
+	if req.Unattended {
+		return res, fmt.Errorf("%w; an unattended task is not discovered again, because its steps would run without approval", drift)
+	}
+	return a.discoverTask(ctx, req, binding.Profile, watch, TaskRunResult{
+		Route:        RouteDiscoveryFallback,
+		CapabilityID: match.CapabilityID,
+		Revision:     match.Revision,
+		FallbackFrom: view.RunID,
+		Stability:    res.Stability,
+	})
+}
+
+// admitTaskMatch applies the approval gates to a matched capability before
+// anything runs.
+func (a *App) admitTaskMatch(req TaskRunRequest, match *TaskMatch) error {
+	if !match.ReadOnly {
+		if req.CapabilityID != match.CapabilityID {
+			return fmt.Errorf("mutating capability %s revision %s contains change-effect steps and requires exact capability_id confirmation and human approval", match.CapabilityID, match.Revision)
+		}
+		if req.ApprovalTokenPath != "" {
+			if _, err := a.PromoteCatalogWithToken(match.CapabilityID, match.Revision, req.ApprovalTokenPath, req.ApproversPath); err != nil {
+				return fmt.Errorf("mutating capability %s revision %s approval token rejected: %w", match.CapabilityID, match.Revision, err)
+			}
+		}
+	}
+	if !req.Unattended {
+		return nil
+	}
+	if err := a.RequireApprovedForUnattended(match.CapabilityPath); err != nil {
+		return fmt.Errorf("capability %s revision %s blocked for unattended execution: %w", match.CapabilityID, match.Revision, err)
+	}
+	return nil
+}
+
+// discoverTask runs a discovery for the task and schedules distillation of what
+// it published. res carries what is already known about the route.
+func (a *App) discoverTask(ctx context.Context, req TaskRunRequest, profile Profile, watch TaskRunWatcher, res TaskRunResult) (TaskRunResult, error) {
+	if req.Unattended {
+		return res, errors.New("no approved capability matches this task, and an unattended task is not discovered: its steps would run without approval")
+	}
+	view, err := a.executeDiscoveryForRouter(ctx, DiscoveryRequest{
+		Tenant:    req.Tenant,
+		Task:      req.Task,
+		Inputs:    req.Inputs,
+		PID:       req.PID,
+		Provider:  req.Provider,
+		Fixture:   req.Fixture,
+		TimeoutMS: min(req.TimeoutMS, MaxDiscoveryTimeout.Milliseconds()),
+	}, routerWait{watch: watch})
+	res.RunID = view.RunID
+	res.LLMCalls = discoveryLLMCalls(view)
+	if err == nil && view.Error != "" {
+		err = errors.New(view.Error)
+	}
+	if err != nil {
+		return res, err
+	}
+	found := view.Capability
+	if found.ID == "" || found.ID == discoveryStepCapability || len(found.Steps) == 0 {
+		// A single plain command runs without publishing a capability.
+		return res, nil
+	}
+	res.CapabilityID, res.Revision = found.ID, found.Revision
+	clean := a.buildTaskScrubber(profile, req.Inputs)
+	a.ScheduleDistillation(DistillInput{
+		RunID:             view.RunID,
+		Tenant:            req.Tenant,
+		Application:       profile.Application,
+		Task:              req.Task,
+		CapabilityID:      found.ID,
+		Description:       found.Description,
+		Parameters:        found.Parameters,
+		Targets:           found.Targets,
+		Steps:             found.Steps,
+		Outputs:           found.Outputs,
+		Outcomes:          found.Outcomes,
+		Recoveries:        found.Recoveries,
+		NonSensitiveVals:  extractNonSensitiveStrings(profile, req.Inputs),
+		WindowFingerprint: FingerprintFromObservation(view.Observation, clean),
+		Scrubber:          clean,
+	})
+	return res, nil
+}
+
+func (a *App) executeReplayForRouter(ctx context.Context, p *workflow.Program, req StartRequest, wait routerWait) (RunView, error) {
+	if a.routerReplayHook != nil {
+		view, err := a.routerReplayHook(ctx, req)
+		a.recordReplayOutcome(p, view) // execute does this for a real run
+		return view, err
+	}
+	id, err := a.Start(req)
+	if err != nil {
+		return RunView{}, err
+	}
+	return a.awaitTaskRun(ctx, id, wait)
+}
+
+func (a *App) executeDiscoveryForRouter(ctx context.Context, req DiscoveryRequest, wait routerWait) (RunView, error) {
+	if a.routerDiscoveryHook != nil {
+		return a.routerDiscoveryHook(ctx, req)
+	}
+	id, err := a.Discover(req)
+	if err != nil {
+		return RunView{}, err
+	}
+	return a.awaitTaskRun(ctx, id, wait)
+}
+
+type routerWait struct {
+	watch TaskRunWatcher
+	// stopOnDrift cancels a run paused because a control is gone. The engine
+	// holds such a run for a person, and the router has something better to do.
+	stopOnDrift bool
+	// stopOnPause cancels a run paused for any reason when nobody can answer.
+	stopOnPause bool
+}
+
+const (
+	taskRunPoll        = 100 * time.Millisecond
+	taskRunCancelGrace = 35 * time.Second
+)
+
+// awaitTaskRun waits for a run the router started. The run belongs to the task,
+// so it is cancelled when the task is, and never left behind.
+func (a *App) awaitTaskRun(ctx context.Context, id string, wait routerWait) (RunView, error) {
+	e, err := a.entry(id)
+	if err != nil {
+		return RunView{}, err
+	}
+	if report, ok := ctx.Value(taskRunIDKey{}).(func(string)); ok {
+		report(id)
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	var watched chan error
+	if wait.watch != nil {
+		watched = make(chan error, 1)
+		go func() { watched <- wait.watch(watchCtx, id) }()
+	}
+	var watchErr error
+	var grace <-chan time.Time
+	stop := func() {
+		if grace == nil {
+			e.cancel()
+			grace = time.After(taskRunCancelGrace)
+		}
+	}
+	ticker := time.NewTicker(taskRunPoll)
+	defer ticker.Stop()
+	done := ctx.Done()
+	for {
+		select {
+		case <-e.done:
+			if watched != nil {
+				watchErr = <-watched // it ends with the run
+			}
+			view, err := a.Get(id)
+			return view, errors.Join(watchErr, err)
+		case watchErr = <-watched:
+			watched = nil
+			if watchErr != nil {
+				stop()
+			}
+		case <-done:
+			done = nil
+			stop()
+		case <-grace:
+			view, _ := a.Get(id)
+			return view, errors.Join(ctx.Err(), watchErr, fmt.Errorf("run %s did not finish within %s of being cancelled", id, taskRunCancelGrace))
+		case <-ticker.C:
+			e.mu.Lock()
+			run := e.run
+			e.mu.Unlock()
+			if run == nil {
+				continue
+			}
+			state := run.Snapshot()
+			if state.Phase == workflow.Paused && (wait.stopOnPause || wait.stopOnDrift && state.Cause == workflow.FailureAmbiguousTarget) {
+				stop()
+			}
+		}
+	}
+}
+
+func discoveryLLMCalls(view RunView) int {
+	if view.DiscoveryProgress == nil {
+		return 0
+	}
+	return view.DiscoveryProgress.ModelSteps
+}
+
+func replayFailureReason(view RunView, err error) string {
+	switch {
+	case view.Error != "":
+		return view.Error
+	case err != nil:
+		return err.Error()
+	case view.State.Reason != "":
+		return view.State.Reason
+	case view.Report == nil:
+		return "independent verification did not run"
+	case view.Report.Verdict != "passed":
+		return "independent verification: " + view.Report.Verdict
+	}
+	return "run ended " + string(view.State.Phase)
+}
+
+var bankMember = regexp.MustCompile(`^[Mm]-?([0-9]{1,9})$`)
+
+// contractForTask picks the independent acceptance contract of a bundled
+// scenario. A contract states the expected answer, so there is none to guess
+// for any other capability or member: the caller has to name one.
+func (a *App) contractForTask(capabilityID string, inputs map[string]workflow.Value) (string, error) {
+	path := ""
+	switch capabilityID {
+	case "bank.balance":
+		if m := bankMember.FindStringSubmatch(inputs["member_id"].Text); m != nil {
+			path = "scenarios/balance-m" + m[1] + ".contract.json"
+		}
+	case "bank.create-subaccount":
+		path = "scenarios/subaccount.contract.json"
+	}
+	if path != "" {
+		if _, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("no acceptance contract is known for %s with these inputs; name one with contract_path (--contract)", capabilityID)
+}
+
+// extractNonSensitiveStrings keeps the string inputs the profile declares
+// non-sensitive. Everything else, undeclared names included, stays out of task
+// memory.
+func extractNonSensitiveStrings(profile Profile, inputs map[string]workflow.Value) map[string]string {
+	var out map[string]string
+	for _, p := range profile.Parameters {
+		v, ok := inputs[p.Name]
+		if p.Sensitive || !ok || v.Type != "string" || strings.TrimSpace(v.Text) == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[p.Name] = v.Text
+	}
+	return out
+}
+
+// --- Bounded deterministic semantic similarity ---
+
+var semanticStopwords = map[string]bool{
+	"a": true, "an": true, "the": true, "for": true, "of": true, "to": true,
+	"in": true, "on": true, "and": true, "or": true, "with": true, "please": true,
+	"return": true, "as": true, "is": true, "it": true, "from": true, "by": true,
+}
+
+var semanticSynonyms = map[string]string{
+	"check":       "get",
+	"lookup":      "get",
+	"look":        "get",
+	"fetch":       "get",
+	"retrieve":    "get",
+	"read":        "get",
+	"show":        "get",
+	"view":        "get",
+	"find":        "get",
+	"query":       "get",
+	"inspect":     "get",
+	"checking":    "account",
+	"savings":     "account",
+	"member":      "account",
+	"customer":    "account",
+	"user":        "account",
+	"funds":       "balance",
+	"amount":      "balance",
+	"money":       "balance",
+	"usd":         "balance",
+	"balances":    "balance",
+	"create":      "new",
+	"open":        "new",
+	"add":         "new",
+	"make":        "new",
+	"subaccounts": "subaccount",
+}
+
+func tokenizeSemantic(text string) []string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return unicode.ToLower(r)
+		}
+		return ' '
+	}, text)
+	raw := strings.Fields(cleaned)
+	out := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		if len(tok) <= 1 || semanticStopwords[tok] {
+			continue
+		}
+		if canon, ok := semanticSynonyms[tok]; ok {
+			tok = canon
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func tokenCosineSimilarity(a, b []string) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	freqA := map[string]float64{}
+	freqB := map[string]float64{}
+	for _, t := range a {
+		freqA[t]++
+	}
+	for _, t := range b {
+		freqB[t]++
+	}
+	var dot, normA, normB float64
+	for t, va := range freqA {
+		normA += va * va
+		if vb, ok := freqB[t]; ok {
+			dot += va * vb
+		}
+	}
+	for _, vb := range freqB {
+		normB += vb * vb
+	}
+	if normA == 0 || normB == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
+}
+
+func trigramSimilarity(a, b string) float64 {
+	grams := func(s string) map[string]struct{} {
+		norm := strings.Join(tokenizeSemantic(s), " ")
+		res := map[string]struct{}{}
+		if len(norm) < 3 {
+			if norm != "" {
+				res[norm] = struct{}{}
+			}
+			return res
+		}
+		for i := 0; i <= len(norm)-3; i++ {
+			res[norm[i:i+3]] = struct{}{}
+		}
+		return res
+	}
+	ga, gb := grams(a), grams(b)
+	if len(ga) == 0 || len(gb) == 0 {
+		return 0
+	}
+	inter := 0
+	for g := range ga {
+		if _, ok := gb[g]; ok {
+			inter++
+		}
+	}
+	union := len(ga) + len(gb) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func fingerprintSimilarity(a, b UIFingerprint) float64 {
+	if a.Digest == "" || b.Digest == "" {
+		return 0
+	}
+	if a.Digest == b.Digest {
+		return 1.0
+	}
+	var score float64
+	if a.WindowTitle != "" && strings.EqualFold(a.WindowTitle, b.WindowTitle) {
+		score += 0.4
+	}
+	if len(a.ControlLabels) > 0 && len(b.ControlLabels) > 0 {
+		setB := make(map[string]struct{}, len(b.ControlLabels))
+		for _, l := range b.ControlLabels {
+			setB[strings.ToLower(l)] = struct{}{}
+		}
+		inter := 0
+		for _, l := range a.ControlLabels {
+			if _, ok := setB[strings.ToLower(l)]; ok {
+				inter++
+			}
+		}
+		union := len(a.ControlLabels) + len(b.ControlLabels) - inter
+		if union > 0 {
+			score += 0.6 * (float64(inter) / float64(union))
+		}
+	}
+	return clamp01(score)
+}
+
+func bestSemanticSimilarity(query string, descriptions []string, obsFP, candFP UIFingerprint) float64 {
+	qTokens := tokenizeSemantic(query)
+	if len(qTokens) == 0 || len(descriptions) == 0 {
+		return 0
+	}
+	bestText := 0.0
+	for _, desc := range descriptions {
+		dTokens := tokenizeSemantic(desc)
+		tokSim := tokenCosineSimilarity(qTokens, dTokens)
+		triSim := trigramSimilarity(query, desc)
+		combined := 0.75*tokSim + 0.25*triSim
+		if combined > bestText {
+			bestText = combined
+		}
+	}
+	if bestText == 0 {
+		return 0
+	}
+	fpSim := fingerprintSimilarity(obsFP, candFP)
+	if fpSim > 0 {
+		// Bounded UI fingerprint bonus (up to +0.10, never exceeding 1.0).
+		return clamp01(bestText + 0.10*fpSim)
+	}
+	return clamp01(bestText)
+}

@@ -174,6 +174,26 @@ type replayFlags struct {
 	unattended bool
 }
 
+type taskRunFlags struct {
+	rootFlags
+	hostBinaryFlags
+	targetFlags
+	runWatchFlags
+	task          string
+	inputs        string
+	contract      string
+	capabilityID  string
+	fault         string
+	variant       string
+	assisted      bool
+	unattended    bool
+	provider      string
+	fixture       string
+	approvalToken string
+	approvers     string
+	threshold     float64
+}
+
 type driftFlags struct {
 	rootFlags
 	hostBinaryFlags
@@ -347,6 +367,35 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runReplay,
+	},
+	{
+		name:    "run",
+		tokens:  []string{"run"},
+		group:   groupWorkflow,
+		summary: "Run a task by replaying a matching capability, or discover it if none matches",
+		usage:   "jarvis run [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &taskRunFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			addTargetFlags(fs, &o.targetFlags)
+			fs.StringVar(&o.task, "task", "", "task intent description to route and execute")
+			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract (known for the bundled bank scenarios; required for any other capability)")
+			fs.StringVar(&o.capabilityID, "capability-id", "", "exact capability ID confirmation (required for mutating capabilities)")
+			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
+			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.BoolVar(&o.unattended, "unattended", false, "run only a revision approved for unattended use, and never discover")
+			fs.StringVar(&o.provider, "provider", "gemini", "discovery provider when nothing matches: gemini, fixture or stream-fixture")
+			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture")
+			fs.StringVar(&o.approvalToken, "approval-token", "", "path to signed human promotion approval token JSON for mutating capabilities")
+			fs.StringVar(&o.approvers, "approvers", "", "path to trusted approvers JSON (defaults to .local/approvers.json)")
+			fs.Float64Var(&o.threshold, "threshold", 0.55, "minimum semantic similarity threshold (0..1]")
+			addRunWatchFlags(fs, &o.runWatchFlags)
+			return o
+		},
+		run: runTask,
 	},
 	{
 		name:    "drift",

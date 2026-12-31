@@ -382,6 +382,95 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 	return watchAndExport(ctx, a, id, mode, opts.runWatchFlags, stdin, stdout, stderr)
 }
 
+func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	opts := rawOpts.(*taskRunFlags)
+	if err := validatePID(opts.pid); err != nil {
+		return err
+	}
+	mode, err := validateWatchFlags(opts.runWatchFlags, app.MaxRunTimeout)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absRoot, resolve, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	a, err := app.New(appCtx, app.Config{Root: absRoot, Broker: opts.broker, Verifier: opts.verifier, Bank: opts.bank, Operator: operatorFor(mode)})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	inputs, err := readWorkflowInputs(resolve(opts.inputs))
+	if err != nil {
+		return err
+	}
+	req := app.TaskRunRequest{
+		Tenant:            opts.tenant,
+		Task:              opts.task,
+		Inputs:            inputs,
+		ContractPath:      opts.contract,
+		CapabilityID:      opts.capabilityID,
+		PID:               uint32(opts.pid),
+		Fault:             opts.fault,
+		Variant:           opts.variant,
+		Assisted:          opts.assisted,
+		Unattended:        opts.unattended,
+		Provider:          opts.provider,
+		Fixture:           opts.fixture,
+		ApprovalTokenPath: opts.approvalToken,
+		ApproversPath:     opts.approvers,
+		SemanticThreshold: opts.threshold,
+		TimeoutMS:         durationToTimeoutMS(opts.timeout),
+	}
+	// One reader of stdin serves the replay and a discovery that follows it.
+	abort, stopAbort := watchSecondInterrupt(ctx)
+	defer stopAbort()
+	o := newWatchOptions(ctx, mode, opts.runWatchFlags, 150*time.Millisecond, 30*time.Second, stdin, stdout, stderr)
+	o.abort = abort
+	if !o.events {
+		o.stdout = io.Discard // stdout carries the task result, not each run
+	}
+	res, taskErr := a.RunTaskWatched(ctx, req, func(ctx context.Context, id string) error {
+		fmt.Fprintln(stderr, "run", id)
+		if o.events {
+			if err := writeLine(stdout, runEvent{Event: "started", RunID: id}); err != nil {
+				return err
+			}
+		}
+		return watchRun(ctx, a, id, o)
+	})
+	if opts.exportPath != "" && res.RunID != "" {
+		if v, err := a.Get(res.RunID); err == nil && v.Finished {
+			taskErr = errors.Join(taskErr, exportRun(abort, a, res.RunID, opts.runWatchFlags, stdout, stderr))
+		}
+	}
+	// The process ends here, so wait for the draft revision to be written. It
+	// is a by-product: failing to distill does not fail the task.
+	if err := a.WaitDistillations(); err != nil {
+		fmt.Fprintln(stderr, "warning:", err)
+	}
+	if res.Route == "" {
+		return taskErr
+	}
+	if o.events {
+		err = writeLine(stdout, taskEvent{Event: "task", Task: res})
+	} else {
+		err = writeJSON(stdout, res)
+	}
+	return errors.Join(taskErr, err)
+}
+
+// taskEvent is the last NDJSON line of `jarvis run --events`.
+type taskEvent struct {
+	Event string            `json:"event"`
+	Task  app.TaskRunResult `json:"task"`
+}
+
 func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*discoverFlags)
 	if err := validatePID(opts.pid); err != nil {
@@ -462,14 +551,12 @@ func watchAndExport(ctx context.Context, a *app.App, id string, mode app.AgentMo
 	return watchAndExportWithHost(ctx, abort, a, id, mode, w, 150*time.Millisecond, 30*time.Second, stdin, stdout, stderr)
 }
 
-func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchExportHost, id string, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
-	fmt.Fprintln(stderr, "run", id)
-	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace, abort: abort}
+// newWatchOptions starts reading stdin for a watch: answer lines in yolo events
+// mode, operator commands otherwise. It may be used for several runs in turn.
+func newWatchOptions(ctx context.Context, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) watchOptions {
+	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace}
 	switch {
 	case w.events:
-		if err := writeLine(stdout, runEvent{Event: "started", RunID: id}); err != nil {
-			return err
-		}
 		if mode == app.AgentModeYolo {
 			o.answers = readAnswers(ctx, stdin)
 		}
@@ -493,18 +580,12 @@ func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchE
 		}()
 		o.lines = lines
 	}
-	watchErr := watchRun(ctx, h, id, o)
-	if w.exportPath == "" {
-		return watchErr
-	}
-	select {
-	case <-abort:
-		return watchErr
-	default:
-	}
-	if v, err := h.Get(id); err != nil || !v.Finished {
-		return watchErr
-	}
+	return o
+}
+
+// exportRun writes a finished run's evidence to --export. A second interrupt
+// abandons it.
+func exportRun(abort <-chan struct{}, h watchExportHost, id string, w runWatchFlags, stdout, stderr io.Writer) error {
 	exportCtx, cancelExport := context.WithTimeout(context.Background(), exportTimeout)
 	defer cancelExport()
 	if abort != nil {
@@ -518,12 +599,36 @@ func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchE
 	}
 	path, err := h.ExportContext(exportCtx, id, w.exportPath)
 	if err != nil {
-		return errors.Join(watchErr, fmt.Errorf("export: %w", err))
+		return fmt.Errorf("export: %w", err)
 	}
 	if w.events {
 		err = writeLine(stdout, runEvent{Event: "exported", RunID: id, Path: path})
 	} else {
 		_, err = fmt.Fprintln(stderr, "exported", path)
 	}
-	return errors.Join(watchErr, err)
+	return err
+}
+
+func watchAndExportWithHost(ctx context.Context, abort <-chan struct{}, h watchExportHost, id string, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) error {
+	fmt.Fprintln(stderr, "run", id)
+	o := newWatchOptions(ctx, mode, w, poll, cancelGrace, stdin, stdout, stderr)
+	o.abort = abort
+	if w.events {
+		if err := writeLine(stdout, runEvent{Event: "started", RunID: id}); err != nil {
+			return err
+		}
+	}
+	watchErr := watchRun(ctx, h, id, o)
+	if w.exportPath == "" {
+		return watchErr
+	}
+	select {
+	case <-abort:
+		return watchErr
+	default:
+	}
+	if v, err := h.Get(id); err != nil || !v.Finished {
+		return watchErr
+	}
+	return errors.Join(watchErr, exportRun(abort, h, id, w, stdout, stderr))
 }
