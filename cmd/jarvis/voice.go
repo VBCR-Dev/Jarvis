@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/voice"
@@ -51,20 +52,46 @@ func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return writeJSON(stdout, app.VoiceTranscribeResult{Text: text})
 
 	case "live":
-		status, err := a.StartVoice(ctx, app.VoiceStartRequest{
+		in, closeIn, err := openAudioInput(opts.audioIn, resolve, stdin)
+		if err != nil {
+			return err
+		}
+		defer closeIn()
+		source, err := voice.NewPCMReaderSource(in, opts.sampleRate)
+		if err != nil {
+			return &exitError{code: exitUsage, err: err}
+		}
+		var out sync.Mutex
+		_, err = a.StartVoice(ctx, app.VoiceStartRequest{
+			Audio:            source,
 			Endpoint:         opts.liveEndpoint,
 			Model:            opts.liveModel,
 			ResumptionHandle: opts.resumeHandle,
-			FrameFPS:         opts.frameFPS,
+			Notify: func(n voice.RunnerNotification) {
+				if n.Text == "" {
+					return
+				}
+				out.Lock()
+				defer out.Unlock()
+				_ = json.NewEncoder(stdout).Encode(voiceLine{Kind: n.Kind, TurnState: n.TurnState, Action: n.Action, Text: n.Text})
+			},
 		})
 		if err != nil {
 			return err
 		}
+		select {
+		case <-a.VoiceDone():
+		case <-ctx.Done():
+		}
+		status := a.StopVoice()
+		out.Lock()
+		defer out.Unlock()
 		if err := writeJSON(stdout, status); err != nil {
 			return err
 		}
-		<-ctx.Done()
-		_ = a.StopVoice()
+		if status.LastError != "" {
+			return errors.New(status.LastError)
+		}
 		return nil
 
 	default:
@@ -72,22 +99,41 @@ func runVoice(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	}
 }
 
-func readAudioInput(path string, resolve func(string) string, stdin io.Reader) ([]byte, error) {
+// voiceLine is one JSON line of a live session's transcript on stdout.
+type voiceLine struct {
+	Kind      string                 `json:"kind"`
+	TurnState voice.TurnState        `json:"turn_state,omitempty"`
+	Action    voice.TranscriptAction `json:"action,omitempty"`
+	Text      string                 `json:"text"`
+}
+
+func openAudioInput(path string, resolve func(string) string, stdin io.Reader) (io.Reader, func(), error) {
 	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return nil, &exitError{code: exitUsage, err: errors.New("voice --audio-in is required in stt mode (path to PCM16LE file or - for stdin)")}
-	}
-	const maxAudioBytes = 16 << 20 // 16 MiB
-	if trimmed == "-" {
-		return io.ReadAll(io.LimitReader(stdin, maxAudioBytes))
+	switch trimmed {
+	case "":
+		return nil, nil, &exitError{code: exitUsage, err: errors.New("voice --audio-in is required (path to a PCM16LE file, or - for stdin)")}
+	case "-":
+		return stdin, func() {}, nil
 	}
 	f, err := os.Open(resolve(trimmed))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxAudioBytes))
+	return f, func() { _ = f.Close() }, nil
 }
 
-var _ = voice.TargetSampleRate
-var _ = time.Second
+func readAudioInput(path string, resolve func(string) string, stdin io.Reader) ([]byte, error) {
+	in, closeIn, err := openAudioInput(path, resolve, stdin)
+	if err != nil {
+		return nil, err
+	}
+	defer closeIn()
+	pcm, err := io.ReadAll(io.LimitReader(in, voice.MaxPCMBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(pcm) > voice.MaxPCMBytes {
+		return nil, fmt.Errorf("audio input is larger than %d bytes; split it", voice.MaxPCMBytes)
+	}
+	return pcm, nil
+}

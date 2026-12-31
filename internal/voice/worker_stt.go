@@ -68,12 +68,12 @@ type SubprocessSTTConfig struct {
 type SubprocessTranscriber struct {
 	cfg SubprocessSTTConfig
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  *bufio.Reader
-	done    chan struct{}
-	exitErr error
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	pipe   *os.File
+	stdout *bufio.Reader
+	done   chan struct{}
 }
 
 // NewSubprocessTranscriber constructs an isolated subprocess STT bridge.
@@ -127,36 +127,41 @@ func (w *SubprocessTranscriber) ensureStarted(ctx context.Context) error {
 	if w.cmd != nil {
 		select {
 		case <-w.done:
-			w.cmd = nil
-			w.stdin = nil
-			w.stdout = nil
-			w.done = nil
+			_ = w.killLocked()
 		default:
 			return nil
 		}
 	}
 	cmd := exec.Command(w.cfg.Command, w.cfg.Args...)
+	ownWorkerGroup(cmd)
 	cmd.Env = SanitizedWorkerEnv(w.cfg.ExtraEnv...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	// Our own pipe, not StdoutPipe: Wait closes that one as soon as the worker
+	// exits, which can drop a response that is still being read.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	cmd.Stdout = pw
+	err = cmd.Start()
+	_ = pw.Close()
+	if err != nil {
 		_ = stdin.Close()
-		return err
+		_ = pr.Close()
+		return fmt.Errorf("start speech worker: %w", err)
 	}
 	done := make(chan struct{})
 	w.cmd = cmd
 	w.stdin = stdin
-	w.stdout = bufio.NewReader(stdoutPipe)
+	w.stdout = bufio.NewReader(pr)
+	w.pipe = pr
 	w.done = done
 	go func() {
-		w.exitErr = cmd.Wait()
+		_ = cmd.Wait()
 		close(done)
 	}()
 	return nil
@@ -175,6 +180,10 @@ func (w *SubprocessTranscriber) Transcribe(ctx context.Context, pcm []byte, samp
 	}
 	if sampleRate <= 0 {
 		sampleRate = TargetSampleRate
+	}
+
+	if err := ValidatePCM16LE(pcm, sampleRate); err != nil {
+		return "", err
 	}
 
 	w.mu.Lock()
@@ -241,7 +250,8 @@ func (w *SubprocessTranscriber) Transcribe(ctx context.Context, pcm []byte, samp
 	}
 }
 
-// Close terminates the worker subprocess cleanly within the kill deadline.
+// Close kills the worker subprocess and what it started, and waits for it to be
+// reaped within the kill deadline.
 func (w *SubprocessTranscriber) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -255,7 +265,9 @@ func (w *SubprocessTranscriber) killLocked() error {
 	cmd := w.cmd
 	done := w.done
 	stdin := w.stdin
+	pipe := w.pipe
 	w.cmd = nil
+	w.pipe = nil
 	w.stdin = nil
 	w.stdout = nil
 	w.done = nil
@@ -263,15 +275,12 @@ func (w *SubprocessTranscriber) killLocked() error {
 	if stdin != nil {
 		_ = stdin.Close()
 	}
-	var err error
-	if cmd.Process != nil {
-		err = cmd.Process.Kill()
-		if errors.Is(err, os.ErrProcessDone) {
-			err = nil
-		}
+	err := killWorkerGroup(cmd)
+	if errors.Is(err, os.ErrProcessDone) {
+		err = nil
 	}
-	if done == nil {
-		return err
+	if pipe != nil {
+		_ = pipe.Close()
 	}
 	timer := time.NewTimer(w.cfg.KillDeadline)
 	defer timer.Stop()
@@ -312,7 +321,7 @@ func ReadLengthPrefixedFrame(r io.Reader, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if int(n) > maxBytes {
+	if uint64(n) > uint64(maxBytes) {
 		return nil, fmt.Errorf("worker frame length %d exceeds limit %d", n, maxBytes)
 	}
 	buf := make([]byte, n)

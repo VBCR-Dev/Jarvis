@@ -172,6 +172,9 @@ func (s *LoopbackSTT) Transcribe(ctx context.Context, pcm []byte, sampleRate int
 	if sampleRate <= 0 {
 		sampleRate = TargetSampleRate
 	}
+	if err := ValidatePCM16LE(pcm, sampleRate); err != nil {
+		return "", err
+	}
 	wav, err := EncodeWAV(pcm, sampleRate, 1)
 	if err != nil {
 		return "", err
@@ -213,19 +216,29 @@ func (s *LoopbackSTT) Transcribe(ctx context.Context, pcm []byte, sampleRate int
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponse = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("loopback STT HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", fmt.Errorf("loopback STT HTTP %d: %q", resp.StatusCode, clip(raw, 200))
 	}
-
+	if len(raw) > maxResponse {
+		return "", fmt.Errorf("loopback STT response is larger than %d bytes", maxResponse)
+	}
 	var decoded struct {
-		Text string `json:"text"`
+		Text *string `json:"text"`
 	}
-	if err := json.Unmarshal(raw, &decoded); err == nil {
-		return strings.TrimSpace(decoded.Text), nil
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Text == nil {
+		return "", errors.New("loopback STT response is not a JSON object with a text field")
 	}
-	return strings.TrimSpace(string(raw)), nil
+	return strings.TrimSpace(*decoded.Text), nil
+}
+
+func clip(raw []byte, n int) string {
+	if len(raw) > n {
+		raw = raw[:n]
+	}
+	return strings.ToValidUTF8(strings.TrimSpace(string(raw)), "")
 }

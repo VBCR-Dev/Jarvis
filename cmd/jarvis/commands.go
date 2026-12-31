@@ -281,7 +281,6 @@ type voiceFlags struct {
 	liveEndpoint string
 	liveModel    string
 	resumeHandle string
-	frameFPS     int
 	sttURL       string
 	sttModel     string
 	sttWorker    string
@@ -618,22 +617,21 @@ var commandRegistry = []*commandSpec{
 		name:    "voice",
 		tokens:  []string{"voice"},
 		group:   groupWorkflow,
-		summary: "Opt-in Gemini Live voice session or local STT transcription",
+		summary: "Transcribe audio with a local STT server, or stream it to Gemini Live (opt-in)",
 		usage:   "jarvis voice [--mode stt|live] [flags]",
 		flags: func(fs *flag.FlagSet) any {
 			o := &voiceFlags{}
 			addRootFlag(fs, &o.rootFlags)
-			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (Gemini Live WebSocket)")
-			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live BidiGenerateContent WebSocket URL (default: Google API)")
+			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams the audio to Gemini; prints transcripts, plays nothing)")
+			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live WebSocket URL: Google's Live host over wss, or a literal loopback address")
 			fs.StringVar(&o.liveModel, "live-model", "", "Gemini Live model name")
 			fs.StringVar(&o.resumeHandle, "resume-handle", "", "Gemini Live session resumption handle")
-			fs.IntVar(&o.frameFPS, "frame-fps", 1, "maximum screen frame rate for live sessions (capped at 1 fps)")
 			fs.StringVar(&o.sttURL, "stt-url", "", "keyless loopback OpenAI-compatible STT URL (127.0.0.1 or ::1 only)")
 			fs.StringVar(&o.sttModel, "stt-model", "whisper-1", "STT model name for loopback server")
 			fs.StringVar(&o.sttWorker, "stt-worker", "", "external local speech worker executable (length-prefixed framing)")
-			fs.StringVar(&o.audioIn, "audio-in", "", "PCM16LE audio file path or - for stdin (stt mode)")
+			fs.StringVar(&o.audioIn, "audio-in", "", "mono PCM16LE audio file path or - for stdin")
 			fs.IntVar(&o.sampleRate, "sample-rate", 16000, "input PCM16LE sample rate in Hz")
-			fs.DurationVar(&o.timeout, "timeout", 60*time.Second, "overall timeout for voice command")
+			fs.DurationVar(&o.timeout, "timeout", 60*time.Second, "overall timeout; a live session ends after this long")
 			return o
 		},
 		run: runVoice,

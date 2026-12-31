@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,7 +31,35 @@ const (
 	wsOpPong         = 0xA
 
 	defaultMaxWSMessageBytes = 16 << 20 // 16 MiB
+	maxWSControlPayload      = 125
+
+	wsHandshakeTimeout = 15 * time.Second
+	wsWriteTimeout     = 10 * time.Second
+	wsCloseTimeout     = time.Second
 )
+
+// wsCloseError reports a close frame from the peer.
+type wsCloseError struct {
+	Code   uint16 // 1005 when the frame carried none
+	Reason string
+}
+
+func (e *wsCloseError) Error() string {
+	if e.Reason == "" {
+		return fmt.Sprintf("websocket closed by peer: code %d", e.Code)
+	}
+	return fmt.Sprintf("websocket closed by peer: code %d: %s", e.Code, e.Reason)
+}
+
+// clean reports a normal end of the conversation rather than a refusal.
+func (e *wsCloseError) clean() bool { return e.Code == 1000 || e.Code == 1001 || e.Code == 1005 }
+
+func parseWSClose(payload []byte) *wsCloseError {
+	if len(payload) < 2 {
+		return &wsCloseError{Code: 1005}
+	}
+	return &wsCloseError{Code: binary.BigEndian.Uint16(payload), Reason: strings.ToValidUTF8(string(payload[2:]), "?")}
+}
 
 // wsConn is a minimal, pure-stdlib RFC 6455 WebSocket connection used by the
 // Gemini Live client and its mock server tests.
@@ -40,14 +69,26 @@ type wsConn struct {
 	isClient   bool
 	maxMessage int64
 	writeMu    sync.Mutex
+	closing    atomic.Bool
 	closeOnce  sync.Once
 	closed     chan struct{}
 }
 
 func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, dialer *net.Dialer, tlsConfig *tls.Config) (*wsConn, *http.Response, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, wsHandshakeTimeout)
+		defer cancel()
+	}
+	for k, vals := range headers {
+		if strings.ContainsAny(k, "\r\n: ") || strings.ContainsAny(strings.Join(vals, ""), "\r\n") {
+			// The value may be a credential, so it is not named.
+			return nil, nil, errors.New("websocket request header contains forbidden characters")
+		}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid websocket url: %w", err)
+		return nil, nil, errors.New("invalid websocket url")
 	}
 	var isTLS bool
 	switch strings.ToLower(u.Scheme) {
@@ -96,9 +137,9 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, dial
 		conn = tconn
 	}
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
+	// A cancelled ctx must also end a handshake that is waiting on the peer.
+	stopWatch := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stopWatch()
 
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -152,8 +193,15 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, dial
 		return nil, resp, fmt.Errorf("websocket handshake invalid accept key")
 	}
 
-	// Clear handshake deadline for long-lived bidirectional session.
-	_ = conn.SetDeadline(time.Time{})
+	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+		!headerHasToken(resp.Header.Values("Connection"), "upgrade") {
+		_ = conn.Close()
+		return nil, resp, errors.New("websocket handshake response did not upgrade the connection")
+	}
+	if !stopWatch() {
+		_ = conn.Close()
+		return nil, nil, ctx.Err()
+	}
 
 	return &wsConn{
 		conn:       conn,
@@ -162,6 +210,17 @@ func dialWebSocket(ctx context.Context, rawURL string, headers http.Header, dial
 		maxMessage: defaultMaxWSMessageBytes,
 		closed:     make(chan struct{}),
 	}, resp, nil
+}
+
+func headerHasToken(values []string, token string) bool {
+	for _, v := range values {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // upgradeWebSocket upgrades an incoming HTTP request to a server-side wsConn.
@@ -217,11 +276,10 @@ func (c *wsConn) WriteText(payload []byte) error {
 	return c.writeFrame(wsOpText, payload)
 }
 
-func (c *wsConn) WriteBinary(payload []byte) error {
-	return c.writeFrame(wsOpBinary, payload)
-}
-
 func (c *wsConn) WriteClose(code uint16, reason string) error {
+	if len(reason) > maxWSControlPayload-2 {
+		reason = reason[:maxWSControlPayload-2]
+	}
 	payload := make([]byte, 2+len(reason))
 	binary.BigEndian.PutUint16(payload[:2], code)
 	copy(payload[2:], reason)
@@ -268,22 +326,25 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 		idx += 4
 	}
 
-	if _, err := c.conn.Write(header[:idx]); err != nil {
-		return err
-	}
-	if n == 0 {
-		return nil
-	}
+	frame := make([]byte, idx+n)
+	copy(frame, header[:idx])
+	copy(frame[idx:], payload)
 	if c.isClient {
-		masked := make([]byte, n)
-		for i, b := range payload {
-			masked[i] = b ^ maskKey[i%4]
+		for i := range payload {
+			frame[idx+i] ^= maskKey[i%4]
 		}
-		_, err := c.conn.Write(masked)
+	}
+	timeout := wsWriteTimeout
+	if c.closing.Load() {
+		timeout = wsCloseTimeout
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
+	if _, err := c.conn.Write(frame); err != nil {
+		// Part of the frame may be on the wire, so the stream cannot be reused.
+		_ = c.Close()
 		return err
 	}
-	_, err := c.conn.Write(payload)
-	return err
+	return nil
 }
 
 func (c *wsConn) ReadMessage() (byte, []byte, error) {
@@ -302,7 +363,7 @@ func (c *wsConn) ReadMessage() (byte, []byte, error) {
 			continue
 		case wsOpClose:
 			_ = c.writeFrame(wsOpClose, payload)
-			return wsOpClose, payload, io.EOF
+			return wsOpClose, payload, parseWSClose(payload)
 		case wsOpText, wsOpBinary:
 			if msgOp != 0 {
 				return 0, nil, errors.New("websocket protocol error: interleaved data frame")
@@ -331,10 +392,19 @@ func (c *wsConn) readFrame() (bool, byte, []byte, error) {
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 		return false, 0, nil, err
 	}
+	if hdr[0]&0x70 != 0 {
+		return false, 0, nil, errors.New("websocket protocol error: reserved bits set without an extension")
+	}
 	fin := hdr[0]&0x80 != 0
 	opcode := hdr[0] & 0x0F
 	masked := hdr[1]&0x80 != 0
+	if masked == c.isClient {
+		return false, 0, nil, errors.New("websocket protocol error: wrong masking for this side of the connection")
+	}
 	length := uint64(hdr[1] & 0x7F)
+	if opcode >= wsOpClose && (!fin || length > maxWSControlPayload) {
+		return false, 0, nil, errors.New("websocket protocol error: fragmented or oversized control frame")
+	}
 	switch length {
 	case 126:
 		var ext [2]byte
@@ -349,7 +419,8 @@ func (c *wsConn) readFrame() (bool, byte, []byte, error) {
 		}
 		length = binary.BigEndian.Uint64(ext[:])
 	}
-	if int64(length) > c.maxMessage {
+	// Compared unsigned: a length above 2^63 would otherwise look negative.
+	if length > uint64(c.maxMessage) {
 		return false, 0, nil, errors.New("websocket frame exceeds max size")
 	}
 	var maskKey [4]byte
@@ -370,6 +441,15 @@ func (c *wsConn) readFrame() (bool, byte, []byte, error) {
 		}
 	}
 	return fin, opcode, payload, nil
+}
+
+// Shutdown sends a close frame and closes the connection. It never waits
+// longer than wsCloseTimeout for a peer that stopped reading.
+func (c *wsConn) Shutdown(code uint16, reason string) error {
+	c.closing.Store(true)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(wsCloseTimeout))
+	_ = c.WriteClose(code, reason)
+	return c.Close()
 }
 
 func (c *wsConn) Close() error {

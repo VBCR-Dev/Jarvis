@@ -12,7 +12,26 @@ const (
 	// TargetSampleRate is the 16 kHz mono PCM16LE rate expected by Gemini Live
 	// and local Whisper/STT endpoints.
 	TargetSampleRate = 16000
+	// MinSampleRate and MaxSampleRate bound the input rates that are accepted.
+	// The lower bound also bounds how much resampling can grow a buffer.
+	MinSampleRate = 8000
+	MaxSampleRate = 192000
+	// MaxPCMBytes bounds one PCM16LE buffer.
+	MaxPCMBytes = 16 << 20
 )
+
+// ValidatePCM16LE refuses audio that no path here can handle.
+func ValidatePCM16LE(pcm []byte, sampleRate int) error {
+	switch {
+	case sampleRate < MinSampleRate || sampleRate > MaxSampleRate:
+		return fmt.Errorf("sample rate %d is outside %d-%d Hz", sampleRate, MinSampleRate, MaxSampleRate)
+	case len(pcm)%2 != 0:
+		return errors.New("pcm16le byte length must be even")
+	case len(pcm) > MaxPCMBytes:
+		return fmt.Errorf("audio is larger than %d bytes", MaxPCMBytes)
+	}
+	return nil
+}
 
 // ResamplePCM16LE resamples signed 16-bit little-endian mono PCM audio from
 // fromRate Hz to toRate Hz using linear interpolation. If fromRate == toRate,

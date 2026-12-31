@@ -1,8 +1,10 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,8 +34,29 @@ const (
 	TurnStateDisconnected TurnState = "disconnected"
 )
 
-// DefaultStopWords are spoken commands that immediately halt agent output and
-// cancel the active turn.
+// ErrRunnerStarted is returned by Run on a runner that already ran or was
+// stopped; a runner drives one session once.
+var ErrRunnerStarted = errors.New("live runner already ran or was stopped")
+
+// maxTurnText bounds the agent speech remembered for echo suppression and turn
+// handoff, so a peer that never completes a turn cannot grow it without limit.
+const maxTurnText = 16 << 10
+
+// appendTail joins text to s and keeps the last maxTurnText bytes.
+func appendTail(s, text string) string {
+	if s != "" {
+		s += " "
+	}
+	s += text
+	if len(s) > maxTurnText {
+		s = strings.ToValidUTF8(s[len(s)-maxTurnText:], "")
+	}
+	return s
+}
+
+// DefaultStopWords are spoken commands that immediately halt the agent's local
+// audio output. They do not cancel a desktop run: that stays with the run's own
+// controls.
 var DefaultStopWords = []string{
 	"stop",
 	"cancel",
@@ -51,7 +74,7 @@ var DefaultStopWords = []string{
 type BargeInGuard struct {
 	mu           sync.Mutex
 	speaking     bool
-	recentOutput strings.Builder
+	recentOutput string
 	stopWords    []string
 }
 
@@ -72,10 +95,7 @@ func (g *BargeInGuard) RecordAgentOutput(text string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.speaking = true
-	if g.recentOutput.Len() > 0 {
-		g.recentOutput.WriteByte(' ')
-	}
-	g.recentOutput.WriteString(text)
+	g.recentOutput = appendTail(g.recentOutput, text)
 }
 
 // SetSpeaking updates whether audio playback is currently active.
@@ -84,7 +104,7 @@ func (g *BargeInGuard) SetSpeaking(speaking bool) {
 	defer g.mu.Unlock()
 	g.speaking = speaking
 	if !speaking {
-		g.recentOutput.Reset()
+		g.recentOutput = ""
 	}
 }
 
@@ -105,7 +125,7 @@ func (g *BargeInGuard) Classify(transcript string) TranscriptAction {
 	}
 	g.mu.Lock()
 	speaking := g.speaking
-	spoken := normalizeSpeech(g.recentOutput.String())
+	spoken := normalizeSpeech(g.recentOutput)
 	stopWords := g.stopWords
 	g.mu.Unlock()
 
@@ -209,7 +229,8 @@ type AudioSource interface {
 	NextChunk(ctx context.Context) (pcm []byte, sampleRate int, err error)
 }
 
-// FrameSource supplies screen frames to a LiveRunner.
+// FrameSource supplies screen frames to a LiveRunner. Returning io.EOF stops
+// the frame pump cleanly.
 type FrameSource interface {
 	NextFrame(ctx context.Context) (data []byte, mimeType string, err error)
 }
@@ -240,6 +261,7 @@ type LiveRunnerConfig struct {
 	// OnToolCall executes a live tool call (enforcing Jarvis OpHumanOnly gates).
 	OnToolCall func(ctx context.Context, call ToolCall) (map[string]any, error)
 	// OnUsage records live audio/video token usage against the campaign ledger.
+	// An error ends the session: spend that cannot be recorded must not go on.
 	OnUsage func(ctx context.Context, usage LiveUsage) error
 	// OnCancelOutput stops local audio playback immediately on barge-in or stop.
 	OnCancelOutput func()
@@ -257,6 +279,7 @@ type LiveRunner struct {
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
+	started  bool // Run was called, or Stop came first
 	wg       sync.WaitGroup
 	stopped  atomic.Bool
 	teardown chan struct{}
@@ -300,16 +323,21 @@ func (r *LiveRunner) notify(n RunnerNotification) {
 	r.cfg.OnNotify(n)
 }
 
-// Run connects the LiveSession (if not already connected by caller) and runs
-// the audio pump, frame pump, and event loop until disconnect, cancellation,
-// or a clean needs_input/stop termination. All pumps are torn down atomically
-// before Run returns.
+// Run drives an already connected LiveSession: the audio pump, frame pump, and
+// event loop, until disconnect, cancellation, or an error. All pumps are torn
+// down before Run returns. A runner runs once.
 func (r *LiveRunner) Run(ctx context.Context) error {
 	if r.cfg.Session == nil {
 		return errors.New("live runner requires a LiveSession")
 	}
 	sessionCtx, cancel := context.WithCancel(ctx)
 	r.mu.Lock()
+	if r.started {
+		r.mu.Unlock()
+		cancel()
+		return ErrRunnerStarted
+	}
+	r.started = true
 	r.cancel = cancel
 	r.mu.Unlock()
 
@@ -371,12 +399,32 @@ func (r *LiveRunner) Run(ctx context.Context) error {
 	// Close session to unblock any readLoop waiting on socket I/O.
 	_ = r.cfg.Session.Close()
 	r.wg.Wait()
+	usageErr := r.drainUsage(ctx)
 
 	select {
 	case err := <-errCh:
 		return err
 	default:
-		return ctx.Err()
+		return cmp.Or(usageErr, ctx.Err())
+	}
+}
+
+// drainUsage records usage reports that arrived but were still queued when the
+// session ended: they were billed, so they must be metered.
+func (r *LiveRunner) drainUsage(ctx context.Context) error {
+	var first error
+	for {
+		select {
+		case ev, ok := <-r.cfg.Session.Events():
+			if !ok {
+				return first
+			}
+			if ev.Kind == EventUsageMetadata && ev.Usage != nil && r.cfg.OnUsage != nil {
+				first = cmp.Or(first, r.cfg.OnUsage(context.WithoutCancel(ctx), *ev.Usage))
+			}
+		default:
+			return first
+		}
 	}
 }
 
@@ -385,14 +433,16 @@ func (r *LiveRunner) Stop() {
 	r.stopped.Store(true)
 	r.mu.Lock()
 	cancel := r.cancel
+	r.started = true
 	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if cancel == nil { // never ran, so there is only the session to release
+		if r.cfg.Session != nil {
+			_ = r.cfg.Session.Close()
+		}
+		return
 	}
-	if r.cfg.Session != nil {
-		_ = r.cfg.Session.Close()
-	}
-	r.wg.Wait()
+	cancel()
+	<-r.teardown
 }
 
 func (r *LiveRunner) runAudioPump(ctx context.Context) error {
@@ -402,10 +452,10 @@ func (r *LiveRunner) runAudioPump(ctx context.Context) error {
 		}
 		pcm, rate, err := r.cfg.AudioSource.NextChunk(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
+			if errors.Is(err, io.EOF) {
+				return nil
 			}
-			return nil
+			return err
 		}
 		if len(pcm) == 0 {
 			continue
@@ -427,10 +477,10 @@ func (r *LiveRunner) runFramePump(ctx context.Context) error {
 		}
 		data, mimeType, err := r.cfg.FrameSource.NextFrame(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
+			if errors.Is(err, io.EOF) {
+				return nil
 			}
-			return nil
+			return err
 		}
 		if len(data) > 0 {
 			if err := r.cfg.Session.SendFrame(ctx, data, mimeType); err != nil {
@@ -447,7 +497,7 @@ func (r *LiveRunner) runFramePump(ctx context.Context) error {
 
 func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc) error {
 	events := r.cfg.Session.Events()
-	var turnText strings.Builder
+	turnText := ""
 	turnActions := 0
 
 	for {
@@ -469,17 +519,11 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 
 			case EventOutputTranscript:
 				r.cfg.BargeIn.RecordAgentOutput(ev.Text)
-				if turnText.Len() > 0 {
-					turnText.WriteByte(' ')
-				}
-				turnText.WriteString(ev.Text)
+				turnText = appendTail(turnText, ev.Text)
 				r.notify(RunnerNotification{Kind: string(EventOutputTranscript), Text: ev.Text, TurnState: TurnStateRunning})
 
 			case EventText:
-				if turnText.Len() > 0 {
-					turnText.WriteByte(' ')
-				}
-				turnText.WriteString(ev.Text)
+				turnText = appendTail(turnText, ev.Text)
 				r.notify(RunnerNotification{Kind: string(EventText), Text: ev.Text, TurnState: TurnStateRunning})
 
 			case EventInputTranscript:
@@ -494,7 +538,7 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 					}
 					r.turnState.Store(TurnStateInterrupted)
 					r.notify(RunnerNotification{Kind: "transcript_guard", Action: TranscriptActionStop, Text: ev.Text, TurnState: TurnStateInterrupted})
-					turnText.Reset()
+					turnText = ""
 					turnActions = 0
 				case TranscriptActionBargeIn:
 					r.cfg.BargeIn.SetSpeaking(false)
@@ -503,7 +547,7 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 					}
 					r.turnState.Store(TurnStateInterrupted)
 					r.notify(RunnerNotification{Kind: "transcript_guard", Action: TranscriptActionBargeIn, Text: ev.Text, TurnState: TurnStateInterrupted})
-					turnText.Reset()
+					turnText = ""
 					turnActions = 0
 				default:
 					r.turnState.Store(TurnStateRunning)
@@ -517,7 +561,7 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 				}
 				r.turnState.Store(TurnStateInterrupted)
 				r.notify(RunnerNotification{Kind: string(EventInterrupted), Action: TranscriptActionBargeIn, TurnState: TurnStateInterrupted})
-				turnText.Reset()
+				turnText = ""
 				turnActions = 0
 
 			case EventToolCall:
@@ -551,7 +595,9 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 				if ev.Usage != nil {
 					if r.cfg.OnUsage != nil {
 						if err := r.cfg.OnUsage(ctx, *ev.Usage); err != nil {
+							// Usage that cannot be metered ends the session.
 							r.notify(RunnerNotification{Kind: string(EventError), Err: err, TurnState: r.TurnState()})
+							return err
 						}
 					}
 					r.notify(RunnerNotification{Kind: string(EventUsageMetadata), Usage: ev.Usage, TurnState: r.TurnState()})
@@ -559,7 +605,7 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 
 			case EventTurnComplete:
 				r.cfg.BargeIn.SetSpeaking(false)
-				response := strings.TrimSpace(turnText.String())
+				response := strings.TrimSpace(turnText)
 				if IsClarifyingQuestionOnly(response, turnActions) {
 					r.turnState.Store(TurnStateNeedsInput)
 					r.notify(RunnerNotification{
@@ -575,7 +621,7 @@ func (r *LiveRunner) runEventLoop(ctx context.Context, cancel context.CancelFunc
 						Text:      response,
 					})
 				}
-				turnText.Reset()
+				turnText = ""
 				turnActions = 0
 
 			case EventError:

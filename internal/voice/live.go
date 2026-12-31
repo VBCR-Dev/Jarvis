@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -17,12 +19,48 @@ import (
 
 const (
 	// DefaultGeminiLiveEndpoint is the Gemini Multimodal Live WebSocket endpoint.
-	DefaultGeminiLiveEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.BidiGenerateContent"
+	DefaultGeminiLiveEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 	// DefaultGeminiLiveModel is the default native-audio Gemini Live model.
 	DefaultGeminiLiveModel = "models/gemini-2.5-flash-native-audio-preview"
 	// DefaultFrameCapInterval caps outbound screen frames to at most 1 fps.
 	DefaultFrameCapInterval = time.Second
+
+	liveAPIHost = "generativelanguage.googleapis.com"
 )
+
+// ValidateLiveEndpoint decides where the API key and raw audio may be sent:
+// Google's Live host over TLS, or a literal loopback address (a local relay or
+// a test server). Everything else is refused.
+func ValidateLiveEndpoint(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return errors.New("invalid live endpoint URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("live endpoint must not carry credentials, a query, or a fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "ws" && scheme != "wss" {
+		return errors.New("live endpoint scheme must be ws or wss")
+	}
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && isStrictLoopbackAddr(addr) {
+		return nil
+	}
+	if scheme == "wss" && strings.EqualFold(u.Hostname(), liveAPIHost) && (u.Port() == "" || u.Port() == "443") {
+		return nil
+	}
+	return fmt.Errorf("live endpoint must be wss://%s or a literal loopback address; the API key and audio are sent nowhere else", liveAPIHost)
+}
+
+var liveModelName = regexp.MustCompile(`^(models/)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidateLiveModel refuses a model name that is not a plain Gemini model id.
+func ValidateLiveModel(model string) error {
+	if !liveModelName.MatchString(model) {
+		return errors.New("live model must be a Gemini model id such as " + DefaultGeminiLiveModel)
+	}
+	return nil
+}
 
 // LiveEventKind identifies server events emitted by a LiveSession.
 type LiveEventKind string
@@ -133,10 +171,14 @@ type GeminiLiveSession struct {
 	resumptionHandle string
 	lastFrameAt      time.Time
 	hasSentFrame     bool
-	connected        bool
+	connecting       bool
 	closed           bool
+	readErr          error // why the read loop ended; set before readDone closes
 
-	readDone chan struct{}
+	readDone  chan struct{}
+	ready     chan struct{} // closed at setupComplete
+	readyOnce sync.Once
+	closing   chan struct{} // closed by Close, so emit never blocks forever
 }
 
 // NewGeminiLiveSession constructs an unconnected Gemini Live session.
@@ -160,6 +202,8 @@ func NewGeminiLiveSession(cfg GeminiLiveConfig) *GeminiLiveSession {
 		cfg:              cfg,
 		events:           make(chan LiveEvent, 64),
 		resumptionHandle: cfg.ResumptionHandle,
+		ready:            make(chan struct{}),
+		closing:          make(chan struct{}),
 	}
 }
 
@@ -173,40 +217,59 @@ func (s *GeminiLiveSession) scrub(text string) string {
 	return text
 }
 
-// Connect establishes the WebSocket connection, transmits the BidiGenerateContent
-// setup frame (with input/output transcription, sliding-window compression, and
-// session resumption), and starts the reader loop.
+// Connect opens the WebSocket, sends the BidiGenerateContent setup frame (with
+// input/output transcription, sliding-window compression, and session
+// resumption), starts the reader loop, and returns once the server has
+// acknowledged the setup. Nothing may be streamed before that acknowledgement.
+// A session connects at most once; a failed Connect closes it.
 func (s *GeminiLiveSession) Connect(ctx context.Context) error {
+	if err := ValidateLiveEndpoint(s.cfg.Endpoint); err != nil {
+		return err
+	}
+	if err := ValidateLiveModel(s.cfg.Model); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	if s.connected {
+	switch {
+	case s.closed:
+		s.mu.Unlock()
+		return errors.New("live session already closed")
+	case s.connecting:
 		s.mu.Unlock()
 		return errors.New("live session already connected")
 	}
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("live session already closed")
-	}
+	s.connecting = true
 	resumeHandle := s.resumptionHandle
 	s.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(ctx, 2*wsHandshakeTimeout)
+	defer cancel()
+	if err := s.connect(ctx, resumeHandle); err != nil {
+		_ = s.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errors.New(s.scrub(err.Error()))
+	}
+	return nil
+}
+
+func (s *GeminiLiveSession) connect(ctx context.Context, resumeHandle string) error {
+	rawSetup, err := json.Marshal(s.buildSetupMessage(resumeHandle))
+	if err != nil {
+		return err
+	}
 	headers := http.Header{}
 	if s.cfg.APIKey != "" {
 		headers.Set("x-goog-api-key", s.cfg.APIKey)
 	}
 	conn, _, err := dialWebSocket(ctx, s.cfg.Endpoint, headers, s.cfg.Dialer, s.cfg.TLSConfig)
 	if err != nil {
-		return errors.New(s.scrub(err.Error()))
-	}
-
-	setupMsg := s.buildSetupMessage(resumeHandle)
-	rawSetup, err := json.Marshal(setupMsg)
-	if err != nil {
-		_ = conn.Close()
 		return err
 	}
 	if err := conn.WriteText(rawSetup); err != nil {
 		_ = conn.Close()
-		return errors.New(s.scrub(err.Error()))
+		return err
 	}
 
 	readDone := make(chan struct{})
@@ -217,12 +280,23 @@ func (s *GeminiLiveSession) Connect(ctx context.Context) error {
 		return errors.New("live session closed during connect")
 	}
 	s.conn = conn
-	s.connected = true
 	s.readDone = readDone
 	s.mu.Unlock()
-
 	go s.readLoop(conn, readDone)
-	return nil
+
+	select {
+	case <-s.ready:
+		return nil
+	case <-readDone:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.readErr != nil {
+			return fmt.Errorf("live session ended before setup completed: %w", s.readErr)
+		}
+		return errors.New("live session ended before setup completed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *GeminiLiveSession) buildSetupMessage(resumeHandle string) map[string]any {
@@ -280,6 +354,9 @@ func (s *GeminiLiveSession) SendAudio(ctx context.Context, pcm []byte, sampleRat
 	}
 	if sampleRate <= 0 {
 		sampleRate = TargetSampleRate
+	}
+	if err := ValidatePCM16LE(pcm, sampleRate); err != nil {
+		return err
 	}
 	resampled, err := ResamplePCM16LE(pcm, sampleRate, TargetSampleRate)
 	if err != nil {
@@ -409,14 +486,14 @@ func (s *GeminiLiveSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.closing)
 	conn := s.conn
 	done := s.readDone
 	s.mu.Unlock()
 
 	var err error
 	if conn != nil {
-		_ = conn.WriteClose(1000, "normal closure")
-		err = conn.Close()
+		err = conn.Shutdown(1000, "normal closure")
 	}
 	if done != nil {
 		<-done
@@ -426,8 +503,22 @@ func (s *GeminiLiveSession) Close() error {
 	return err
 }
 
+// emit delivers ev, waiting for the consumer unless the session is closing.
 func (s *GeminiLiveSession) emit(ev LiveEvent) {
-	s.events <- ev
+	select {
+	case s.events <- ev:
+		return
+	default:
+	}
+	select {
+	case s.events <- ev:
+	case <-s.closing:
+	}
+}
+
+func (s *GeminiLiveSession) emitError(text string) {
+	clean := s.scrub(text)
+	s.emit(LiveEvent{Kind: EventError, Err: errors.New(clean), ErrorText: clean})
 }
 
 func (s *GeminiLiveSession) readLoop(conn *wsConn, done chan struct{}) {
@@ -439,12 +530,15 @@ func (s *GeminiLiveSession) readLoop(conn *wsConn, done chan struct{}) {
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
+			_ = conn.Close()
+			var closeErr *wsCloseError
 			s.mu.Lock()
+			s.readErr = err
 			wasClosed := s.closed
 			s.mu.Unlock()
-			if !wasClosed && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				msg := s.scrub(err.Error())
-				s.emit(LiveEvent{Kind: EventError, Err: errors.New(msg), ErrorText: msg})
+			// A connection that ends without a normal close frame was lost.
+			if !wasClosed && !(errors.As(err, &closeErr) && closeErr.clean()) {
+				s.emitError(err.Error())
 			}
 			return
 		}
@@ -503,11 +597,11 @@ type modalityTokenDetail struct {
 func (s *GeminiLiveSession) handleServerPayload(data []byte) {
 	var msg geminiServerMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
-		clean := s.scrub(fmt.Sprintf("decode live server message: %v", err))
-		s.emit(LiveEvent{Kind: EventError, Err: errors.New(clean), ErrorText: clean})
+		s.emitError(fmt.Sprintf("decode live server message: %v", err))
 		return
 	}
 	if msg.SetupComplete != nil {
+		s.readyOnce.Do(func() { close(s.ready) })
 		s.emit(LiveEvent{Kind: EventSetupComplete})
 	}
 	if msg.SessionResumptionUpdate != nil {
@@ -566,13 +660,15 @@ func (s *GeminiLiveSession) handleServerPayload(data []byte) {
 				}
 				if part.InlineData != nil && part.InlineData.Data != "" {
 					raw, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
-					if err == nil {
-						s.emit(LiveEvent{
-							Kind:          EventAudioChunk,
-							Audio:         raw,
-							AudioMimeType: part.InlineData.MimeType,
-						})
+					if err != nil {
+						s.emitError("live server sent audio that is not base64")
+						return
 					}
+					s.emit(LiveEvent{
+						Kind:          EventAudioChunk,
+						Audio:         raw,
+						AudioMimeType: part.InlineData.MimeType,
+					})
 				}
 			}
 		}

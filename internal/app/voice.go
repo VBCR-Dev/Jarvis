@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,25 +18,30 @@ import (
 
 // VoiceStartRequest configures an opt-in Gemini Live voice session on the host.
 type VoiceStartRequest struct {
-	Endpoint          string `json:"endpoint,omitempty"`
+	// Endpoint receives the API key and raw audio, Audio is the only thing a
+	// session listens to, and Notify sees its events. None can come from an RPC.
+	Endpoint string                         `json:"-"`
+	Audio    voice.AudioSource              `json:"-"`
+	Notify   func(voice.RunnerNotification) `json:"-"`
+
 	Model             string `json:"model,omitempty"`
 	SystemInstruction string `json:"system_instruction,omitempty"`
 	VoiceName         string `json:"voice_name,omitempty"`
 	ResumptionHandle  string `json:"resumption_handle,omitempty"`
-	FrameFPS          int    `json:"frame_fps,omitempty"`
 }
 
 // VoiceTranscribeRequest transcribes base64-encoded PCM16LE audio using either
 // a keyless loopback OpenAI-compatible STT endpoint or an isolated local speech
 // worker subprocess.
 type VoiceTranscribeRequest struct {
-	PCMBase64   string   `json:"pcm_base64"`
-	SampleRate  int      `json:"sample_rate,omitempty"`
-	LoopbackURL string   `json:"loopback_url,omitempty"`
-	Model       string   `json:"model,omitempty"`
-	Language    string   `json:"language,omitempty"`
-	WorkerCmd   string   `json:"worker_cmd,omitempty"`
-	WorkerArgs  []string `json:"worker_args,omitempty"`
+	PCMBase64   string `json:"pcm_base64"`
+	SampleRate  int    `json:"sample_rate,omitempty"`
+	LoopbackURL string `json:"loopback_url,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Language    string `json:"language,omitempty"`
+	// The worker is a program to execute, so only the local CLI may name it.
+	WorkerCmd  string   `json:"-"`
+	WorkerArgs []string `json:"-"`
 }
 
 // VoiceTranscribeResult is the redacted transcription returned by local STT.
@@ -58,14 +64,21 @@ type voiceState struct {
 	mu               sync.Mutex
 	active           bool
 	runner           *voice.LiveRunner
-	session          voice.LiveSession
 	cancel           context.CancelFunc
 	done             chan struct{}
 	resumptionHandle string
 	lastTranscript   string
 	lastError        string
 	meteredNanoUSD   int64
+
+	// newSession stands in for the Gemini Live connection in tests.
+	newSession func(voice.GeminiLiveConfig) voice.LiveSession
 }
+
+// voiceTranscribeRPCTimeout bounds jarvis.voice.transcribe. The host answers
+// jarvis ops one at a time, so a slow speech server would otherwise hold up
+// run controls, cancellation included. The CLI's own --timeout applies there.
+const voiceTranscribeRPCTimeout = 10 * time.Second
 
 func (a *App) configureVoice(r *serve.Router) error {
 	if err := r.Register("jarvis.voice.start", handler(func(ctx context.Context, p VoiceStartRequest) (VoiceStatus, error) {
@@ -84,19 +97,21 @@ func (a *App) configureVoice(r *serve.Router) error {
 		return err
 	}
 	return r.Register("jarvis.voice.transcribe", handler(func(ctx context.Context, p VoiceTranscribeRequest) (VoiceTranscribeResult, error) {
+		ctx, cancel := context.WithTimeout(ctx, voiceTranscribeRPCTimeout)
+		defer cancel()
 		text, err := a.TranscribeLocal(ctx, p)
 		return VoiceTranscribeResult{Text: text}, err
 	}))
 }
 
-// scrubVoiceText redacts any resolved credentials and watched sensitive values
-// from voice transcripts and error strings.
-func (a *App) scrubVoiceText(text string, watched []string) string {
+// scrubVoiceText redacts resolved credentials from voice transcripts and error
+// strings. It cannot recognise other sensitive speech, such as a member's data.
+func (a *App) scrubVoiceText(text string) string {
 	scrubber := credentials.NewScrubber()
 	if a.credentials != nil {
 		scrubber.WatchAll(a.credentials)
 	}
-	return redactWatched(scrubber.Clean(text), watched)
+	return scrubber.Clean(text)
 }
 
 // AdmitVoiceOp enforces Jarvis's default-deny host-plane classification and
@@ -106,89 +121,96 @@ func (a *App) AdmitVoiceOp(op string, params json.RawMessage) *serve.Error {
 	return a.AdmitAgent(op, params, false, AgentModeDefault)
 }
 
-// StartVoice opens an opt-in Gemini Live voice session, metering audio/video
-// token usage against the campaign ledger and scrubbing credentials.
+// meteredAudio marks the session as having unreported usage for every chunk
+// that goes out.
+type meteredAudio struct {
+	voice.AudioSource
+	meter *liveMeter
+}
+
+func (m meteredAudio) NextChunk(ctx context.Context) ([]byte, int, error) {
+	pcm, rate, err := m.AudioSource.NextChunk(ctx)
+	if len(pcm) > 0 {
+		m.meter.touch()
+	}
+	return pcm, rate, err
+}
+
+// StartVoice opens an opt-in Gemini Live voice session over req.Audio. Usage is
+// metered against the campaign ledger, and a session that cannot be metered
+// does not start or does not go on. The app captures no microphone or screen
+// and plays no audio, so without an audio source there is nothing to start.
 func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatus, error) {
 	if err := a.ctx.Err(); err != nil {
 		return VoiceStatus{}, err
 	}
-	secret, err := a.credentials.Resolve("gemini")
-	if err != nil {
-		return VoiceStatus{}, errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
+	if req.Audio == nil {
+		return VoiceStatus{}, errors.New("no audio source: this host captures no microphone; pipe PCM16LE audio to jarvis voice --mode live --audio-in -")
 	}
-	apiKey, err := secret.Reveal()
-	if err != nil {
-		return VoiceStatus{}, fmt.Errorf("resolve gemini credential: %w", err)
+	if req.Endpoint == "" {
+		req.Endpoint = voice.DefaultGeminiLiveEndpoint
 	}
-
-	frameInterval := voice.DefaultFrameCapInterval
-	if req.FrameFPS > 1 {
-		// Enforce <= 1 fps cap per Gemini Live contract.
-		frameInterval = voice.DefaultFrameCapInterval
+	if req.Model == "" {
+		req.Model = voice.DefaultGeminiLiveModel
 	}
-
-	model := req.Model
-	if model == "" {
-		model = voice.DefaultGeminiLiveModel
+	if err := voice.ValidateLiveEndpoint(req.Endpoint); err != nil {
+		return VoiceStatus{}, err
 	}
-	clean := func(text string) string {
-		return a.scrubVoiceText(text, nil)
+	if err := voice.ValidateLiveModel(req.Model); err != nil {
+		return VoiceStatus{}, err
 	}
 
-	session := voice.NewGeminiLiveSession(voice.GeminiLiveConfig{
-		Endpoint:          req.Endpoint,
-		Model:             model,
-		APIKey:            apiKey,
-		SystemInstruction: req.SystemInstruction,
-		VoiceName:         req.VoiceName,
-		ResumptionHandle:  req.ResumptionHandle,
-		FrameCapInterval:  frameInterval,
-		Scrubber:          clean,
-	})
-	if err := session.Connect(ctx); err != nil {
-		return VoiceStatus{}, errors.New(clean(err.Error()))
-	}
-
-	ledger, ledgerErr := openCampaignLedger(ctx, a.cfg.Root)
-
+	runCtx, cancel := context.WithCancel(a.ctx)
+	done := make(chan struct{})
 	a.voice.mu.Lock()
 	if a.voice.active {
 		a.voice.mu.Unlock()
-		_ = session.Close()
+		cancel()
 		return VoiceStatus{}, errors.New("a live voice session is already active")
 	}
-	runCtx, cancel := context.WithCancel(a.ctx)
-	done := make(chan struct{})
+	a.voice.active, a.voice.cancel, a.voice.done = true, cancel, done
+	a.voice.resumptionHandle = req.ResumptionHandle
+	a.voice.lastTranscript, a.voice.lastError, a.voice.meteredNanoUSD = "", "", 0
+	a.voice.mu.Unlock()
+
+	finish := func(err error) {
+		cancel()
+		a.voice.mu.Lock()
+		// Being stopped, or reaching the app's own deadline, is not a failure.
+		stopped := errors.Is(err, context.Canceled) || (a.ctx.Err() != nil && errors.Is(err, a.ctx.Err()))
+		if err != nil && !stopped {
+			a.voice.lastError = a.scrubVoiceText(err.Error())
+		}
+		a.voice.active, a.voice.runner, a.voice.cancel = false, nil, nil
+		a.voice.mu.Unlock()
+		close(done)
+	}
+
+	// Connecting ends with the caller or with StopVoice, whichever comes first.
+	stop := context.AfterFunc(ctx, cancel)
+	session, meter, err := a.connectVoice(runCtx, req)
+	if err == nil && !stop() {
+		err = errors.Join(ctx.Err(), session.Close(), meter.close(ctx))
+	}
+	stop()
+	if err != nil {
+		err = errors.New(a.scrubVoiceText(err.Error()))
+		finish(err)
+		return VoiceStatus{}, err
+	}
 
 	runner := voice.NewLiveRunner(voice.LiveRunnerConfig{
-		Session:       session,
-		FrameInterval: frameInterval,
+		Session:     session,
+		AudioSource: meteredAudio{AudioSource: req.Audio, meter: meter},
 		OnUsage: func(uCtx context.Context, u voice.LiveUsage) error {
-			if ledgerErr != nil || ledger == nil {
-				return nil
-			}
-			liveUsage := LiveMediaUsage{
-				TextInputTokens:   u.TextInputTokens,
-				TextOutputTokens:  u.TextOutputTokens,
-				AudioInputTokens:  u.AudioInputTokens,
-				AudioOutputTokens: u.AudioOutputTokens,
-				VideoInputTokens:  u.VideoInputTokens,
-			}
-			// Fallback to aggregate prompt/response counts when modality breakdown is absent.
-			if liveUsage.TextInputTokens == 0 && liveUsage.AudioInputTokens == 0 && liveUsage.VideoInputTokens == 0 && u.PromptTokens > 0 {
-				liveUsage.TextInputTokens = u.PromptTokens
-			}
-			if liveUsage.TextOutputTokens == 0 && liveUsage.AudioOutputTokens == 0 && u.ResponseTokens > 0 {
-				liveUsage.TextOutputTokens = u.ResponseTokens
-			}
-			charge, err := RecordLiveUsage(uCtx, ledger, model, session.ResumptionHandle(), liveUsage)
-			if err == nil && charge > 0 {
-				a.voice.mu.Lock()
-				a.voice.meteredNanoUSD += charge
-				a.voice.mu.Unlock()
-			}
+			charge, err := meter.charge(uCtx, liveMediaUsage(u))
+			a.voice.mu.Lock()
+			a.voice.meteredNanoUSD += charge
+			a.voice.mu.Unlock()
 			return err
 		},
+		// No tool is declared to the model. A call it makes anyway is refused
+		// by the agent policy, or because nothing here dispatches it.
 		OnToolCall: func(_ context.Context, call voice.ToolCall) (map[string]any, error) {
 			if refusal := a.AdmitVoiceOp(call.Name, call.Args); refusal != nil {
 				return nil, fmt.Errorf("%s: %s", refusal.Code, refusal.Message)
@@ -196,66 +218,91 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 			return nil, fmt.Errorf("voice tool %q requires host dispatch", call.Name)
 		},
 		OnNotify: func(n voice.RunnerNotification) {
-			a.voice.mu.Lock()
-			defer a.voice.mu.Unlock()
-			if h := session.ResumptionHandle(); h != "" {
-				a.voice.resumptionHandle = h
-			}
-			if n.Text != "" {
-				a.voice.lastTranscript = clean(n.Text)
-			}
+			n.Text = a.scrubVoiceText(n.Text)
 			if n.Err != nil {
-				a.voice.lastError = clean(n.Err.Error())
+				n.Err = errors.New(a.scrubVoiceText(n.Err.Error()))
+			}
+			switch n.Kind {
+			case string(voice.EventAudioChunk), string(voice.EventOutputTranscript), string(voice.EventText):
+				meter.touch()
+			}
+			a.voice.mu.Lock()
+			a.voice.resumptionHandle = cmp.Or(session.ResumptionHandle(), a.voice.resumptionHandle)
+			a.voice.lastTranscript = cmp.Or(n.Text, a.voice.lastTranscript)
+			if n.Err != nil {
+				a.voice.lastError = n.Err.Error()
+			}
+			a.voice.mu.Unlock()
+			if req.Notify != nil {
+				req.Notify(n)
 			}
 		},
 	})
-
-	a.voice.active = true
+	a.voice.mu.Lock()
 	a.voice.runner = runner
-	a.voice.session = session
-	a.voice.cancel = cancel
-	a.voice.done = done
-	a.voice.resumptionHandle = req.ResumptionHandle
-	a.voice.lastError = ""
 	a.voice.mu.Unlock()
 
 	go func() {
-		defer close(done)
 		err := runner.Run(runCtx)
-		a.voice.mu.Lock()
-		if h := session.ResumptionHandle(); h != "" {
-			a.voice.resumptionHandle = h
+		if cerr := meter.close(runCtx); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("close live voice budget: %w", cerr))
 		}
-		if err != nil && !errors.Is(err, context.Canceled) {
-			a.voice.lastError = clean(err.Error())
-		}
-		a.voice.active = false
-		a.voice.runner = nil
-		a.voice.session = nil
-		a.voice.cancel = nil
-		a.voice.mu.Unlock()
+		finish(err)
 	}()
-
 	return a.VoiceStatus(), nil
 }
 
-// StopVoice atomically tears down the active live voice session and waits for
-// all audio, frame, and event goroutines to exit.
+// connectVoice reserves budget first, so an exhausted or unreadable campaign
+// ledger refuses the session before anything is sent.
+func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.LiveSession, *liveMeter, error) {
+	secret, err := a.credentials.Resolve("gemini")
+	if err != nil {
+		return nil, nil, errors.New("Gemini credential unavailable; enter it locally in the workbench or set GEMINI_API_KEY for this process")
+	}
+	apiKey, err := secret.Reveal()
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve gemini credential: %w", err)
+	}
+	ledger, err := openCampaignLedger(ctx, a.cfg.Root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open campaign ledger: %w", err)
+	}
+	meter, err := newLiveMeter(ctx, ledger, req.Model)
+	if err != nil {
+		return nil, nil, err
+	}
+	newSession := a.voice.newSession
+	if newSession == nil {
+		newSession = func(cfg voice.GeminiLiveConfig) voice.LiveSession { return voice.NewGeminiLiveSession(cfg) }
+	}
+	session := newSession(voice.GeminiLiveConfig{
+		Endpoint:          req.Endpoint,
+		Model:             req.Model,
+		APIKey:            apiKey,
+		SystemInstruction: req.SystemInstruction,
+		VoiceName:         req.VoiceName,
+		ResumptionHandle:  req.ResumptionHandle,
+		Scrubber:          a.scrubVoiceText,
+	})
+	if err := session.Connect(ctx); err != nil {
+		return nil, nil, errors.Join(err, session.Close(), meter.close(ctx))
+	}
+	return session, meter, nil
+}
+
+// StopVoice ends the active live voice session, if any, and waits for its
+// audio and event goroutines to exit.
 func (a *App) StopVoice() VoiceStatus {
 	a.voice.mu.Lock()
 	cancel := a.voice.cancel
-	runner := a.voice.runner
 	done := a.voice.done
 	a.voice.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if runner != nil {
-		runner.Stop()
-	}
 	if done != nil {
-		timer := time.NewTimer(5 * time.Second)
+		timer := time.NewTimer(10 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -263,6 +310,13 @@ func (a *App) StopVoice() VoiceStatus {
 		}
 	}
 	return a.VoiceStatus()
+}
+
+// VoiceDone is closed when the latest live voice session has ended.
+func (a *App) VoiceDone() <-chan struct{} {
+	a.voice.mu.Lock()
+	defer a.voice.mu.Unlock()
+	return a.voice.done
 }
 
 // VoiceStatus returns a snapshot of the current live voice session state.
@@ -289,6 +343,13 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	hasWorker, hasURL := strings.TrimSpace(req.WorkerCmd) != "", strings.TrimSpace(req.LoopbackURL) != ""
+	if hasWorker && hasURL {
+		return "", errors.New("choose one local STT backend: a loopback URL or a worker")
+	}
+	if base64.StdEncoding.DecodedLen(len(req.PCMBase64)) > voice.MaxPCMBytes+2 {
+		return "", fmt.Errorf("audio is larger than %d bytes", voice.MaxPCMBytes)
+	}
 	if strings.TrimSpace(req.PCMBase64) == "" {
 		return "", errors.New("pcm_base64 is required")
 	}
@@ -296,14 +357,14 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 	if err != nil {
 		return "", fmt.Errorf("invalid pcm_base64: %w", err)
 	}
-	rate := req.SampleRate
-	if rate <= 0 {
-		rate = voice.TargetSampleRate
+	rate := cmp.Or(req.SampleRate, voice.TargetSampleRate)
+	if err := voice.ValidatePCM16LE(pcm, rate); err != nil {
+		return "", err
 	}
 
 	var transcriber voice.Transcriber
 	switch {
-	case strings.TrimSpace(req.WorkerCmd) != "":
+	case hasWorker:
 		w, err := voice.NewSubprocessTranscriber(voice.SubprocessSTTConfig{
 			Command: req.WorkerCmd,
 			Args:    req.WorkerArgs,
@@ -313,7 +374,7 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 		}
 		defer w.Close()
 		transcriber = w
-	case strings.TrimSpace(req.LoopbackURL) != "":
+	case hasURL:
 		l, err := voice.NewLoopbackSTT(voice.LoopbackSTTConfig{
 			BaseURL:  req.LoopbackURL,
 			Model:    req.Model,
@@ -324,12 +385,12 @@ func (a *App) TranscribeLocal(ctx context.Context, req VoiceTranscribeRequest) (
 		}
 		transcriber = l
 	default:
-		return "", errors.New("either loopback_url or worker_cmd is required for local STT")
+		return "", errors.New("local STT needs a backend: loopback_url, or --stt-worker on the CLI")
 	}
 
 	text, err := transcriber.Transcribe(ctx, pcm, rate)
 	if err != nil {
-		return "", errors.New(a.scrubVoiceText(err.Error(), nil))
+		return "", errors.New(a.scrubVoiceText(err.Error()))
 	}
-	return a.scrubVoiceText(text, nil), nil
+	return a.scrubVoiceText(text), nil
 }
