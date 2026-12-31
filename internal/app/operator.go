@@ -62,6 +62,20 @@ func writeOperatorSidecar(dir, operator string) error {
 	return writeJSON(filepath.Join(dir, "operator.json"), operatorRecord{SchemaVersion: 1, Operator: operator, Mode: "yolo", HumanQualified: false})
 }
 
+// writeModeSidecar writes mode.json beside a run's bundle unless the run drove
+// the desktop normally. The bundle has no field for the mode, and evidence of a
+// run that sent no input must not pass for evidence of one that did.
+func writeModeSidecar(dir string, mode computer.SessionMode) error {
+	if mode == "" || mode == computer.ModeDrive {
+		return nil
+	}
+	return writeJSON(filepath.Join(dir, "mode.json"), struct {
+		SchemaVersion int                  `json:"schema_version"`
+		Mode          computer.SessionMode `json:"mode"`
+		SendsInput    bool                 `json:"sends_input"`
+	}{1, mode, mode.AllowsInput()})
+}
+
 // attributeRecord names the operator on records Manvi attributes to a person
 // or to no one. Manvi's runner hard-codes actor "human" for human_act and its
 // observations, and journals approve/deny as "automation" because a Control

@@ -18,6 +18,7 @@ type appSessionOptions struct {
 	Application         string
 	Tenant              string
 	PID                 uint32
+	Mode                computer.SessionMode
 	BankDirName         string
 	ExtraArgs           []string
 	ReadOnlyTargets     []computer.Selector
@@ -40,6 +41,10 @@ type appSession struct {
 // PID. A window that does not match the reviewed matcher is detached.
 func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appSession, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mode, err := computer.NormalizeSessionMode(opts.Mode)
+	if err != nil {
 		return nil, err
 	}
 	pid := opts.PID
@@ -68,7 +73,7 @@ func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appS
 		}
 		pid = uint32(bank.cmd.Process.Pid)
 	}
-	// No deadline of Jarvis's own: AttachFocusedReady bounds itself (25 s) and
+	// No deadline of Jarvis's own: AttachReadyWithMode bounds itself (25 s) and
 	// lets an attempt in flight finish, where a shorter deadline here would cut
 	// it off and retire the broker for a slow window instead of reporting it.
 	var (
@@ -76,9 +81,9 @@ func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appS
 		admission computer.AttachmentReadiness
 	)
 	if opts.Sandbox != nil {
-		session, admission, err = attachFocusedWithSandbox(ctx, client, opts.RunID, pid, opts.ReadOnlyTargets, opts.Sandbox)
+		session, admission, err = attachWithSandbox(ctx, client, opts.RunID, pid, opts.ReadOnlyTargets, mode, opts.Sandbox)
 	} else {
-		session, admission, err = client.AttachFocusedReady(ctx, opts.RunID, pid, opts.ReadOnlyTargets)
+		session, admission, err = client.AttachReadyWithMode(ctx, opts.RunID, pid, opts.ReadOnlyTargets, mode)
 	}
 	if opts.OnAdmission != nil {
 		opts.OnAdmission(admission)
@@ -148,14 +153,14 @@ const (
 // Jarvis never falls back to attaching without the reviewed sandbox.
 var errSandboxUnsupported = errors.New("the policy declares a sandbox, but this native broker does not support sandbox manifests; refusing to attach without it")
 
-// attachFocusedWithSandbox sends the reviewed SandboxManifest with the attach
-// request. It keeps the bounds and retry rules of Client.AttachFocusedReady,
+// attachWithSandbox sends the reviewed SandboxManifest with the attach
+// request. It keeps the bounds and retry rules of Client.AttachReadyWithMode,
 // which has no sandbox parameter.
 //
 // The broker Jarvis pins refuses unknown attach fields, so there a policy that
 // declares a sandbox cannot attach at all. That is the intended result: an older
 // broker must not turn a reviewed sandbox into no sandbox.
-func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runID string, pid uint32, readOnly []computer.Selector, sandbox *SandboxManifest) (computer.Session, computer.AttachmentReadiness, error) {
+func attachWithSandbox(ctx context.Context, client *computer.Client, runID string, pid uint32, readOnly []computer.Selector, mode computer.SessionMode, sandbox *SandboxManifest) (computer.Session, computer.AttachmentReadiness, error) {
 	var diag computer.AttachmentReadiness
 	if runID == "" || pid == 0 {
 		return computer.Session{}, diag, errors.New("run identity and target PID required")
@@ -163,12 +168,19 @@ func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runI
 	if readOnly == nil {
 		readOnly = []computer.Selector{}
 	}
+	// Drive is every broker's default and is left off the wire, as the client
+	// does; any other mode is named, so a broker without modes refuses it.
+	wireMode := mode
+	if mode == computer.ModeDrive {
+		wireMode = ""
+	}
 	payload, err := json.Marshal(struct {
-		PID      uint32              `json:"pid"`
-		ReadOnly []computer.Selector `json:"read_only_targets"`
-		Focus    bool                `json:"focus"`
-		Sandbox  *SandboxManifest    `json:"sandbox"`
-	}{pid, readOnly, true, sandbox})
+		PID      uint32               `json:"pid"`
+		ReadOnly []computer.Selector  `json:"read_only_targets"`
+		Focus    bool                 `json:"focus"`
+		Mode     computer.SessionMode `json:"mode,omitempty"`
+		Sandbox  *SandboxManifest     `json:"sandbox"`
+	}{pid, readOnly, mode.RequiresForeground(), wireMode, sandbox})
 	if err != nil {
 		return computer.Session{}, diag, err
 	}
@@ -178,13 +190,16 @@ func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runI
 	defer cancelWindow()
 	for {
 		diag.Attempts++
-		s := computer.Session{RunID: runID}
+		s := computer.Session{RunID: runID, Mode: mode}
 		raw, callErr := client.Call(call, "attach", &s, payload)
 		if callErr == nil {
 			if err := json.Unmarshal(raw, &s); err != nil {
 				return s, diag, err
 			}
 			s.RunID = runID
+			if s.Mode != mode {
+				return s, diag, fmt.Errorf("broker attached in %q mode, want %q", s.Mode, mode)
+			}
 			if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 				return s, diag, errors.New("invalid native attachment identity")
 			}

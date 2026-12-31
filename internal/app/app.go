@@ -94,7 +94,10 @@ type StartRequest struct {
 	AssistProvider string `json:"assist_provider,omitempty"`
 	AssistModel    string `json:"assist_model,omitempty"`
 	AssistBaseURL  string `json:"assist_base_url,omitempty"`
-	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
+	// Mode says how the run may act: drive (the default), background, dry_run
+	// or guide. The last two send no input.
+	Mode      computer.SessionMode `json:"mode,omitempty"`
+	TimeoutMS int64                `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -154,7 +157,11 @@ type RunView struct {
 	Interventions       []computer.InterventionRequest `json:"interventions,omitempty"`
 	// Operator is "agent" for a run an agent operated in yolo mode. Such a run
 	// is never evidence of a human approval.
-	Operator          string                     `json:"operator,omitempty"`
+	Operator string `json:"operator,omitempty"`
+	// Mode is how the run may act. A dry_run or guide run sent no input, so a
+	// passing report on one says what the screen already showed, not that the
+	// capability works.
+	Mode              computer.SessionMode       `json:"mode,omitempty"`
 	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
@@ -541,6 +548,7 @@ type runAdmission struct {
 	assistOptions     AssistOptions
 	programGeneration uint64
 	inputs            map[string]workflow.Value
+	mode              computer.SessionMode
 }
 
 func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
@@ -568,6 +576,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
 		Records:           []computer.Record{},
 		Operator:          op,
+		Mode:              spec.mode,
 	}
 	if spec.program != nil {
 		view.Capability = spec.program.Capability()
@@ -679,6 +688,9 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 	if err != nil {
 		return "", err
 	}
+	if req.Mode, err = computer.NormalizeSessionMode(req.Mode); err != nil {
+		return "", err
+	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
 		return "", err
@@ -723,6 +735,7 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 		assistOptions:     assistOptions,
 		programGeneration: 1,
 		inputs:            req.Inputs,
+		mode:              req.Mode,
 	})
 	if err != nil {
 		return "", err
@@ -754,12 +767,17 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	var recorder *Recorder
 	// Runs once the session is closed, on every exit, so failed runs are
 	// remembered with the error they ended on.
-	defer func() { a.rememberRun(ctx, e, binding, "replay", recorder, failure) }()
+	defer func() {
+		if req.Mode.AllowsInput() {
+			a.rememberRun(ctx, e, binding, "replay", recorder, failure)
+		}
+	}()
 	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
 		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
+		Mode:            req.Mode,
 		BankDirName:     e.view.RunID,
 		ExtraArgs:       adapter.LaunchArgs(req),
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
@@ -795,6 +813,11 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	}
 	// Before StartRun, so no control can reach an unmarked run.
 	if err = writeOperatorSidecar(e.view.EvidenceDir, a.runOperator(e)); err != nil {
+		recorder.file.Close()
+		failure = err
+		return
+	}
+	if err = writeModeSidecar(e.view.EvidenceDir, req.Mode); err != nil {
 		recorder.file.Close()
 		failure = err
 		return
@@ -849,7 +872,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted, Mode: req.Mode})
 	if err != nil {
 		failure = err
 		recorder.file.Close()
@@ -902,8 +925,9 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
-	if (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
-		// A seeded fault says nothing about how the capability behaves.
+	if req.Mode.AllowsInput() && (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
+		// A seeded fault says nothing about how the capability behaves, and
+		// neither does a run that sent no input.
 		e.mu.Lock()
 		view := e.view
 		e.mu.Unlock()

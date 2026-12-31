@@ -167,7 +167,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		switch record.Event.Delivery {
 		case "sent":
 			disposition = "succeeded"
-		case "not_sent":
+		case "not_sent", "dry_run":
 			disposition = "not_dispatched"
 		}
 		i := r.actionIndex(record.ActionID)

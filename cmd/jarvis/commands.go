@@ -180,6 +180,7 @@ type replayFlags struct {
 	assistModel    string
 	assistBaseURL  string
 	unattended     bool
+	mode           string
 }
 
 type browserCheckFlags struct {
@@ -415,6 +416,7 @@ var commandRegistry = []*commandSpec{
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.StringVar(&o.mode, "mode", "drive", "execution mode (drive|dry_run|background|guide)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
 			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model (default: the decider in .local/model-profile.json, else gemini)")
 			fs.StringVar(&o.assistModel, "assist-model", "", "assisted recovery model")

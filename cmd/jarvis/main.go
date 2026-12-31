@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/mcpserver"
 	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -523,6 +524,7 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		AssistProvider: opts.assistProvider,
 		AssistModel:    opts.assistModel,
 		AssistBaseURL:  opts.assistBaseURL,
+		Mode:           computer.SessionMode(opts.mode),
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
