@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -86,7 +87,20 @@ func AgentSocketPath(explicit, root string, mode app.AgentMode) (string, error) 
 // the other half, so that a directory another user made first in a shared /tmp
 // cannot put an impostor in front of a client's inputs.
 func checkSocket(path string) error {
-	dir := filepath.Dir(path)
+	if err := checkSocketDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || !ownedByUser(info) {
+		return fmt.Errorf("%s is not a socket owned by this user", path)
+	}
+	return nil
+}
+
+func checkSocketDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -98,13 +112,6 @@ func checkSocket(path string) error {
 		return fmt.Errorf("%s is not owned by this user", dir)
 	case info.Mode().Perm()&0o077 != 0:
 		return fmt.Errorf("%s is accessible to other users (mode %04o)", dir, info.Mode().Perm())
-	}
-	info, err = os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSocket == 0 || !ownedByUser(info) {
-		return fmt.Errorf("%s is not a socket owned by this user", path)
 	}
 	return nil
 }
@@ -284,18 +291,34 @@ func (c *SocketCaller) dial(ctx context.Context) (net.Conn, error) {
 	}
 	timeout := time.NewTimer(hostStartTimeout)
 	defer timeout.Stop()
+	// A new host exits at once when it cannot have the socket's lock: an old one
+	// that no longer listens keeps it until its runs have stopped, and one that
+	// another client started a moment earlier may have won it. So an exit is
+	// final only when a second host exits too with nobody holding the lock.
+	starts, contended := 1, false
+	var exitErr error
 	for {
 		if conn, err = dialSocket(ctx, c.cfg.Path); err == nil {
 			return conn, nil
 		}
-		select {
-		case exitErr := <-exited:
-			// A host another client started at the same moment may have won the
-			// socket, which is what made this one exit.
-			if conn, err := dialSocket(ctx, c.cfg.Path); err == nil {
-				return conn, nil
+		if exited == nil {
+			switch {
+			case socketLockHeld(c.cfg.Path):
+				contended = true
+			case starts > 1 && !contended:
+				return nil, fmt.Errorf("host exited before it was listening (%v); `jarvis logs` has its log", exitErr)
+			default:
+				var startErr error
+				if exited, startErr = c.cfg.Start(); startErr != nil {
+					return nil, fmt.Errorf("start host: %w", startErr)
+				}
+				starts++
+				contended = false
 			}
-			return nil, fmt.Errorf("host exited before it was listening (%v); `jarvis logs` has its log", exitErr)
+		}
+		select {
+		case exitErr = <-exited:
+			exited = nil
 		case <-timeout.C:
 			return nil, fmt.Errorf("host was not listening after %s: %w", hostStartTimeout, err)
 		case <-ctx.Done():
@@ -303,6 +326,22 @@ func (c *SocketCaller) dial(ctx context.Context) (net.Conn, error) {
 		case <-time.After(startPollInterval):
 		}
 	}
+}
+
+// socketLockHeld reports whether a host holds the lock serve.ListenSocket keeps
+// beside its socket.
+func socketLockHeld(path string) bool {
+	if checkSocketDir(filepath.Dir(path)) != nil {
+		return false
+	}
+	once, cancel := context.WithCancel(context.Background())
+	cancel() // one attempt, no waiting
+	unlock, err := filelock.Lock(once, path+".lock")
+	if err != nil {
+		return errors.Is(err, context.Canceled)
+	}
+	unlock()
+	return false
 }
 
 // hostAbsent reports a dial failure that means no host is there. Any other (an

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -170,6 +171,36 @@ func TestSocketCallerReportsAHostThatDies(t *testing.T) {
 	defer caller.Close()
 	if _, err := caller.Call(context.Background(), "jarvis.run.list", nil); err == nil || !strings.Contains(err.Message, "exit status 2") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A host that is stopping no longer listens but still holds the socket's lock,
+// so the first host started in its place exits.
+func TestSocketCallerOutlastsAHostThatIsStopping(t *testing.T) {
+	a, _ := testApp(t)
+	path := filepath.Join(socketDir(t), "j.sock")
+	unlock, err := filelock.Lock(context.Background(), path+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	caller := NewSocketCaller(SocketConfig{Path: path, Start: func() (<-chan error, error) {
+		exited := make(chan error, 1)
+		if socketLockHeld(path) {
+			refused++
+			exited <- errors.New("exit status 1")
+			time.AfterFunc(100*time.Millisecond, unlock)
+			return exited, nil
+		}
+		listenAgent(t, a, path, app.AgentModeDefault)
+		return exited, nil
+	}})
+	defer caller.Close()
+	if _, err := caller.Call(context.Background(), "jarvis.run.list", nil); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 1 {
+		t.Fatalf("started %d hosts while the lock was held, want 1", refused)
 	}
 }
 
