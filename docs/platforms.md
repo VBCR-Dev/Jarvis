@@ -20,17 +20,36 @@ without UTM in a headless Xvfb + Openbox + D-Bus + AT-SPI + Mesa software
 rendering session via `go run ./cmd/dev qualify-linux` and the `qualify-linux`
 job in `.github/workflows/ci.yml`.
 
-A 40/40 Linux `amd64` campaign was reported for that harness against an unpinned
-companion Manvi branch whose `desktop-linux` adapter carries an XSync input guard.
-That adapter is not in the Manvi revision `upstream.lock.json` pins, so its numbers
-are not evidence for this source.
+Measured on 2026-12-31 on a shared four-core Linux `amd64` container, with debug
+builds of the pinned Manvi and DevCouncil and a clean Jarvis tree at `bdc6a6a`:
+
+- `balance`: 40/40 (20/20 per tenant), 39 first-attempt successes, one observation
+  retry, no input retries, no model requests. An earlier campaign the same day
+  passed 40/40 with 38 first-attempt successes.
+- `denial`, `overlay` and `missing-control`: 10/10 expected refusals each.
+- `duplicate-control`: 8/10, and 25/28 over the day's three campaigns. The other
+  three ended `outcome_unknown` instead of refusing two matching targets.
+- The independent saved-state check held in every run, the three failures included.
+
+The `duplicate-control` failures are a race in the pinned `desktop-linux` broker.
+Right after a press, its accessibility walk can meet a control the application has
+just removed; it reports `org.freedesktop.DBus.Error.UnknownObject`, and the run
+stops rather than guess. That is the safe direction but not the expected result, so
+the CI step that runs this scenario can fail for that reason until a Manvi revision
+that retries the read is pinned.
+
+These runs were unattended and without an external-input guard, which the pinned
+Linux adapter does not have. The reports are not retained in `evidence/`; the CI job
+uploads its own. Broker SHA-256 `6663d9f135aaf4311f7e59b8b045d2d549013c5e9864a888c9670dd1a50e9f50`,
+bank `d698bfa27b12ccf9ed2e6e5c9b6f3dd65edf3a675085c7128b7c388302e97182`, verifier
+`70af23eef9581047c2c991f44df9d62808f82ae1619bb5ca0e439ee92166d381`.
 
 The historical campaigns below remain bound to their original binary hashes.
 
 | Platform | Compilation | Native desktop execution | Qualification |
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
-| Linux X11 (`amd64` Xvfb harness and `arm64` guest) | ARM cross-check, real guest native/bank/verifier builds, and `amd64` workspace builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input, in Ubuntu/Xfce (`arm64`) and headless Xvfb/Openbox (`amd64`) | Retained `arm64` guest campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior. `amd64` Xvfb: see [Headless Linux X11](#headless-linux-x11-ci--local-qualification-dev-qualify-linux) |
+| Linux X11 (`amd64` Xvfb harness and `arm64` guest) | ARM cross-check, real guest native/bank/verifier builds, and `amd64` workspace builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input, in Ubuntu/Xfce (`arm64`) and headless Xvfb/Openbox (`amd64`) | Retained `arm64` guest campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior. `amd64` Xvfb: 40/40 balance; faults 38/40 expected, see [Current evidence](#current-evidence) |
 | Windows (x64 CI / ARM64 cross-check) | `windows-latest` CI leg configured (`dev test`, including `treefile`/`winpath`/`safefile`, and `dev build --engine=false` with `CGO_ENABLED=0`); Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Implemented, unqualified (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
@@ -94,7 +113,7 @@ go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario missing
 go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario duplicate-control --out /tmp/linux-ci-duplicate-control.json
 ```
 
-`dev qualify-linux` launches an isolated `Xvfb` display (`1440x900x24`), a session `dbus-daemon`, `openbox`, and `at-spi-bus-launcher --launch-immediately`, enables AT-SPI `IsEnabled` and `ScreenReaderEnabled`, sets `XDG_SESSION_TYPE=x11` and `LIBGL_ALWAYS_SOFTWARE=1`, runs `manvi-desktop probe`, and executes `go run ./cmd/qualify` with the real `jarvis-bank`, `manvi-desktop`, `dcverify`, and independent saved-state oracle. The `qualify-linux` job in `.github/workflows/ci.yml` runs this exact harness on `ubuntu-latest` and uploads the resulting JSON reports as build artifacts.
+`dev qualify-linux` launches an isolated `Xvfb` display (`1440x900x24`), a session `dbus-daemon`, `openbox`, and `at-spi-bus-launcher --launch-immediately`, enables AT-SPI `IsEnabled` and `ScreenReaderEnabled`, sets `XDG_SESSION_TYPE=x11` and `LIBGL_ALWAYS_SOFTWARE=1`, runs `manvi-desktop probe`, and builds and runs `cmd/qualify` with the real `jarvis-bank`, `manvi-desktop`, `dcverify`, and independent saved-state oracle. The `qualify-linux` job in `.github/workflows/ci.yml` runs this exact harness on `ubuntu-latest` and uploads the resulting JSON reports as build artifacts.
 
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
