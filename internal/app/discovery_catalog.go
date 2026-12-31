@@ -230,6 +230,10 @@ func reuseCatalogSteps(capability workflow.Capability, startAction int) (compile
 		if !ok {
 			return compiledDiscoveryPlan{}, fmt.Errorf("capability %q step %q has no target", capability.ID, step.ID)
 		}
+		// capability_publish freezes only selectors with a reviewed ladder.
+		if len(selector.Strategies) == 0 {
+			return compiledDiscoveryPlan{}, fmt.Errorf("capability %q finds %q without a locator ladder, so its steps cannot be published again; run it on its own with replay, or reuse its selectors", capability.ID, step.Target)
+		}
 		step.ID, step.Target, step.Next = prefix+step.ID, prefix+step.Target, ""
 		reused.Targets[step.Target] = selector.Clone()
 		reused.Steps = append(reused.Steps, step)

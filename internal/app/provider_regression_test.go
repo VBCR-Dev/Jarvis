@@ -18,7 +18,7 @@ func reusable(steps ...workflow.Step) workflow.Capability {
 	return workflow.Capability{
 		SchemaVersion: 1, Revision: "1", Application: BankApplication, Description: "Balance", Limits: workflow.DefaultLimits(),
 		ID:      "bank.balance",
-		Targets: map[string]workflow.Selector{"target_01": {Role: "button", Name: "Search"}},
+		Targets: map[string]workflow.Selector{"target_01": {Strategies: []workflow.Selector{{Role: "button", Name: "Search"}}, Rationale: "search button", Stability: "semantic"}},
 		Steps:   steps,
 	}
 }
@@ -49,10 +49,14 @@ func TestReuseCatalogStepsKeepsSourcesApart(t *testing.T) {
 	branch.Kind, branch.Otherwise = "branch", "end"
 	jump := press
 	jump.Next = "elsewhere"
+	// capability_publish could not freeze this one after it ran.
+	flat := reusable(press, done)
+	flat.Targets = map[string]workflow.Selector{"target_01": {Role: "button", Name: "Search"}}
 	for name, tc := range map[string]struct {
 		capability workflow.Capability
 		start      int
 	}{
+		"no ladder":        {flat, 0},
 		"branch":           {reusable(branch, done), 0},
 		"jump":             {reusable(jump, done), 0},
 		"early conclusion": {reusable(done, press), 0},
