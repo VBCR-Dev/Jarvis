@@ -156,8 +156,8 @@ func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs m
 	for _, m := range matches {
 		cap := m.Program.Capability()
 		// A capability that changes anything needs a person to name it, not a
-		// sentence that seems to.
-		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap) {
+		// sentence that seems to. One with tiers or host steps is for jarvis run.
+		if !catalogParametersMatchStrict(cap.Parameters, inputs) || !isReadOnlyCapability(cap) || !desktopOnly(cap) {
 			continue
 		}
 		if catalogTaskMatchesStrict(task, cap) {
@@ -207,6 +207,9 @@ func (a *App) findApprovedCapability(binding tenantBinding, id, revision string,
 // program is those steps under their new IDs, so the evidence of this run never
 // confuses them with steps discovered before.
 func reuseCatalogSteps(capability workflow.Capability, startAction int) (compiledDiscoveryPlan, error) {
+	if !desktopOnly(capability) {
+		return compiledDiscoveryPlan{}, fmt.Errorf("capability %q has execution tiers or steps outside the application, which a discovery does not run; run it on its own with replay", capability.ID)
+	}
 	steps := append([]workflow.Step(nil), capability.Steps...)
 	if n := len(steps); n > 0 && steps[n-1].Kind == "conclude" {
 		steps = steps[:n-1]
@@ -396,12 +399,7 @@ func isReadOnlyCapability(cap workflow.Capability) bool {
 	if len(cap.Steps) == 0 {
 		return false
 	}
-	for _, s := range cap.Steps {
-		if s.Kind != "conclude" && s.Effect != "read" {
-			return false
-		}
-	}
-	return true
+	return !mayChange(cap.Steps) && !slices.ContainsFunc(cap.Tiers, func(t workflow.ExecutionTier) bool { return mayChange(t.Steps) })
 }
 
 // concludesInSuccess reports whether a run of c can end in a declared success,

@@ -287,7 +287,7 @@ func TestIndependentPlannerAndDeciderResolution(t *testing.T) {
 	if ok, reason := a.deciderReady(AssistOptions{}); !ok {
 		t.Fatalf("deciderReady() = false (%s) for local decider, want true", reason)
 	}
-	router, err := a.buildAssistRouter(context.Background(), a.ModelProfile().Decider, nil)
+	router, err := a.buildAssistRouter(context.Background(), a.ModelProfile().Decider, AssistOptions{}, nil, nil)
 	if err != nil {
 		t.Fatalf("buildAssistRouter: %v", err)
 	}

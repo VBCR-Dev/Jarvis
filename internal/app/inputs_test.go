@@ -29,14 +29,29 @@ func TestInputsProfileIsTheVaniCatalog(t *testing.T) {
 	if binding.Profile.Kind != ProfileKindInputs || binding.Profile.WindowTitle != "" {
 		t.Fatalf("profile = %+v", binding.Profile)
 	}
-	want := []string{"given_name", "family_name", "email", "phone", "city", "country", "linkedin", "github", "website"}
+	want := []struct {
+		name string
+		typ  string
+	}{
+		{"given_name", "string"},
+		{"family_name", "string"},
+		{"email", "string"},
+		{"phone", "string"},
+		{"city", "string"},
+		{"country", "string"},
+		{"linkedin", "string"},
+		{"github", "string"},
+		{"website", "string"},
+		{"work_history", "array"},
+		{"resume_pdf", "file"},
+	}
 	if len(binding.Profile.Parameters) != len(want) {
 		t.Fatalf("parameters = %+v", binding.Profile.Parameters)
 	}
-	for i, name := range want {
+	for i, w := range want {
 		p := binding.Profile.Parameters[i]
-		if p.Name != name || p.Type != "string" || !p.Sensitive {
-			t.Fatalf("parameter %d = %+v", i, p)
+		if p.Name != w.name || p.Type != w.typ || !p.Sensitive {
+			t.Fatalf("parameter %d = %+v, want %+v", i, p, w)
 		}
 		if p.Name == "member_id" || p.Name == "subaccount_name" {
 			t.Fatalf("inputs catalog reuses %s", p.Name)
@@ -383,7 +398,7 @@ func TestInputsDeleteAndProfilesViaServe(t *testing.T) {
 	if len(discovered.Profiles) != 2 || discovered.Profiles[0].Application != "acme" || discovered.Profiles[1].Application != "vani" {
 		t.Fatalf("discovered profiles = %+v", discovered.Profiles)
 	}
-	if len(discovered.Profiles[1].Parameters) != 9 {
+	if len(discovered.Profiles[1].Parameters) != 11 {
 		t.Fatalf("vani parameters = %+v", discovered.Profiles[1].Parameters)
 	}
 

@@ -484,6 +484,32 @@ func runCodegen(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	return err
 }
 
+func runMemoryExportOverlay(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*memoryExportOverlayFlags)
+	absRoot, resolve, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	a, err := app.New(ctx, app.Config{Root: absRoot})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	_, raw, err := a.ExportHintsOverlay(opts.capability, opts.tenant)
+	if err != nil {
+		return err
+	}
+	if opts.out != "" {
+		outPath := resolve(opts.out)
+		if err := os.MkdirAll(filepath.Dir(outPath), 0700); err != nil {
+			return err
+		}
+		return os.WriteFile(outPath, raw, 0600)
+	}
+	_, err = stdout.Write(raw)
+	return err
+}
+
 func validateWatchFlags(w runWatchFlags, maxTimeout time.Duration) (app.AgentMode, error) {
 	mode, err := resolveAgentMode(w.yolo)
 	if err != nil {
@@ -543,6 +569,9 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		if err = a.RequireApprovedForUnattended(opts.capability); err != nil {
 			return err
 		}
+		if err = a.RequireValidHintsForUnattended(opts.capability, opts.tenant); err != nil {
+			return err
+		}
 	}
 	id, err := a.Start(app.StartRequest{
 		CapabilityPath: opts.capability,
@@ -557,7 +586,9 @@ func runReplay(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, st
 		AssistModel:    opts.assistModel,
 		AssistBaseURL:  opts.assistBaseURL,
 		Mode:           computer.SessionMode(opts.mode),
+		AssistFixture:  opts.assistFixture,
 		TimeoutMS:      durationToTimeoutMS(opts.timeout),
+		Tier:           opts.tier,
 	})
 	if err != nil {
 		return err
@@ -612,6 +643,9 @@ func runTask(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdo
 		Inputs:            inputs,
 		ContractPath:      opts.contract,
 		CapabilityID:      opts.capabilityID,
+		CapabilityPath:    opts.capability,
+		Tier:              opts.tier,
+		AllowDiscovery:    opts.allowDiscovery,
 		PID:               uint32(opts.pid),
 		Fault:             opts.fault,
 		Variant:           opts.variant,

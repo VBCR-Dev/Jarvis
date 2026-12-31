@@ -205,9 +205,11 @@ func (j *jobRegistry) activeCount() int {
 }
 
 func asyncHandler[P, R any](a *App, operation string, limit time.Duration, fn func(context.Context, P) (R, error)) serve.Handler {
-	return handler(func(_ context.Context, p P) (JobView, error) {
+	return handler(func(request context.Context, p P) (JobView, error) {
+		// The job outlives its request, but not who asked for it.
+		operator := a.requestOperator(request)
 		return a.jobs.start(a.ctx, operation, limit, func(ctx context.Context) (json.RawMessage, error) {
-			value, err := fn(ctx, p)
+			value, err := fn(withOperator(ctx, operator), p)
 			if err != nil {
 				return nil, err
 			}

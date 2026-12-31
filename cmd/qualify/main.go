@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,36 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
+
+// trialTimings records monotonic millisecond phase durations for one trial.
+// All fields are additive so schema v3 qualification parsers decode unchanged.
+type trialTimings struct {
+	StartupMillis                int64 `json:"startup_ms"`
+	WorkflowMillis               int64 `json:"workflow_ms"`
+	ObservationMillis            int64 `json:"observation_ms"`
+	ResolutionMillis             int64 `json:"resolution_ms"`
+	DispatchMillis               int64 `json:"dispatch_ms"`
+	DevCouncilVerificationMillis int64 `json:"devcouncil_verification_ms"`
+	OracleMillis                 int64 `json:"oracle_ms"`
+	VerificationMillis           int64 `json:"verification_ms"`
+	TeardownMillis               int64 `json:"teardown_ms"`
+}
+
+type latencyPercentiles struct {
+	P50Millis int64 `json:"p50_ms"`
+	P95Millis int64 `json:"p95_ms"`
+	P99Millis int64 `json:"p99_ms"`
+}
+
+type phasePercentiles struct {
+	Total        latencyPercentiles `json:"total"`
+	Startup      latencyPercentiles `json:"startup"`
+	Observation  latencyPercentiles `json:"observation"`
+	Resolution   latencyPercentiles `json:"resolution"`
+	Dispatch     latencyPercentiles `json:"dispatch"`
+	Verification latencyPercentiles `json:"verification"`
+	Teardown     latencyPercentiles `json:"teardown"`
+}
 
 type result struct {
 	RunID                    string         `json:"run_id"`
@@ -32,8 +63,11 @@ type result struct {
 	Verdict                  string         `json:"verdict"`
 	Outcome                  string         `json:"outcome"`
 	LatencyMillis            int64          `json:"latency_millis"`
+	Timings                  *trialTimings  `json:"timings,omitempty"`
 	ObservationRetries       int            `json:"observation_retries"`
 	InputRetries             int            `json:"input_retries"`
+	Recoveries               int            `json:"recoveries,omitempty"`
+	RungIndexes              []int          `json:"rung_indexes,omitempty"`
 	Error                    string         `json:"error,omitempty"`
 	EvidenceDir              string         `json:"evidence_dir"`
 	Oracle                   string         `json:"oracle"`
@@ -79,6 +113,11 @@ type report struct {
 	Interactive            bool                     `json:"interactive"`
 	ExpectedBehaviorPasses int                      `json:"expected_behavior_passes"`
 	CampaignPassed         bool                     `json:"campaign_passed"`
+	QualificationStatus    string                   `json:"qualification_status,omitempty"`
+	IncompleteReason       string                   `json:"incomplete_reason,omitempty"`
+	GeminiLive             *geminiLiveReport        `json:"gemini_live,omitempty"`
+	GeminiAssist           *geminiAssistReport      `json:"gemini_assist,omitempty"`
+	LatencyPercentiles     *phasePercentiles        `json:"latency_percentiles,omitempty"`
 	Provenance             provenance               `json:"provenance"`
 }
 
@@ -98,16 +137,20 @@ func run() (returnErr error) {
 	out := flag.String("out", "evidence/platform-stability.json", "new campaign report; existing path is refused")
 	boundaries := flag.Bool("check-boundaries", false, "check pure replay dependency boundary only")
 	compare := flag.String("compare", "", "comma-separated qualification report JSON paths to rank and filter via SelectAdmissibleFrontier")
-	scenario := flag.String("scenario", "balance", "balance, creation, denial, or injected fault")
+	scenario := flag.String("scenario", "balance", "balance, creation, denial, injected fault, gemini-live, or gemini-assist")
 	interactive := flag.Bool("interactive", false, "request exact human approval from an attached terminal; default denies every risky action")
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
 	oracleState := flag.String("oracle-state", "", "independent state file for the attached synthetic bank")
 	timeout := flag.Duration("run-timeout", 60*time.Second, "per-run timeout, 1s..5m, followed by at most8s cleanup")
 	idleWait := flag.Duration("idle-wait", -1, "required continuous desktop idle duration before starting trials (-1=auto: 3s on macOS non-interactive, 0=skip)")
 	idleTimeout := flag.Duration("idle-timeout", 15*time.Second, "maximum time to wait for an idle desktop during the pre-campaign check")
+	applyCatalog := flag.Bool("apply-catalog", false, "fail when the campaign's stability cannot be recorded on the registered capability; without it that is only reported")
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
+	}
+	if *applyCatalog && *scenario != "balance" && *scenario != "creation" {
+		return errors.New("--apply-catalog needs --scenario balance or creation: the others seed a fault or deny the change, which says nothing about the capability")
 	}
 	if *compare != "" {
 		return compareReports(*compare, os.Stdout)
@@ -128,6 +171,11 @@ func run() (returnErr error) {
 	}
 	if err := refuseAgentEnvironment(os.Getenv); err != nil {
 		return err
+	}
+	if isGeminiScenario(*scenario) {
+		if err := refuseExposedCredentials(os.Args, *root, os.Getenv); err != nil {
+			return err
+		}
 	}
 	if err := validateLinuxSession(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE")); err != nil {
 		return err
@@ -155,14 +203,25 @@ func run() (returnErr error) {
 	}
 	var human *terminalApprover
 	useBridge := false
+	if *interactive && *scenario == "gemini-live" {
+		return errors.New("gemini-live asks nobody for approval; run it without --interactive")
+	}
 	if *interactive && *scenario != "denial" {
 		human, err = newTerminalApprover(ctx, os.Stdin, os.Stderr)
 		if err != nil {
 			return err
 		}
-		if useBridge, err = human.chooseBridge(ctx); err != nil {
-			return err
+		// The gemini-assist run is answered at the terminal: it is one trial that
+		// drives its own recovery, so the bridge page has nothing to offer it.
+		if !isGeminiScenario(*scenario) {
+			if useBridge, err = human.chooseBridge(ctx); err != nil {
+				return err
+			}
 		}
+	}
+	if isGeminiScenario(*scenario) {
+		// One staged run against one tenant, not a stability matrix.
+		tenantNames, *count = tenantNames[:1], 1
 	}
 	provenance, err := bindCampaign(ctx, *root, *broker, *bank, *verifier, *scenario)
 	if err != nil {
@@ -198,7 +257,9 @@ func run() (returnErr error) {
 	// Recorded from the broker, never inferred from the platform: a report must
 	// not name a backend that did not say it was there.
 	backend, _ := brokerCapture(diag)
-	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), Backend: backend, StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
+	// Schema 4 only adds optional fields to schema 3: per-trial timings and
+	// latency_percentiles. A reader of 3 still reads it.
+	r := report{SchemaVersion: 4, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), Backend: backend, StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
 	if *pid != 0 {
 		r.Mode = "same_process"
 	}
@@ -206,6 +267,58 @@ func run() (returnErr error) {
 		return err
 	}
 	defer func() { summarize(&r); returnErr = errors.Join(returnErr, save(*out, r)) }()
+	if *scenario == "gemini-live" {
+		host := &appGeminiHost{app: a, verifier: *verifier}
+		liveRep := runGeminiLiveQualification(ctx, host, geminiLiveOptions{
+			Tenant:     tenantNames[0],
+			Timeout:    *timeout,
+			Provenance: r.Provenance,
+			Secrets:    activeGeminiSecrets(os.Getenv),
+		})
+		r.GeminiLive = &liveRep
+		summarize(&r)
+		if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !r.CampaignPassed {
+			if r.IncompleteReason != "" {
+				return fmt.Errorf("gemini-live qualification incomplete: %s", r.IncompleteReason)
+			}
+			return errors.New("gemini-live qualification failed; see preserved report")
+		}
+		return nil
+	}
+	if *scenario == "gemini-assist" {
+		host := &appGeminiHost{app: a, verifier: *verifier}
+		opts := geminiAssistOptions{
+			Tenant:     tenantNames[0],
+			Timeout:    *timeout,
+			Provenance: r.Provenance,
+			Secrets:    activeGeminiSecrets(os.Getenv),
+		}
+		if human != nil { // a nil *terminalApprover in the interface is not nil
+			opts.Approver = human
+		}
+		assistRep := runGeminiAssistQualification(ctx, host, opts)
+		r.GeminiAssist = &assistRep
+		summarize(&r)
+		if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !r.CampaignPassed {
+			if r.IncompleteReason != "" {
+				return fmt.Errorf("gemini-assist qualification incomplete: %s", r.IncompleteReason)
+			}
+			return errors.New("gemini-assist qualification failed; see preserved report")
+		}
+		return nil
+	}
 	haltReason := ""
 	for _, tenant := range tenantNames {
 		for index := 1; index <= *count; index++ {
@@ -237,6 +350,7 @@ func run() (returnErr error) {
 			var view app.RunView
 			if err != nil {
 				item.Error = err.Error()
+				item.Timings = &trialTimings{StartupMillis: time.Since(start).Milliseconds()}
 			} else {
 				runCtx, cancel := context.WithTimeout(ctx, *timeout)
 				var waitErr error
@@ -269,13 +383,16 @@ func run() (returnErr error) {
 					haltReason = "prior native run did not finish bounded cancellation"
 				}
 				item.ObservationRetries, item.InputRetries = app.RetryCounts(view.Records)
+				item.RungIndexes, item.Recoveries = app.RungCounts(view.Records)
 				item.FaultReached = faultReached(*scenario, view.Records, item.ApprovalDenied)
 				statePath := *oracleState
 				if statePath == "" {
 					statePath = filepath.Join(a.Root(), ".local", "bank", item.RunID, "state.json")
 				}
 				expected := expectation(*scenario, len(approvals.Granted) > 0 && !approvals.Denied)
+				oracleStart := time.Now()
 				oracleErr, taskOracleErr := scenarioOracles(statePath, tenant, *scenario, len(approvals.Granted) > 0 && !approvals.Denied)
+				oracleMS := time.Since(oracleStart).Milliseconds()
 				if oracleErr == nil {
 					item.Oracle = expected.description()
 					item.OracleVerified = true
@@ -287,6 +404,21 @@ func run() (returnErr error) {
 				}
 				item.Outcome = classify(view, item.Verdict, item.Error, taskOracleErr)
 				item.ExpectedBehaviorVerified = expectedBehavior(*scenario, view, &item, oracleErr, taskOracleErr)
+				t := &trialTimings{
+					OracleMillis:       oracleMS,
+					VerificationMillis: oracleMS,
+				}
+				if view.Timings != nil {
+					t.StartupMillis = view.Timings.StartupMillis
+					t.WorkflowMillis = view.Timings.WorkflowMillis
+					t.ObservationMillis = view.Timings.ObservationMillis
+					t.ResolutionMillis = view.Timings.ResolutionMillis
+					t.DispatchMillis = view.Timings.DispatchMillis
+					t.DevCouncilVerificationMillis = view.Timings.VerificationMillis
+					t.VerificationMillis = view.Timings.VerificationMillis + oracleMS
+					t.TeardownMillis = view.Timings.TeardownMillis
+				}
+				item.Timings = t
 			}
 			item.LatencyMillis = time.Since(start).Milliseconds()
 			r.Results = append(r.Results, item)
@@ -298,9 +430,10 @@ func run() (returnErr error) {
 		}
 	}
 	summarize(&r)
-	if err = applyStabilityToCatalog(a, *scenario, r); err != nil {
+	stabilityErr := applyStabilityToCatalog(a, *scenario, r)
+	if stabilityErr != nil && !*applyCatalog {
 		// The campaign stands on its own; the capability may not be registered.
-		fmt.Fprintln(os.Stderr, "stability not recorded in the catalog:", err)
+		fmt.Fprintln(os.Stderr, "stability not recorded in the catalog:", stabilityErr)
 	}
 	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		return err
@@ -310,6 +443,9 @@ func run() (returnErr error) {
 	}
 	if !r.CampaignPassed {
 		return errors.New("campaign contains failed or blocked trials; see preserved report")
+	}
+	if *applyCatalog && stabilityErr != nil {
+		return fmt.Errorf("--apply-catalog: %w", stabilityErr)
 	}
 	return nil
 }
@@ -355,7 +491,7 @@ func validateOptions(count int, tenants, scenario string, pid uint, oracleState 
 		seen[name] = true
 	}
 	switch scenario {
-	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "session-expired", "visual-click", "uncertain-delivery":
+	case "balance", "creation", "denial", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "session-expired", "visual-click", "uncertain-delivery", "gemini-live", "gemini-assist":
 	default:
 		return nil, errors.New("unknown scenario")
 	}
@@ -445,6 +581,24 @@ func faultReached(scenario string, records []computer.Record, denied bool) bool 
 	return false
 }
 func summarize(r *report) {
+	if r.Scenario == "gemini-live" && r.GeminiLive != nil {
+		r.QualificationStatus = r.GeminiLive.Status
+		r.IncompleteReason = r.GeminiLive.IncompleteReason
+		r.ModelRequests = r.GeminiLive.ModelRequests
+		r.CostNanoUSD = r.GeminiLive.CostNanoUSD
+		r.Qualified = r.GeminiLive.Qualified
+		r.CampaignPassed = r.GeminiLive.Qualified
+		return
+	}
+	if r.Scenario == "gemini-assist" && r.GeminiAssist != nil {
+		r.QualificationStatus = r.GeminiAssist.Status
+		r.IncompleteReason = r.GeminiAssist.IncompleteReason
+		r.ModelRequests = r.GeminiAssist.ModelRequests
+		r.CostNanoUSD = r.GeminiAssist.CostNanoUSD
+		r.Qualified = r.GeminiAssist.Qualified
+		r.CampaignPassed = r.GeminiAssist.Qualified
+		return
+	}
 	r.Passed = 0
 	r.Failed = 0
 	r.Blocked = 0
@@ -513,6 +667,60 @@ func summarize(r *report) {
 	r.Qualified = len(evidence.SelectAdmissibleFrontier([]evidence.DominanceTuple{candidate})) == 1
 	r.OneSided95LowerBound = lowerBound(r.Passed, len(r.Results))
 	r.CampaignPassed = valid && len(r.Results) == len(r.Tenants)*r.RequestedPerTenant && r.ExpectedBehaviorPasses == len(r.Results)
+	r.LatencyPercentiles = summarizeLatencyPercentiles(r.Results)
+}
+
+func summarizeLatencyPercentiles(results []result) *phasePercentiles {
+	var total, startup, observation, resolution, dispatch, verification, teardown []int64
+	for _, item := range results {
+		if !item.Attempted {
+			continue
+		}
+		total = append(total, item.LatencyMillis)
+		if item.Timings != nil {
+			startup = append(startup, item.Timings.StartupMillis)
+			observation = append(observation, item.Timings.ObservationMillis)
+			resolution = append(resolution, item.Timings.ResolutionMillis)
+			dispatch = append(dispatch, item.Timings.DispatchMillis)
+			verification = append(verification, item.Timings.VerificationMillis)
+			teardown = append(teardown, item.Timings.TeardownMillis)
+		}
+	}
+	if len(total) == 0 {
+		return nil
+	}
+	return &phasePercentiles{
+		Total:        computePercentiles(total),
+		Startup:      computePercentiles(startup),
+		Observation:  computePercentiles(observation),
+		Resolution:   computePercentiles(resolution),
+		Dispatch:     computePercentiles(dispatch),
+		Verification: computePercentiles(verification),
+		Teardown:     computePercentiles(teardown),
+	}
+}
+
+func computePercentiles(values []int64) latencyPercentiles {
+	if len(values) == 0 {
+		return latencyPercentiles{}
+	}
+	sorted := append([]int64(nil), values...)
+	slices.Sort(sorted)
+	rank := func(p int) int64 {
+		idx := int(math.Ceil(float64(p)/100.0*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return sorted[idx]
+	}
+	return latencyPercentiles{
+		P50Millis: rank(50),
+		P95Millis: rank(95),
+		P99Millis: rank(99),
+	}
 }
 func reserveReport(path string, r report) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -681,3 +889,7 @@ func refuseAgentEnvironment(getenv func(string) string) error {
 	}
 	return nil
 }
+
+// trialMetricsFromRecords extracts per-trial locator rung indexes and applied
+// recovery count so catalog.Store.ApplyQualifyReport computes MeanRungIndex and
+// RecoveriesPerRun.

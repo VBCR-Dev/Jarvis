@@ -437,7 +437,7 @@ func TestVaniDesktopAdapterBindsCatalogAndPreservesInputsRefusal(t *testing.T) {
 		t.Fatalf("App.profile(vani) = %v, want ErrDesktopRefusesInputs", err)
 	}
 
-	// VaniDesktopAdapter binds all 9 reviewed sensitive parameters from profiles/vani.json.
+	// VaniDesktopAdapter binds every reviewed sensitive parameters from profiles/vani.json.
 	binding, err := a.profile("vani-desktop")
 	if err != nil {
 		t.Fatalf("vani-desktop profile failed: %v", err)
@@ -445,8 +445,8 @@ func TestVaniDesktopAdapterBindsCatalogAndPreservesInputsRefusal(t *testing.T) {
 	if binding.PolicySHA256 != PolicySHA256(policyRaw) {
 		t.Fatalf("PolicySHA256 = %q, want %q", binding.PolicySHA256, PolicySHA256(policyRaw))
 	}
-	if len(binding.Profile.Parameters) != 9 {
-		t.Fatalf("bound %d parameters, want 9 from profiles/vani.json", len(binding.Profile.Parameters))
+	if len(binding.Profile.Parameters) != 11 {
+		t.Fatalf("bound %d parameters, want 11 from profiles/vani.json", len(binding.Profile.Parameters))
 	}
 	if _, err := sensitiveInputs(binding.Profile, map[string]workflow.Value{
 		"email": {Type: "string", Text: "ada@example.com"},

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -24,7 +25,11 @@ type Recorder struct {
 	program      *workflow.Program
 	pendingHuman []pendingHumanAction
 	seenRecovery map[string]bool
-	closed       bool
+	// recovery is an automatic recovery whose effect has not been captured yet,
+	// and heldRead the read step it interrupted, which reads the screen anew.
+	recovery string
+	heldRead string
+	closed   bool
 }
 
 type pendingHumanAction struct {
@@ -82,6 +87,58 @@ func NewRecorder(dir string, program *workflow.Program, contract []byte, session
 	}
 	return r, nil
 }
+
+// RecordHints seals the learned hints a run was given as an artifact, before the
+// run starts. The bundle has no field for them: the verifier refuses one it does
+// not know, and the artifact's digest is in the bundle.
+func (r *Recorder) RecordHints(hints *computer.RuntimeHints) error {
+	raw, err := json.MarshalIndent(hints, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := writeAtomic(filepath.Join(r.dir, "run-hints.json"), raw); err != nil {
+		return err
+	}
+	r.bundle.Artifacts = append(r.bundle.Artifacts, evidence.Artifact{ID: "run-hints", Path: "run-hints.json", SHA256: digest(raw), SizeBytes: uint64(len(raw))})
+	return nil
+}
+
+// recoveryReceipt settles an automatic recovery. Manvi makes one inside another
+// step, so a read step that is waiting for its capture already has its place in
+// the bundle; it is held back until the recovery has a capture of its own, since
+// every dispatched action needs one and a read is of the screen after it.
+func (r *Recorder) recoveryReceipt(record computer.Record) error {
+	i := r.actionIndex(record.ActionID)
+	if i < 0 {
+		return errors.New("recovery receipt has no durable action admission")
+	}
+	r.bundle.Actions[i].Disposition = dispositionOf(record.Receipt.Delivery)
+	if r.bundle.Actions[i].Disposition == "not_dispatched" {
+		return nil
+	}
+	r.recovery = record.ActionID
+	if i > 0 {
+		before := r.bundle.Actions[i-1]
+		observed := slices.ContainsFunc(r.bundle.Observations, func(o evidence.Observation) bool { return o.AfterActionID == before.ID })
+		if before.Disposition == "unknown" && !observed {
+			r.heldRead = before.ID
+			r.bundle.Actions = slices.Delete(r.bundle.Actions, i-1, i)
+		}
+	}
+	return nil
+}
+
+// resumeHeldRead puts the read a recovery interrupted after that recovery.
+func (r *Recorder) resumeHeldRead() {
+	if r.heldRead != "" {
+		r.appendAction(r.heldRead, "unknown")
+		r.heldRead = ""
+	}
+}
+
 func (r *Recorder) appendAction(id, disposition string) {
 	r.sequence++
 	r.bundle.Actions = append(r.bundle.Actions, evidence.Action{ID: id, Sequence: r.sequence, Disposition: disposition})
@@ -145,7 +202,9 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if record.Kind == "action_started" {
-		if r.actionIndex(record.ActionID) < 0 {
+		// Checking a script runs nothing, so it is no action. The dispatch that
+		// may follow has an ID of its own.
+		if r.actionIndex(record.ActionID) < 0 && record.Stage != "check_script" {
 			r.appendAction(record.ActionID, "unknown")
 		}
 		if record.RecoveryID != "" && !r.seenRecovery[record.RecoveryID] {
@@ -158,23 +217,40 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			})
 		}
 	}
+	if record.Kind == "receipt" && record.Stage == "runtime_recovery" && record.Receipt != nil {
+		if err := r.recoveryReceipt(record); err != nil {
+			return "", err
+		}
+	}
 	if record.Kind == "event" && record.Event != nil && record.Event.NextEpoch > record.Event.Epoch {
 		r.sequence++
 		r.bundle.EpochTransitions = append(r.bundle.EpochTransitions, evidence.EpochTransition{Sequence: r.sequence, FromEpoch: record.Event.Epoch, ToEpoch: record.Event.NextEpoch, Reason: record.Event.Kind})
 	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "receipt" {
-		disposition := "unknown"
-		switch record.Event.Delivery {
-		case "sent":
-			disposition = "succeeded"
-		case "not_sent", "dry_run":
-			disposition = "not_dispatched"
-		}
+		disposition := dispositionOf(record.Event.Delivery)
 		i := r.actionIndex(record.ActionID)
 		if i < 0 {
 			return "", errors.New("receipt has no durable action admission")
 		}
 		r.bundle.Actions[i].Disposition = disposition
+	}
+	if record.Kind == "event" && record.Event != nil {
+		disposition := ""
+		switch record.Event.Kind {
+		case "script_completed":
+			disposition = "succeeded"
+		case "script_denied":
+			disposition = "denied"
+		case "script_failed":
+			disposition = dispositionOf(record.Event.Delivery)
+		}
+		if disposition != "" {
+			i := r.actionIndex(record.ActionID)
+			if i < 0 {
+				return "", errors.New("script outcome has no durable action admission")
+			}
+			r.bundle.Actions[i].Disposition = disposition
+		}
 	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete && record.Event.Observation.Matches == 1 {
 		for _, step := range r.program.Capability().Steps {
@@ -191,7 +267,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			r.sideSequence++
 			r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
 				Target:        target,
-				StrategyIndex: uint64(record.Event.Observation.StrategyIndex),
+				StrategyIndex: uint64(compiledRung(record)),
 				Sequence:      r.sideSequence,
 			})
 		}
@@ -214,10 +290,10 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	}
 	if record.Kind == "observation" && record.Observation != nil {
 		r.sequence++
-		if record.StrategyIndex > 0 || (record.RecoveryID == "" && record.Stage != "" && record.Stage != "outcome_reconciliation") {
+		if compiledRung(record) > 0 || (record.RecoveryID == "" && record.Stage != "" && record.Stage != "outcome_reconciliation") {
 			// Ladder hits are authoritative on observed events; observation
 			// StrategyIndex still records drift when the runner resolves a fallback rung.
-			if record.StrategyIndex > 0 {
+			if rung := compiledRung(record); rung > 0 {
 				target := ""
 				if record.ActionID != "" {
 					target = stepIDFromAction(record.ActionID, r.bundle.RunID)
@@ -226,12 +302,20 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 					r.sideSequence++
 					r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
 						Target:        target,
-						StrategyIndex: uint64(record.StrategyIndex),
+						StrategyIndex: uint64(rung),
 						Sequence:      r.sideSequence,
 					})
 				}
 			}
 		}
+	}
+	isScript := (record.Kind == "script_decision" || record.Kind == "script_result") && record.Script != nil
+	refused := isScript && record.Kind == "script_decision" && record.Script.Decision == string(computer.SafetyDeny)
+	if refused && r.actionIndex(record.ActionID) < 0 {
+		r.appendAction(record.ActionID, "denied")
+	}
+	if isScript {
+		r.sequence++
 	}
 	stored, artifacts, err := r.desktopJournal.append(record, r.sequence)
 	if err != nil {
@@ -244,14 +328,88 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			framePrefix = artifacts[0].ID
 		}
 		o := *stored.Observation
+		if r.recovery != "" {
+			r.sequence++
+			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: r.recovery, Facts: factsFromObservation(o), ArtifactIDs: artifactIDs(artifacts)})
+			r.recovery = ""
+			r.resumeHeldRead()
+		}
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
-		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead {
+		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead || workflow.IsOffDesktopStepKind(record.StepKind) {
 			r.sequence++
 			facts := factsFromObservation(o)
-			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
+			if workflow.IsOffDesktopStepKind(record.StepKind) {
+				offDesktopMoneyFacts(facts, o)
+			}
+			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: artifactIDs(artifacts)})
 		}
 	}
+	// A decision that lets a script run is an artifact only: its action has not
+	// started yet, and an observation has to name one that has.
+	if isScript && (refused || record.Kind == "script_result") {
+		r.sequence++
+		facts := factsFromScript(*stored.Script)
+		r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{
+			Sequence:      r.sequence,
+			RunID:         r.bundle.RunID,
+			SessionID:     r.bundle.SessionID,
+			Epoch:         record.Epoch,
+			AfterActionID: record.ActionID,
+			Facts:         facts,
+			ArtifactIDs:   artifactIDs(artifacts),
+		})
+	}
 	return framePrefix, nil
+}
+
+// dispositionOf maps what a runner knows of a dispatch onto the bundle's word
+// for it. Anything it does not know is "unknown".
+func dispositionOf(delivery string) string {
+	switch delivery {
+	case "sent":
+		return "succeeded"
+	case "not_sent", "dry_run":
+		return "not_dispatched"
+	case "failed":
+		return "failed"
+	}
+	return "unknown"
+}
+
+func artifactIDs(artifacts []evidence.Artifact) []string {
+	ids := make([]string, 0, len(artifacts))
+	for _, a := range artifacts {
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+func factsFromScript(sc computer.ScriptRecord) map[string]json.RawMessage {
+	facts := map[string]json.RawMessage{}
+	put := func(k string, v any) {
+		if b, err := json.Marshal(v); err == nil {
+			facts[k] = b
+		}
+	}
+	if sc.Decision != "" {
+		put("script.decision", sc.Decision)
+	}
+	if sc.Kind != "" {
+		put("script.kind", sc.Kind)
+	}
+	if sc.ArgvSHA256 != "" {
+		put("script.argv_sha256", sc.ArgvSHA256)
+	}
+	if sc.Executed {
+		put("script.exit_code", sc.ExitCode)
+		if sc.StdoutSHA256 != "" {
+			put("script.stdout_sha256", sc.StdoutSHA256)
+		}
+		if sc.StderrSHA256 != "" {
+			put("script.stderr_sha256", sc.StderrSHA256)
+		}
+	}
+	return facts
 }
 func stepIDFromAction(actionID, runID string) string {
 	prefix := runID + ":"
@@ -267,6 +425,25 @@ func stepIDFromAction(actionID, runID string) string {
 	}
 	return actionID
 }
+
+// offDesktopMoneyFacts reads a balance a host step returned. Its name is the
+// step's output, and its text is the typed value: minor units and a currency,
+// which on a screen would mean something else.
+func offDesktopMoneyFacts(facts map[string]json.RawMessage, o computer.Observation) {
+	for _, n := range o.Nodes {
+		if !strings.EqualFold(n.Name, "balance") || n.Value == nil {
+			continue
+		}
+		minor, ok := strings.CutSuffix(*n.Value, " USD")
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseInt(minor, 10, 64); err == nil {
+			facts["balance_minor"], facts["currency"] = json.RawMessage(minor), json.RawMessage(`"USD"`)
+		}
+	}
+}
+
 func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	facts := map[string]json.RawMessage{}
 	counts := map[string]int{}
@@ -385,6 +562,7 @@ func (r *Recorder) RecordScriptExecution(actionID string, epoch uint64, delivery
 // flush for verification can be followed by a later finish. slices.Clone keeps
 // empty lists as [], which the verifier requires; null is a protocol error.
 func (r *Recorder) finalizeBundleLocked(result computer.RunResult, interventions []computer.InterventionRequest) evidence.Bundle {
+	r.resumeHeldRead()
 	bundle := r.bundle
 	bundle.Degraded = slices.Clone(r.bundle.Degraded)
 	bundle.Actions = slices.Clone(r.bundle.Actions)
@@ -496,15 +674,151 @@ type traceEvent struct {
 	Category  string `json:"cat"`
 	Phase     string `json:"ph"`
 	Timestamp int64  `json:"ts"`
+	Duration  int64  `json:"dur,omitempty"`
 	PID       int    `json:"pid"`
 	TID       int    `json:"tid"`
-	Scope     string `json:"s"`
+	Scope     string `json:"s,omitempty"`
 }
 
 func traceEvents(result computer.RunResult) []traceEvent {
-	out := make([]traceEvent, 0, len(result.Events))
+	return traceEventsWithOffset(result, 0)
+}
+
+func traceEventsWithRunTimings(result computer.RunResult, timings *RunTimings) []traceEvent {
+	if timings == nil {
+		return traceEvents(result)
+	}
+	out := make([]traceEvent, 0, len(result.Events)*4+4)
+	var cursor int64
+	appendHarness := func(name string, ms int64) {
+		if ms <= 0 {
+			return
+		}
+		dur := ms * 1000
+		out = append(out, traceEvent{
+			Name:      name,
+			Category:  "harness",
+			Phase:     "X",
+			Timestamp: cursor,
+			Duration:  dur,
+			PID:       1,
+			TID:       0,
+		})
+		cursor += dur
+	}
+	appendHarness("startup", timings.StartupMillis)
+	workflowOffset := cursor
+	appendHarness("workflow", timings.WorkflowMillis)
+	appendHarness("verification", timings.VerificationMillis)
+	appendHarness("teardown", timings.TeardownMillis)
+	out = append(out, traceEventsWithOffset(result, workflowOffset)...)
+	return out
+}
+
+func traceEventsWithOffset(result computer.RunResult, offsetUS int64) []traceEvent {
+	out := make([]traceEvent, 0, len(result.Events)*4)
 	for _, e := range result.Events {
-		out = append(out, traceEvent{Name: e.Kind, Category: "workflow", Phase: "i", Timestamp: e.ElapsedMillis * 1000, PID: 1, TID: 1, Scope: "t"})
+		endUS := offsetUS + e.ElapsedMillis*1000
+		out = append(out, traceEvent{
+			Name:      e.Kind,
+			Category:  "workflow",
+			Phase:     "i",
+			Timestamp: endUS,
+			PID:       1,
+			TID:       1,
+			Scope:     "t",
+		})
+		if e.Timings == nil {
+			continue
+		}
+		t := e.Timings
+		appendSpan := func(name, category string, tid int, startUS, durUS int64) {
+			if durUS <= 0 {
+				return
+			}
+			if startUS < 0 {
+				startUS = 0
+			}
+			out = append(out, traceEvent{
+				Name:      name,
+				Category:  category,
+				Phase:     "X",
+				Timestamp: startUS,
+				Duration:  durUS,
+				PID:       1,
+				TID:       tid,
+			})
+		}
+		switch e.Kind {
+		case "observed", "observe_failed":
+			var resolveUS, sanitizeUS, observeUS int64
+			if t.ResolveMillis != nil {
+				resolveUS = int64(*t.ResolveMillis) * 1000
+			}
+			if t.SanitizeFrameMillis != nil {
+				sanitizeUS = int64(*t.SanitizeFrameMillis) * 1000
+			}
+			if t.ObserveMillis != nil {
+				observeUS = int64(*t.ObserveMillis) * 1000
+			} else {
+				for _, sub := range []*uint64{t.WorkerSpawnMillis, t.TreeWalk1Millis, t.SettlePauseMillis, t.ScreenshotCaptureMillis, t.TreeWalk2Millis} {
+					if sub != nil {
+						observeUS += int64(*sub) * 1000
+					}
+				}
+			}
+			cursor := endUS - resolveUS - sanitizeUS - observeUS
+			if cursor < 0 {
+				cursor = 0
+			}
+			obsStart := cursor
+			appendSpan("observation", "phase", 1, obsStart, observeUS)
+			cursor += observeUS
+			appendSpan("sanitize_frame", "phase", 1, cursor, sanitizeUS)
+			cursor += sanitizeUS
+			appendSpan("resolution", "phase", 1, cursor, resolveUS)
+
+			subCursor := obsStart
+			for _, sub := range []struct {
+				name string
+				ms   *uint64
+			}{
+				{"worker_spawn", t.WorkerSpawnMillis},
+				{"tree_walk_1", t.TreeWalk1Millis},
+				{"settle_pause", t.SettlePauseMillis},
+				{"screenshot_capture", t.ScreenshotCaptureMillis},
+				{"tree_walk_2", t.TreeWalk2Millis},
+			} {
+				if sub.ms == nil || *sub.ms == 0 {
+					continue
+				}
+				dur := int64(*sub.ms) * 1000
+				appendSpan(sub.name, "native", 2, subCursor, dur)
+				subCursor += dur
+			}
+		case "receipt":
+			var spawnUS, dispatchUS int64
+			if t.WorkerSpawnMillis != nil {
+				spawnUS = int64(*t.WorkerSpawnMillis) * 1000
+			}
+			if t.DispatchMillis != nil {
+				dispatchUS = int64(*t.DispatchMillis) * 1000
+			}
+			totalUS := spawnUS + dispatchUS
+			startUS := endUS - totalUS
+			if startUS < 0 {
+				startUS = 0
+			}
+			appendSpan("dispatch", "phase", 1, startUS, totalUS)
+			subCursor := startUS
+			if spawnUS > 0 {
+				appendSpan("worker_spawn", "native", 2, subCursor, spawnUS)
+				subCursor += spawnUS
+			}
+			if dispatchUS > 0 {
+				appendSpan("native_dispatch", "native", 2, subCursor, dispatchUS)
+			}
+		}
 	}
 	return out
 }

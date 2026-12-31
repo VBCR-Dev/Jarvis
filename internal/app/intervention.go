@@ -112,13 +112,17 @@ func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
 		Effect:        "read",
 		Text:          act.Text,
 	}
-	return run.Send(ctx, computer.Control{
+	if err := run.Send(ctx, computer.Control{
 		Kind:          "human_act",
 		Epoch:         s.Epoch,
 		ActionID:      action.ActionID,
 		ObservationID: o.ID,
 		Action:        action,
-	})
+	}); err != nil {
+		return err
+	}
+	a.noteRecovery(e, "human", act.Kind, PolicySelector{Role: target.Role, Name: target.Name}, o)
+	return nil
 }
 
 type humanAct struct {

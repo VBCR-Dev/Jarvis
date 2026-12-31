@@ -29,12 +29,15 @@ func (v *VaniDesktopAdapter) Application() string {
 	return VaniDesktopApplication
 }
 
-func (v *VaniDesktopAdapter) NarrowBinding(a *App, binding tenantBinding) (tenantBinding, error) {
-	application := v.CatalogApplication
-	if application == "" {
-		application = InputsApplication
+func (v *VaniDesktopAdapter) catalog() string {
+	if v.CatalogApplication != "" {
+		return v.CatalogApplication
 	}
-	catalog, err := a.inputsProfile(application)
+	return InputsApplication
+}
+
+func (v *VaniDesktopAdapter) NarrowBinding(a *App, binding tenantBinding) (tenantBinding, error) {
+	catalog, err := a.inputsProfile(v.catalog())
 	if err != nil {
 		return tenantBinding{}, fmt.Errorf("vani desktop adapter failed to load reviewed parameter catalog: %w", err)
 	}

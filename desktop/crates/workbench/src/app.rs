@@ -3916,7 +3916,7 @@ impl Workbench {
                     ui.heading("Human control of this session");
                     ui.label("Each press sends one broker action, bound to this session and fresh observation.");
                     let readiness = &run.assistance_readiness;
-                    ui.label("Assisted recovery can only press one unique enabled Back or Dismiss button from a fresh paused capture in the current epoch.");
+                    ui.label("Assisted recovery can only press one unique enabled button that the policy reviews as read-only, such as Back or Dismiss, from a fresh paused capture in the current epoch.");
                     if !readiness.eligible_targets.is_empty() {
                         ui.label(format!(
                             "Eligible recovery targets: {}",
@@ -6225,6 +6225,11 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
                     "Ready",
                     BadgeTone::Ready,
                     "Go-Rust FFI runtime (gusset) passed self-test.".into(),
+                ),
+                "not_linked" if matches!(report.platform.as_str(), "darwin" | "linux") => (
+                    "Not Linked",
+                    BadgeTone::Error,
+                    "This build does not link the Go-Rust FFI runtime, so typed text is refused. Build with `go run ./cmd/dev build`.".into(),
                 ),
                 "not_linked" => (
                     "Not Linked",

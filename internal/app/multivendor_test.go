@@ -229,7 +229,10 @@ func TestAssistOptionsReplaceTheWholeDecider(t *testing.T) {
 		t.Fatalf("decider = %+v", got)
 	}
 	for name, opts := range map[string]AssistOptions{
-		"fixture":           {Provider: "fixture"},
+		"stream fixture":    {Provider: "stream-fixture"},
+		"missing fixture":   {Provider: "fixture", Fixture: "/nonexistent/transcript.json"},
+		"fixture with host": {Provider: "fixture", BaseURL: "https://llm.example.com"},
+		"fixture path only": {Fixture: "transcript.json"},
 		"remote plain http": {Provider: "openai-compatible:m", BaseURL: "http://llm.example.com/v1"},
 		"unknown":           {Provider: "nobody"},
 	} {
@@ -250,7 +253,7 @@ func TestAssistOptionsReplaceTheWholeDecider(t *testing.T) {
 
 func TestDoctorReportsEachProfileProvider(t *testing.T) {
 	base := Diagnostic{
-		Platform: "linux", Architecture: "amd64", Gusset: "not_linked",
+		Platform: "linux", Architecture: "amd64", Gusset: "ok",
 		Binaries: map[string]bool{"broker": true, "bank": true, "verifier": true},
 		Broker:   json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","state":"available"}}`),
 	}

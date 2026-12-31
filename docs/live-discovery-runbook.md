@@ -128,6 +128,9 @@ Stage 1 and Stage 2 load a desktop profile (`kind: ""` — `kind: "inputs"` prof
 
 Must prove: `verify` runs out-of-band without initializing the broker or bank, returning DevCouncil `dcverify evidence-check` verdict `passed` against independently supplied identities and enforces the `VerifyAgainstHeldOutLock` SHA-256 locks and verdict soundness (`--verifier-sha256` is required; `--policy-sha256` is optional). Missing prerequisites remain `incomplete`, never a silent pass.
 
+`go run ./cmd/qualify --scenario gemini-live` runs stages 2 to 5 as one campaign
+and records each stage in its report ([cmd/qualify](../cmd/qualify/README.md)).
+
 ## Stage 6 — Sanitize into `evidence/discovery/<RUN_ID>`
 
 ```sh

@@ -90,7 +90,7 @@ type opPolicy struct {
 	// inside the product root and outside its private .local state.
 	paths []string
 	// personal names the params only a person may set: they choose which host
-	// is sent the screen and the task. A fixture provider sends nothing, so an
+	// is sent the screen and the task, or keep something for later runs. A fixture provider sends nothing, so an
 	// agent may name one. Yolo mode may set them all; every host but a loopback
 	// one still needs a key bound to it.
 	personal []string
@@ -117,6 +117,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.catalog.promote":       {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.inputs.put":            {class: OpHumanOnly, yolo: true},
 	"jarvis.inputs.delete":         {class: OpHumanOnly, yolo: true},
+	"jarvis.inputs.insert-input":   {class: OpHumanOnly, yolo: true},
 	"jarvis.memory.quirk.put":      {class: OpHumanOnly, yolo: true},
 	"jarvis.memory.purge":          {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.memory.export-lessons": {class: OpHumanOnly, yolo: true, inline: true},
@@ -131,19 +132,19 @@ var agentOps = map[string]opPolicy{
 	// disclosure, not a skipped approval, and no run needs it: runs read
 	// inputs through --inputs. It stays refused in every mode.
 	"jarvis.inputs.get":        {class: OpHumanOnly},
-	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path"}, personal: []string{"assist_base_url", "assist_provider"}},
+	"jarvis.run.start":         {class: OpProcessScoped, paths: []string{"capability_path", "contract_path", "assist_fixture"}, personal: []string{"assist_base_url", "assist_provider"}},
 	"jarvis.run.list":          {class: OpProcessScoped},
 	"jarvis.run.get":           {class: OpProcessScoped},
 	"jarvis.run.control":       {class: OpProcessScoped},
 	"jarvis.intervention.list": {class: OpProcessScoped},
-	"jarvis.anchor.create":     {class: OpProcessScoped, async: true},
+	"jarvis.anchor.create":     {class: OpProcessScoped, async: true, personal: []string{"target"}},
 	"jarvis.frame.get":         {class: OpProcessScoped, async: true},
 	"jarvis.evidence.verify":   {class: OpProcessScoped, async: true},
 	"jarvis.job.get":           {class: OpProcessScoped},
 	"jarvis.job.cancel":        {class: OpProcessScoped},
 	"jarvis.discovery.start":   {class: OpProcessScoped, paths: []string{"fixture", "resume_session", "contract_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.discovery.get":     {class: OpProcessScoped},
-	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path"}, personal: []string{"base_url", "provider"}},
+	"jarvis.task.run":          {class: OpProcessScoped, paths: []string{"fixture", "contract_path", "capability_path"}, personal: []string{"base_url", "provider"}},
 	"jarvis.task.get":          {class: OpProcessScoped},
 	"jarvis.task.cancel":       {class: OpProcessScoped},
 	"jarvis.voice.start":       {class: OpHumanOnly, live: true},
@@ -276,7 +277,7 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	}
 	for key, value := range fields {
 		if mode != AgentModeYolo && !sendsNothing(value) && slices.ContainsFunc(p.personal, func(name string) bool { return strings.EqualFold(key, name) }) {
-			return refuse(ErrAgentRefused, "%s param %q chooses where the screen is sent, so only a person may set it: use the CLI flag or .local/model-profile.json", op, key)
+			return refuse(ErrAgentRefused, "%s param %q may be set only by a person", op, key)
 		}
 		for _, name := range p.paths {
 			// encoding/json matches field names case-insensitively, so "PATH"

@@ -178,7 +178,7 @@ var defaultDeniedSandboxSegments = []string{
 
 // PolicyDocument is the reviewed application allowlist. Profiles and overlays
 // may only narrow it — never widen windows, origins, targets, kinds, effects,
-// transports, or the unattended_change flag.
+// transports, script_policy entries, or the unattended_change flag.
 type PolicyDocument struct {
 	SchemaVersion      int               `json:"schema_version"`
 	Application        string            `json:"application"`
@@ -195,6 +195,7 @@ type PolicyDocument struct {
 	SensitiveTargets   []PolicySelector  `json:"sensitive_targets"`
 	UnattendedChange   bool              `json:"unattended_change"`
 	Sandbox            *SandboxPolicy    `json:"sandbox,omitempty"`
+	ScriptPolicy       *ScriptPolicy     `json:"script_policy,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -272,8 +273,19 @@ func validateStrictOrigin(raw string) error {
 }
 
 func (p PolicyDocument) validate() error {
-	if p.SchemaVersion != 1 || p.Application == "" {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.Application == "" {
 		return errors.New("policy identity is invalid")
+	}
+	if p.ScriptPolicy != nil {
+		if p.SchemaVersion != 2 {
+			return errors.New("script_policy requires schema_version 2")
+		}
+		if p.Sandbox != nil {
+			return errors.New("policy cannot declare both sandbox and script_policy: host-plane steps run outside the sandbox")
+		}
+		if err := p.ScriptPolicy.validate(); err != nil {
+			return fmt.Errorf("policy script_policy: %w", err)
+		}
 	}
 	if len(p.Windows) == 0 && len(p.WindowMatchers) == 0 && len(p.AllowedOrigins) == 0 {
 		return errors.New("policy requires at least one window title, window matcher, or allowed origin")

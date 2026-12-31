@@ -8,12 +8,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
 		"doctor", "discover", "budget", "compile", "replay", "run", "drift", "browser-check",
-		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
+		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen", "memory export-overlay",
 		"serve", "mcp", "gusset-check", "ops", "call", "logs", "voice",
 	}
 	if len(commandRegistry) != len(allCommands) {
@@ -42,28 +45,29 @@ func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 
 func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 	expectedFlags := map[string][]string{
-		"doctor":          {"root", "broker", "verifier", "bank", "provider", "require-gemini", "require-provider"},
-		"budget":          {"root"},
-		"discover":        {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "contract", "resume-session", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
-		"compile":         {"root", "capability", "register"},
-		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "mode", "assisted", "assist-provider", "assist-model", "assist-base-url", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
-		"run":             {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "threshold", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
-		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
-		"browser-check":   {"root", "application", "url", "chrome"},
-		"trace replay":    {"root", "capability", "inputs", "trace", "table"},
-		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root", "allow-unlocked"},
-		"catalog":         {"root"},
-		"catalog sign":    {"root", "capability", "key", "key-id", "ttl", "out"},
-		"catalog promote": {"root", "id", "revision", "approval-token", "approvers"},
-		"catalog history": {"root", "id"},
-		"codegen":         {"root", "capability", "out"},
-		"serve":           {"root", "broker", "verifier", "bank", "qualify-bridge", "listen", "idle-exit", "mcp-listen", "mcp-token-file"},
-		"mcp":             {"root", "broker", "verifier", "bank", "socket", "idle-exit", "yolo", "http", "token-file"},
-		"gusset-check":    nil,
-		"ops":             {"root", "timeout", "yolo"},
-		"call":            {"root", "timeout", "yolo", "params"},
-		"logs":            {"path", "tail", "json"},
-		"voice":           {"root", "mode", "live-endpoint", "live-model", "resume-handle", "stt-url", "stt-model", "stt-worker", "audio-in", "sample-rate", "timeout"},
+		"doctor":                {"root", "broker", "verifier", "bank", "provider", "require-gemini", "require-provider"},
+		"budget":                {"root"},
+		"discover":              {"root", "broker", "verifier", "bank", "inputs", "tenant", "pid", "task", "provider", "model", "base-url", "fixture", "contract", "resume-session", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"compile":               {"root", "capability", "register"},
+		"replay":                {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "mode", "assisted", "assist-provider", "assist-model", "assist-base-url", "assist-fixture", "unattended", "tier", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"run":                   {"root", "broker", "verifier", "bank", "tenant", "pid", "task", "inputs", "contract", "capability", "tier", "allow-discovery", "capability-id", "fault", "variant", "assisted", "unattended", "provider", "model", "base-url", "fixture", "approval-token", "threshold", "mode", "live", "guide", "events", "yolo", "timeout", "gate-timeout", "export"},
+		"drift":                 {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
+		"browser-check":         {"root", "application", "url", "chrome"},
+		"trace replay":          {"root", "capability", "inputs", "trace", "table"},
+		"verify":                {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root", "allow-unlocked"},
+		"catalog":               {"root"},
+		"catalog sign":          {"root", "capability", "key", "key-id", "ttl", "out"},
+		"catalog promote":       {"root", "id", "revision", "approval-token", "approvers"},
+		"catalog history":       {"root", "id"},
+		"codegen":               {"root", "capability", "out"},
+		"memory export-overlay": {"root", "capability", "tenant", "out"},
+		"serve":                 {"root", "broker", "verifier", "bank", "qualify-bridge", "listen", "idle-exit", "mcp-listen", "mcp-token-file"},
+		"mcp":                   {"root", "broker", "verifier", "bank", "socket", "idle-exit", "yolo", "http", "token-file"},
+		"gusset-check":          nil,
+		"ops":                   {"root", "timeout", "yolo"},
+		"call":                  {"root", "timeout", "yolo", "params"},
+		"logs":                  {"path", "tail", "json"},
+		"voice":                 {"root", "mode", "live-endpoint", "live-model", "resume-handle", "stt-url", "stt-model", "stt-worker", "audio-in", "sample-rate", "timeout"},
 	}
 
 	for _, spec := range commandRegistry {
@@ -238,5 +242,57 @@ func TestCallPreservesFlagOrderingAndHelpAfterOp(t *testing.T) {
 	err := runArgs([]string{"call", "jarvis.catalog.list", "--help"}, strings.NewReader(""), &stdout, &stderr)
 	if exitCode(err) != 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "-params") {
 		t.Fatalf("call OP --help: exit=%d err=%v stdout=%q stderr=%q", exitCode(err), err, stdout.String(), stderr.String())
+	}
+}
+
+func TestMemoryExportOverlayCommand(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := t.TempDir()
+	for _, rel := range []string{
+		"policies/jarvis-bank.json",
+		"profiles/north.json",
+		"examples/balance.json",
+	} {
+		src, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(tmpRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, src, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := app.NewHintStore(tmpRoot)
+	capRaw, err := os.ReadFile(filepath.Join(tmpRoot, "examples/balance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := workflow.Compile(capRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := prog.Capability()
+	key := app.HintKey{Application: c.Application, Tenant: "north", CapabilityID: c.ID, Revision: c.Revision, CapabilitySHA256: prog.Digest()}
+	if _, err := store.Record(key, prog, app.PolicyDocument{}, app.HintUpdate{Verified: true, Rungs: map[string]int{"search": 0}, NativePaths: map[string][]uint32{"search": {0, 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(tmpRoot, "exported-overlay.json")
+	var stdout, stderr bytes.Buffer
+	err = runArgs([]string{"memory", "export-overlay", "--root", tmpRoot, "--capability", "examples/balance.json", "--tenant", "north", "--out", outPath}, strings.NewReader(""), &stdout, &stderr)
+	if exitCode(err) != 0 {
+		t.Fatalf("memory export-overlay failed: exit=%d err=%v stderr=%s", exitCode(err), err, stderr.String())
+	}
+	exported, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workflow.CompileWithOverlay(capRaw, exported); err != nil {
+		t.Fatalf("CLI exported overlay failed CompileWithOverlay: %v", err)
 	}
 }

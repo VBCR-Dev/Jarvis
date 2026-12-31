@@ -29,6 +29,7 @@ const (
 	RouteDiscoveryFallback = "discovery_fallback"
 	RouteDiscoveryMiss     = "discovery_miss"
 	RouteBlockedApproval   = "blocked_approval"
+	RouteReplayNamed       = "replay_named" // the caller named the artifact
 )
 
 // TaskRunRequest is the unified execution request for `jarvis run` and
@@ -40,15 +41,22 @@ type TaskRunRequest struct {
 	Inputs       map[string]workflow.Value `json:"inputs,omitempty"`
 	ContractPath string                    `json:"contract_path,omitempty"`
 	CapabilityID string                    `json:"capability_id,omitempty"`
-	PID          uint32                    `json:"pid,omitempty"`
-	Fault        string                    `json:"fault,omitempty"`
-	Variant      string                    `json:"variant,omitempty"`
-	Assisted     bool                      `json:"assisted,omitempty"`
-	Unattended   bool                      `json:"unattended,omitempty"`
-	Provider     string                    `json:"provider,omitempty"`
-	Model        string                    `json:"model,omitempty"`
-	BaseURL      string                    `json:"base_url,omitempty"`
-	Fixture      string                    `json:"fixture,omitempty"`
+	// CapabilityPath runs this artifact and matches nothing. Task is then needed
+	// only for the discovery AllowDiscovery permits after a read-only artifact
+	// failed in every tier.
+	CapabilityPath string `json:"capability_path,omitempty"`
+	AllowDiscovery bool   `json:"allow_discovery,omitempty"`
+	// Tier pins one execution tier of the capability that runs.
+	Tier       string `json:"tier,omitempty"`
+	PID        uint32 `json:"pid,omitempty"`
+	Fault      string `json:"fault,omitempty"`
+	Variant    string `json:"variant,omitempty"`
+	Assisted   bool   `json:"assisted,omitempty"`
+	Unattended bool   `json:"unattended,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	Fixture    string `json:"fixture,omitempty"`
 	// ApprovalTokenPath lets a person at the command line promote the matched
 	// revision with a signed token, checked against the workspace's trusted
 	// approvers. It is not part of jarvis.task.run, and there is no way to name
@@ -70,12 +78,15 @@ type TaskRunRequest struct {
 // LLMCalls counts planner calls; the split decider's are in discovery.json.
 type TaskRunResult struct {
 	RunID        string  `json:"run_id,omitempty"`
+	Tier         string  `json:"tier,omitempty"`
 	Route        string  `json:"route"`
 	CapabilityID string  `json:"capability_id,omitempty"`
 	Revision     string  `json:"revision,omitempty"`
 	Similarity   float64 `json:"similarity,omitempty"`
 	FallbackFrom string  `json:"fallback_from,omitempty"`
-	LLMCalls     int     `json:"llm_calls"`
+	// FallbackReason says why an earlier tier or run was given up.
+	FallbackReason string `json:"fallback_reason,omitempty"`
+	LLMCalls       int    `json:"llm_calls"`
 	// Mode is the mode of the run RunID names. In dry_run and guide the task was
 	// not carried out.
 	Mode      computer.SessionMode `json:"mode,omitempty"`
@@ -103,8 +114,20 @@ type TaskMatch struct {
 type TaskRunWatcher func(ctx context.Context, runID string) error
 
 func (r TaskRunRequest) validate() error {
-	if strings.TrimSpace(r.Task) == "" || len(r.Task) > 8192 {
+	if len(r.Task) > 8192 || strings.TrimSpace(r.Task) == "" && (r.CapabilityPath == "" || r.AllowDiscovery) {
 		return errors.New("task must contain 1..8192 bytes")
+	}
+	if r.CapabilityPath != "" && r.CapabilityID != "" {
+		return errors.New("name a capability by capability_path or by capability_id, not both")
+	}
+	if r.CapabilityPath == "" && r.AllowDiscovery {
+		return errors.New("allow_discovery goes with capability_path; a task without one is discovered when nothing matches")
+	}
+	if r.AllowDiscovery && r.Unattended {
+		return errors.New("an unattended task is never discovered, so allow_discovery cannot go with unattended")
+	}
+	if r.Tier != "" && r.CapabilityPath == "" && r.CapabilityID == "" {
+		return errors.New("tier needs the capability it belongs to: name one with capability_path or capability_id")
 	}
 	if !(r.SemanticThreshold >= 0 && r.SemanticThreshold <= 1) { // NaN fails too
 		return errors.New("semantic_threshold must be within (0,1], or 0 for the default")
@@ -147,8 +170,10 @@ func (a *App) admitTask(req TaskRunRequest) (tenantBinding, error) {
 	if req.ApprovalTokenPath != "" && a.actsForAgent(req.operator) {
 		return tenantBinding{}, errors.New("an agent-operated task cannot use an approval token: a person promotes the capability")
 	}
-	if _, err := a.planner(req.discovery()); err != nil {
-		return tenantBinding{}, err
+	if req.CapabilityPath == "" || req.AllowDiscovery {
+		if _, err := a.planner(req.discovery()); err != nil {
+			return tenantBinding{}, err
+		}
 	}
 	return a.profile(req.Tenant)
 }
@@ -389,7 +414,13 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if err != nil {
 		return TaskRunResult{}, err
 	}
-	match, err := a.MatchTask(req, nil)
+	named := req.CapabilityPath != ""
+	var match *TaskMatch
+	if named {
+		match, err = a.namedCapability(req, binding)
+	} else {
+		match, err = a.MatchTask(req, nil)
+	}
 	if err != nil {
 		return TaskRunResult{}, err
 	}
@@ -409,6 +440,9 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if match.Stage == "exact" {
 		res.Route = RouteReplayExact
 	}
+	if named {
+		res.Route = RouteReplayNamed
+	}
 	if err := a.admitTaskMatch(req, match); err != nil {
 		res.Route = RouteBlockedApproval
 		return res, err
@@ -423,8 +457,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if err != nil {
 		return res, err
 	}
-	seeded := (req.Fault != "" && req.Fault != "none") || (req.Variant != "" && req.Variant != "none")
-	view, replayErr := a.executeReplayForRouter(ctx, prog, StartRequest{
+	start := StartRequest{
 		CapabilityPath: match.CapabilityPath,
 		ContractPath:   contractPath,
 		Tenant:         req.Tenant,
@@ -435,8 +468,11 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 		Assisted:       req.Assisted,
 		TimeoutMS:      req.TimeoutMS,
 		Mode:           req.Mode,
-	}, req.operator, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted, stopOnPause: req.Unattended && watch == nil})
-	res.RunID, res.Mode = view.RunID, view.Mode
+		Tier:           req.Tier,
+	}
+	seeded := seededRun(start)
+	view, replayErr := a.executeReplayForRouter(ctx, prog, start, req.operator, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted && (!named || req.AllowDiscovery), stopOnPause: req.Unattended && watch == nil})
+	res.RunID, res.Mode, res.Tier, res.FallbackReason = view.RunID, view.Mode, view.ExecutionTier, view.FallbackReason
 	res.Stability = a.storedStability(match.CapabilityID, match.Revision, match.CapabilitySHA)
 	succeeded := replayErr == nil && replaySucceeded(view)
 	failureReason := ""
@@ -452,7 +488,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 		return res, errors.Join(ctx.Err(), replayErr)
 	}
 	clean := a.buildTaskScrubber(binding.Profile, req.Inputs)
-	if view.RunID != "" {
+	if view.RunID != "" && !named {
 		// History only feeds later generalization; the run stands without it.
 		_ = a.taskMemory.AppendTrajectory(TrajectoryRecord{
 			RunID:             view.RunID,
@@ -471,7 +507,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if succeeded {
 		// The new phrasing is not learned: it would match the same way next time
 		// anyway, and learning it would let one loose match vouch for the next.
-		if !seeded {
+		if !seeded && !named {
 			_ = a.taskMemory.SetDrifted(match.Entry, false)
 		}
 		return res, nil
@@ -481,6 +517,21 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	}
 	if replayErr == nil {
 		replayErr = errors.New(failureReason)
+	}
+	if named {
+		// The caller chose this artifact, so only the caller's leave discovers it
+		// again. A run that did not end in a plain failure is for a person.
+		if !req.AllowDiscovery || seeded || !match.ReadOnly || !(replayDrifted(view) || view.State.Phase == workflow.Failed) {
+			return res, replayErr
+		}
+		return a.discoverTask(ctx, req, binding.Profile, watch, TaskRunResult{
+			Route:          RouteDiscoveryFallback,
+			CapabilityID:   match.CapabilityID,
+			Revision:       match.Revision,
+			FallbackFrom:   view.RunID,
+			FallbackReason: failureReason,
+			Stability:      res.Stability,
+		})
 	}
 	if !replayDrifted(view) {
 		return res, replayErr
@@ -507,11 +558,31 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	})
 }
 
+// namedCapability is the match for an artifact the caller named by path. The
+// same policy admits it, but nothing about it is indexed for later tasks.
+func (a *App) namedCapability(req TaskRunRequest, binding tenantBinding) (*TaskMatch, error) {
+	p, _, err := a.compileForBinding(req.CapabilityPath, binding, a.actsForAgent(req.operator))
+	if err != nil {
+		return nil, err
+	}
+	if err := p.ValidateInputs(req.Inputs); err != nil {
+		return nil, err
+	}
+	c := p.Capability()
+	return &TaskMatch{
+		CapabilityID:   c.ID,
+		Revision:       c.Revision,
+		CapabilityPath: req.CapabilityPath,
+		CapabilitySHA:  p.Digest(),
+		ReadOnly:       isReadOnlyCapability(c),
+	}, nil
+}
+
 // admitTaskMatch applies the approval gates to a matched capability before
 // anything runs.
 func (a *App) admitTaskMatch(req TaskRunRequest, match *TaskMatch) error {
 	if !match.ReadOnly {
-		if req.CapabilityID != match.CapabilityID {
+		if req.CapabilityPath == "" && req.CapabilityID != match.CapabilityID {
 			return fmt.Errorf("mutating capability %s revision %s contains change-effect steps and requires exact capability_id confirmation and human approval", match.CapabilityID, match.Revision)
 		}
 		if req.ApprovalTokenPath != "" {
@@ -524,6 +595,9 @@ func (a *App) admitTaskMatch(req TaskRunRequest, match *TaskMatch) error {
 		return nil
 	}
 	if err := a.RequireApprovedForUnattended(match.CapabilityPath); err != nil {
+		return fmt.Errorf("capability %s revision %s blocked for unattended execution: %w", match.CapabilityID, match.Revision, err)
+	}
+	if err := a.RequireValidHintsForUnattended(match.CapabilityPath, req.Tenant); err != nil {
 		return fmt.Errorf("capability %s revision %s blocked for unattended execution: %w", match.CapabilityID, match.Revision, err)
 	}
 	return nil

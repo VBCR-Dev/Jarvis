@@ -43,6 +43,9 @@ func TestMain(m *testing.M) {
 	bounds := computer.Bounds{X: 10, Y: 10, Width: 30, Height: 10}
 	window := computer.Window{PID: 1, ID: 2, Title: "Diagnostic bank", ProcessIdentity: "fixture", Bounds: computer.Bounds{Width: 100, Height: 80}, Foreground: true, Scale: 1}
 	nodes := []computer.Node{{ID: "member", Name: "Member ID", Role: "text_field", Value: &value, Bounds: &bounds}, {ID: "balance", Name: "Balance", Role: "text_field", Value: &balance, Bounds: &bounds}}
+	if os.Getenv("JARVIS_DIAGNOSTIC_EDITABLE") == "1" {
+		nodes = append(nodes, computer.Node{ID: "email", Name: "Email", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds})
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	encoder := json.NewEncoder(os.Stdout)
 	attachAttempts := 0
@@ -189,6 +192,21 @@ func TestMain(m *testing.M) {
 				continue
 			}
 			result = []byte(`{"epoch":2}`)
+		case "act":
+			var action computer.Action
+			if json.Unmarshal(r.Payload, &action) != nil {
+				os.Exit(2)
+			}
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_ACT_LOG"); path != "" {
+				if os.WriteFile(path, r.Payload, 0600) != nil {
+					os.Exit(4)
+				}
+			}
+			delivery := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY")
+			if delivery == "" {
+				delivery = "sent"
+			}
+			result, encodeErr = json.Marshal(computer.Receipt{ActionID: action.ActionID, Delivery: delivery})
 		default:
 			result = []byte(`{"epoch":2}`)
 		}

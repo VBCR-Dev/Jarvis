@@ -866,3 +866,65 @@ func TestTaskRouterRejectsPolicyViolatingCandidate(t *testing.T) {
 		t.Fatalf("expected policy-violating candidate to be rejected, got %+v", match)
 	}
 }
+
+// A named artifact runs without matching, leaves no trace for later tasks, and
+// is discovered again only when the caller allowed it and nothing was changed.
+func TestRunTaskNamedCapability(t *testing.T) {
+	balance, err := filepath.Abs(filepath.Join("..", "..", "examples", "balance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		phase workflow.Phase
+		allow bool
+		route string
+		found bool
+	}{
+		{"failed, allowed", workflow.Failed, true, RouteDiscoveryFallback, true},
+		{"failed, not allowed", workflow.Failed, false, RouteReplayNamed, false},
+		{"unknown, allowed", workflow.Unknown, true, RouteReplayNamed, false},
+		{"cancelled, allowed", workflow.Cancelled, true, RouteReplayNamed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, a := setupRouterWorkspace(t)
+			discovered := false
+			a.routerReplayHook = func(_ context.Context, req StartRequest) (RunView, error) {
+				if req.CapabilityPath != balance || req.Tier != "" {
+					t.Errorf("request = %+v", req)
+				}
+				return RunView{RunID: "r1", ExecutionTier: "ui", State: workflow.State{Phase: tc.phase}}, nil
+			}
+			a.routerDiscoveryHook = func(context.Context, DiscoveryRequest) (RunView, error) {
+				discovered = true
+				return RunView{RunID: "r2", State: workflow.State{Phase: workflow.Completed}}, nil
+			}
+			req := TaskRunRequest{Tenant: "north", CapabilityPath: balance, Inputs: balanceInputs(), AllowDiscovery: tc.allow}
+			if tc.allow {
+				req.Task, req.Provider = "look up the balance", DiscoveryProviderFixture
+			}
+			res, _ := a.RunTask(context.Background(), req)
+			if res.Route != tc.route || discovered != tc.found {
+				t.Fatalf("route = %s, discovered = %v, want %s, %v", res.Route, discovered, tc.route, tc.found)
+			}
+			entries, err := a.taskMemory.Entries()
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("a named artifact was indexed: %+v, %v", entries, err)
+			}
+		})
+	}
+	_, a := setupRouterWorkspace(t)
+	for name, req := range map[string]TaskRunRequest{
+		"two names":                   {CapabilityPath: balance, CapabilityID: "bank.balance"},
+		"discovery without a task":    {CapabilityPath: balance, AllowDiscovery: true},
+		"discovery without a path":    {Task: "x y", AllowDiscovery: true},
+		"unattended with discovery":   {CapabilityPath: balance, Task: "x y", AllowDiscovery: true, Unattended: true},
+		"a tier of nothing named":     {Task: "x y", Tier: "api"},
+		"a draft artifact, unwatched": {CapabilityPath: balance, Unattended: true},
+	} {
+		req.Tenant, req.Inputs = "north", balanceInputs()
+		if _, err := a.RunTask(context.Background(), req); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}

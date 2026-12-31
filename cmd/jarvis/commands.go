@@ -220,8 +220,10 @@ type replayFlags struct {
 	assistProvider string
 	assistModel    string
 	assistBaseURL  string
+	assistFixture  string
 	unattended     bool
 	mode           string
+	tier           string
 }
 
 type browserCheckFlags struct {
@@ -236,20 +238,23 @@ type taskRunFlags struct {
 	hostBinaryFlags
 	targetFlags
 	runWatchFlags
-	task          string
-	inputs        string
-	contract      string
-	capabilityID  string
-	fault         string
-	variant       string
-	assisted      bool
-	unattended    bool
-	provider      string
-	model         string
-	baseURL       string
-	fixture       string
-	approvalToken string
-	threshold     float64
+	task           string
+	inputs         string
+	contract       string
+	capabilityID   string
+	fault          string
+	variant        string
+	assisted       bool
+	unattended     bool
+	provider       string
+	model          string
+	baseURL        string
+	fixture        string
+	approvalToken  string
+	threshold      float64
+	capability     string
+	tier           string
+	allowDiscovery bool
 	modeFlags
 }
 
@@ -313,6 +318,13 @@ type catalogHistoryFlags struct {
 type codegenFlags struct {
 	rootFlags
 	capability string
+	out        string
+}
+
+type memoryExportOverlayFlags struct {
+	rootFlags
+	capability string
+	tenant     string
 	out        string
 }
 
@@ -462,10 +474,12 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
 			fs.StringVar(&o.mode, "mode", "drive", "execution mode (drive|dry_run|background|guide)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
-			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model (default: the decider in .local/model-profile.json, else gemini)")
+			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model, or fixture for a recorded transcript labelled not live (default: the decider in .local/model-profile.json, else gemini)")
 			fs.StringVar(&o.assistModel, "assist-model", "", "assisted recovery model")
 			fs.StringVar(&o.assistBaseURL, "assist-base-url", "", "assisted recovery endpoint, https or loopback http")
+			fs.StringVar(&o.assistFixture, "assist-fixture", "", "recorded tool transcript for --assist-provider fixture (default: the bundled one)")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
+			fs.StringVar(&o.tier, "tier", "", "run only this execution tier (default: the declared tiers, best first)")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
@@ -485,6 +499,9 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.task, "task", "", "task intent description to route and execute")
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract (known for the bundled bank scenarios; required for any other capability)")
+			fs.StringVar(&o.capability, "capability", "", "run this capability artifact instead of matching --task")
+			fs.StringVar(&o.tier, "tier", "", "with --capability or --capability-id: run only this execution tier (default: the declared tiers, best first)")
+			fs.BoolVar(&o.allowDiscovery, "allow-discovery", false, "with --capability and --task: discover the task if a read-only capability fails in every tier")
 			fs.StringVar(&o.capabilityID, "capability-id", "", "exact capability ID confirmation (required for mutating capabilities)")
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
@@ -652,6 +669,22 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runCodegen,
+	},
+	{
+		name:    "memory export-overlay",
+		tokens:  []string{"memory", "export-overlay"},
+		group:   groupWorkflow,
+		summary: "Export what verified runs learned as a tenant overlay to review",
+		usage:   "jarvis memory export-overlay --capability PATH --tenant TENANT [--out FILE]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &memoryExportOverlayFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
+			fs.StringVar(&o.tenant, "tenant", "north", "registered profile name from profiles/<tenant>.json")
+			fs.StringVar(&o.out, "out", "", "write validated overlay JSON to this file (default stdout)")
+			return o
+		},
+		run: runMemoryExportOverlay,
 	},
 	{
 		name:        "serve",

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -22,6 +23,10 @@ type DeciderRouterAnswer struct {
 	ShadowCostUSD float64              `json:"shadow_cost_usd,omitempty"`
 	Attempts      []DeciderSlotReading `json:"attempts,omitempty"`
 	PublicEvents  []session.Event      `json:"-"`
+	// Steps, ToolCalls and Usage total the primary chain's model turns.
+	Steps     int       `json:"-"`
+	ToolCalls int       `json:"-"`
+	Usage     llm.Usage `json:"-"`
 }
 
 // authLatch remembers the backends whose key a provider rejected, so Jarvis asks
@@ -145,6 +150,8 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		totalCost    float64
 		attempts     []DeciderSlotReading
 		publicEvents []session.Event
+		steps, calls int
+		usage        llm.Usage
 	)
 
 	for _, b := range r.backends {
@@ -162,6 +169,8 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		}
 		res, err := callDeciderBackend(ctx, b, q)
 		totalCost += cleanDeciderCost(res.CostUSD)
+		steps, calls = steps+res.Steps, calls+res.ToolCalls
+		addUsage(&usage, res.Usage)
 		if len(res.PublicEvents) > 0 {
 			publicEvents = append(publicEvents, res.PublicEvents...)
 		}
@@ -210,6 +219,9 @@ func (r *DeciderRouter) Route(ctx context.Context, q DeciderQuestion) (DeciderRo
 		CostUSD:      totalCost,
 		Attempts:     attempts,
 		PublicEvents: publicEvents,
+		Steps:        steps,
+		ToolCalls:    calls,
+		Usage:        usage,
 	}
 
 	if shadowCh != nil {

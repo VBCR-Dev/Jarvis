@@ -47,6 +47,11 @@ type Config struct {
 	// to DefaultModelProfile().
 	ModelProfile *ModelProfile
 }
+
+// maxRetainedRuns bounds the runs a host remembers. A new run evicts the
+// finished one nobody asked about for longest, never one still going.
+const maxRetainedRuns = 512
+
 type App struct {
 	jobs           jobRegistry
 	cfg            Config
@@ -70,6 +75,7 @@ type App struct {
 	defaultAdapter TargetAdapter
 	assistDecider  func() *DeciderRouter
 	taskMemory     *TaskMemoryStore
+	hints          *HintStore
 	distillWG      sync.WaitGroup
 	distillErrs    []error    // guarded by mu
 	stabilityMu    sync.Mutex // serializes read-fold-write of stability
@@ -83,6 +89,10 @@ type App struct {
 	voice                 voiceState
 	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
 	humanActs             atomic.Uint64
+	approvalGate          InsertApprovalGate
+	inputInjector         InputInjector
+	// uiReplayHook stands in for a tier that uses the application, in tests.
+	uiReplayHook func(*runEntry, *workflow.Program) error
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -98,10 +108,15 @@ type StartRequest struct {
 	AssistProvider string `json:"assist_provider,omitempty"`
 	AssistModel    string `json:"assist_model,omitempty"`
 	AssistBaseURL  string `json:"assist_base_url,omitempty"`
+	// AssistFixture is the recorded transcript for assist_provider fixture.
+	AssistFixture string `json:"assist_fixture,omitempty"`
 	// Mode says how the run may act: drive (the default), background, dry_run
-	// or guide. The last two send no input.
+	// or guide. The last two send no input and run no command, script or request.
 	Mode      computer.SessionMode `json:"mode,omitempty"`
 	TimeoutMS int64                `json:"timeout_ms,omitempty"`
+	// Tier runs only this execution tier of the capability. Empty tries them
+	// best first by what earlier runs recorded.
+	Tier string `json:"tier,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -133,6 +148,19 @@ type TimelineFacets struct {
 type RecordFrameLink struct {
 	BeforeObservationID string `json:"before_observation_id,omitempty"`
 	AfterObservationID  string `json:"after_observation_id,omitempty"`
+}
+
+// RunTimings records monotonic millisecond durations for each lifecycle phase
+// of a run. Every field is an exported value type so ownedCopy copies RunView
+// with no hidden references.
+type RunTimings struct {
+	StartupMillis      int64 `json:"startup_ms"`
+	WorkflowMillis     int64 `json:"workflow_ms"`
+	ObservationMillis  int64 `json:"observation_ms"`
+	ResolutionMillis   int64 `json:"resolution_ms"`
+	DispatchMillis     int64 `json:"dispatch_ms"`
+	VerificationMillis int64 `json:"verification_ms"`
+	TeardownMillis     int64 `json:"teardown_ms"`
 }
 
 type RunView struct {
@@ -170,6 +198,11 @@ type RunView struct {
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
 	DoneProof         *DoneProofVerdict          `json:"done_proof,omitempty"`
+	Timings           *RunTimings                `json:"timings,omitempty"`
+	// LatencyMillis runs from admission to the finish, over every tier tried.
+	LatencyMillis  int64  `json:"latency_millis,omitempty"`
+	ExecutionTier  string `json:"execution_tier,omitempty"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
 }
 
 type runRecordJSON struct {
@@ -346,6 +379,9 @@ type runEntry struct {
 	assistCancel      context.CancelFunc
 	frameIndex        map[string]string
 	frameIndexScanned bool
+	policy            *PolicyDocument // the reviewed policy of a replay
+	learning          runLearning
+	lastUsed          time.Time // guarded by App.mu
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -367,6 +403,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Verifier == "" {
 		cfg.Verifier = filepath.Join(root, "build", "dcverify"+suffix)
 	}
+	// The bank is optional: only launching one needs the binary, so an
+	// inputs-only host starts without it and doctor reports it missing.
 	if cfg.Bank == "" {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}
@@ -408,6 +446,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		credentials:    resolver,
 		modelProfile:   profile,
 		taskMemory:     newTaskMemoryStore(root),
+		hints:          NewHintStore(root),
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
@@ -588,6 +627,9 @@ type runAdmission struct {
 	programGeneration uint64
 	inputs            map[string]workflow.Value
 	mode              computer.SessionMode
+	// headless admits a run beside whichever owns the interactive desktop.
+	headless      bool
+	executionTier string
 }
 
 func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[string]workflow.Value, error) {
@@ -616,6 +658,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		Records:           []computer.Record{},
 		Operator:          op,
 		Mode:              spec.mode,
+		ExecutionTier:     spec.executionTier,
 	}
 	if spec.program != nil {
 		view.Capability = spec.program.Capability()
@@ -644,18 +687,21 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		cancel()
 		return nil, nil, nil, err
 	}
-	if a.active != "" {
+	if a.active != "" && !spec.headless {
 		owner := a.active
 		a.mu.Unlock()
 		cancel()
 		return nil, nil, nil, errors.New("interactive desktop already owned by run " + owner)
 	}
-	if len(a.runs) >= 512 {
+	if len(a.runs) >= maxRetainedRuns && !a.evictFinishedRun() {
 		a.mu.Unlock()
 		cancel()
-		return nil, nil, nil, errors.New("512-run session limit reached; restart host after exporting evidence")
+		return nil, nil, nil, fmt.Errorf("%d active runs in flight; wait for a run to finish before admitting another", maxRetainedRuns)
 	}
-	a.active = id
+	if !spec.headless {
+		a.active = id
+	}
+	entry.lastUsed = time.Now()
 	a.runs[id] = entry
 	a.mu.Unlock()
 	return ctx, entry, inputs, nil
@@ -673,6 +719,9 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 	e.mu.Lock()
 	if finalize != nil {
 		finalize(e)
+	}
+	if !e.startedAt.IsZero() {
+		e.view.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
 	}
 	e.view.Finished = true
 	e.mu.Unlock()
@@ -757,19 +806,28 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 		return "", errors.New("independent acceptance contract required")
 	}
 	assistOptions := AssistOptions{Provider: req.AssistProvider, Model: req.AssistModel, BaseURL: req.AssistBaseURL}
+	if req.AssistFixture != "" {
+		assistOptions.Fixture = a.resolve(req.AssistFixture)
+	}
 	if assistOptions != (AssistOptions{}) {
 		if !req.Assisted {
-			return "", errors.New("assist_provider, assist_model and assist_base_url require assisted")
+			return "", errors.New("assist_provider, assist_model, assist_base_url and assist_fixture require assisted")
 		}
 		if _, err := a.deciderFor(assistOptions); err != nil {
 			return "", err
 		}
 	}
+	plans, err := a.planTiers(p, req.Tenant, req.Tier, seededRun(req))
+	if err != nil {
+		return "", err
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
 		operator:          operator,
-		program:           p,
+		program:           plans[0].program,
+		headless:          !plans[0].program.HasUISteps(),
+		executionTier:     plans[0].name,
 		assisted:          req.Assisted,
 		assistOptions:     assistOptions,
 		programGeneration: 1,
@@ -784,103 +842,190 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 	entry.mu.Lock()
 	entry.application = binding.Profile.Application
 	entry.tenant = binding.Profile.Tenant
+	entry.policy = &binding.Policy
 	entry.mu.Unlock()
-	go a.execute(ctx, entry, p, binding, contract, req)
+	go a.execute(ctx, entry, plans, binding, contract, req)
 	return id, nil
 }
-func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
-	adapter := a.adapterFor(binding.Profile.Application)
-	var failure error
-	defer func() {
-		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
-		a.finishRun(e, func(e *runEntry) {
-			if timedOut {
-				e.view.TimedOut = true
-				failure = timeoutFailure(e.timeout, failure)
-			}
-			if failure != nil {
-				e.view.Error = failure.Error()
-			}
-		})
-	}()
-	var recorder *Recorder
-	// Runs once the session is closed, on every exit, so failed runs are
-	// remembered with the error they ended on.
-	defer func() {
-		if req.Mode.AllowsInput() {
-			a.rememberRun(ctx, e, binding, "replay", recorder, failure)
+
+// workflowPhaseTimings totals the native phase durations a run's events carry.
+func workflowPhaseTimings(events []workflow.Event) (observationMS, resolutionMS, dispatchMS int64) {
+	for _, ev := range events {
+		if ev.Timings == nil {
+			continue
 		}
-	}()
-	as, err := a.openAppSession(ctx, appSessionOptions{
-		RunID:           e.view.RunID,
-		Application:     binding.Profile.Application,
-		Tenant:          req.Tenant,
-		PID:             req.PID,
-		Mode:            req.Mode,
-		BankDirName:     e.view.RunID,
-		ExtraArgs:       adapter.LaunchArgs(req),
-		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		WindowMatcher:   binding.Profile.windowMatcher(),
-		Sandbox:         binding.Policy.CompileSandboxManifest(),
-		OnAdmission: func(admission computer.AttachmentReadiness) {
-			e.mu.Lock()
-			e.view.Admission = admission
-			e.mu.Unlock()
-		},
-		MismatchError: func(computer.Window) error {
-			return errors.New("attached window does not match the target profile")
-		},
-	})
-	if err != nil {
-		failure = err
-		return
+		t := ev.Timings
+		switch ev.Kind {
+		case "observed", "observe_failed":
+			if t.ObserveMillis != nil {
+				observationMS += int64(*t.ObserveMillis)
+			} else {
+				for _, sub := range []*uint64{t.WorkerSpawnMillis, t.TreeWalk1Millis, t.SettlePauseMillis, t.ScreenshotCaptureMillis, t.TreeWalk2Millis} {
+					if sub != nil {
+						observationMS += int64(*sub)
+					}
+				}
+			}
+			if t.SanitizeFrameMillis != nil {
+				observationMS += int64(*t.SanitizeFrameMillis)
+			}
+			if t.ResolveMillis != nil {
+				resolutionMS += int64(*t.ResolveMillis)
+			}
+		case "receipt":
+			if t.WorkerSpawnMillis != nil {
+				dispatchMS += int64(*t.WorkerSpawnMillis)
+			}
+			if t.DispatchMillis != nil {
+				dispatchMS += int64(*t.DispatchMillis)
+			}
+		}
 	}
-	defer as.close(&failure, func() computer.Session {
+	return observationMS, resolutionMS, dispatchMS
+}
+
+func (a *App) execute(ctx context.Context, e *runEntry, plans []tierPlan, binding tenantBinding, contract []byte, req StartRequest) {
+	var out tierOutput
+	failure := a.executeTiers(ctx, e, plans, binding, contract, req, &out)
+	acts := req.Mode.AllowsInput()
+	if acts && !seededRun(req) {
+		// A seeded fault says nothing about how the capability behaves, and
+		// neither does a run that sent no input.
 		e.mu.Lock()
-		s := e.session
-		if e.run != nil {
-			s.Epoch = e.run.Snapshot().Epoch
-		}
+		view := e.view
 		e.mu.Unlock()
-		return s
-	})
-	client, session := as.client, as.session
-	recorder, err = NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
-	if err != nil {
-		failure = err
-		return
+		if failure != nil {
+			view.Error = failure.Error()
+		}
+		a.recordReplayOutcome(plans[0].program, view)
 	}
+	if acts {
+		// Failed runs are remembered with the error they ended on.
+		a.rememberRun(ctx, e, binding, "replay", out.recorder, failure)
+	}
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
+	a.finishRun(e, func(e *runEntry) {
+		t := out.timings
+		e.view.Timings = &t
+		if timedOut {
+			e.view.TimedOut = true
+			failure = timeoutFailure(e.timeout, failure)
+		}
+		if failure != nil {
+			e.view.Error = failure.Error()
+		}
+	})
+}
+
+// executeTier runs p once, in the application or, when no step of it needs a
+// window, without one.
+func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest, out *tierOutput) (failure error) {
+	headless := !p.HasUISteps()
+	if !headless && a.uiReplayHook != nil {
+		return a.uiReplayHook(e, p)
+	}
+	timings := &out.timings
+	var lastResult *computer.RunResult
+	startupStart := time.Now()
+	startupRecorded := false
+	defer func() {
+		if !startupRecorded {
+			timings.StartupMillis = time.Since(startupStart).Milliseconds()
+		}
+	}()
+	if err := binding.Policy.gateExecScripts(ctx, p, req.Inputs, a.cfg.Root); err != nil {
+		return err
+	}
+	hintKey := hintKeyFor(p, binding.Profile.Tenant)
+	hints, err := a.runHints(e, hintKey, p, binding.Policy, headless, req)
+	if err != nil {
+		return err
+	}
+	// A nil desktop, not a nil client in it, is what makes a run headless.
+	var desktop computer.Desktop
+	var client *computer.Client
+	session := headlessSession(e.view.RunID, req.Mode)
+	if !headless {
+		as, err := a.openAppSession(ctx, appSessionOptions{
+			RunID:           e.view.RunID,
+			Application:     binding.Profile.Application,
+			Tenant:          req.Tenant,
+			PID:             req.PID,
+			Mode:            req.Mode,
+			BankDirName:     e.view.RunID,
+			ExtraArgs:       a.adapterFor(binding.Profile.Application).LaunchArgs(req),
+			ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+			WindowMatcher:   binding.Profile.windowMatcher(),
+			Sandbox:         binding.Policy.CompileSandboxManifest(),
+			OnAdmission: func(admission computer.AttachmentReadiness) {
+				e.mu.Lock()
+				e.view.Admission = admission
+				e.mu.Unlock()
+			},
+			MismatchError: func(computer.Window) error {
+				return errors.New("attached window does not match the target profile")
+			},
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			teardownStart := time.Now()
+			as.close(&failure, func() computer.Session {
+				e.mu.Lock()
+				s := e.session
+				if e.run != nil {
+					s.Epoch = e.run.Snapshot().Epoch
+				}
+				e.mu.Unlock()
+				return s
+			})
+			timings.TeardownMillis = time.Since(teardownStart).Milliseconds()
+			if lastResult != nil {
+				// The trace is a viewing aid outside the bundle; without this
+				// rewrite the recorder's copy, which lacks the harness spans, stays.
+				_ = writeJSON(filepath.Join(e.view.EvidenceDir, "perfetto.json"), traceEventsWithRunTimings(*lastResult, timings))
+			}
+		}()
+		client, session = as.client, as.session
+		desktop = client
+	}
+	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
+	if err != nil {
+		return err
+	}
+	out.recorder = recorder
 	// Before StartRun, so no control can reach an unmarked run.
 	if err = writeOperatorSidecar(e.view.EvidenceDir, a.runOperator(e)); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeModeSidecar(e.view.EvidenceDir, req.Mode); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "binding.json"), binding.BindingBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.json"), binding.PolicyBytes); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "policy.sha256"), []byte(binding.PolicySHA256+"\n")); err != nil {
 		recorder.file.Close()
-		failure = err
-		return
+		return err
 	}
 	if len(binding.OverlayBytes) > 0 {
 		if err = writeAtomic(filepath.Join(e.view.EvidenceDir, "overlay.json"), binding.OverlayBytes); err != nil {
 			recorder.file.Close()
-			failure = err
-			return
+			return err
+		}
+	}
+	if hints != nil {
+		if err = recorder.RecordHints(hints); err != nil {
+			recorder.file.Close()
+			return err
 		}
 	}
 	e.mu.Lock()
@@ -911,17 +1056,46 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted, Mode: req.Mode})
+	timings.StartupMillis = time.Since(startupStart).Milliseconds()
+	startupRecorded = true
+	workflowStart := time.Now()
+	learning := runLearning{started: workflowStart}
+	if hints != nil {
+		learning.waited = time.Duration(hints.StartupSettleMillis) * time.Millisecond
+	}
+	e.mu.Lock()
+	e.learning = learning
+	e.mu.Unlock()
+	run, err := computer.StartRun(ctx, computer.RunOptions{
+		Program:           p,
+		Inputs:            req.Inputs,
+		Desktop:           desktop,
+		Session:           session,
+		Privacy:           privacy,
+		ScriptRunner:      binding.Policy.newScriptRunner(),
+		OffDesktop:        binding.Policy.offDesktopPolicy(),
+		OnRecord:          onRecord,
+		Assisted:          req.Assisted,
+		Mode:              req.Mode,
+		Hints:             hints,
+		ReadOnlyAllowlist: binding.Policy.readOnlyAllowlist(),
+	})
 	if err != nil {
-		failure = err
+		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		recorder.file.Close()
-		return
+		return err
 	}
 	e.mu.Lock()
 	e.run = run
 	e.mu.Unlock()
 	result, runErr := run.Wait(context.Background())
-	if result.State.Phase == workflow.Unknown {
+	// The workflow phase includes reconciling an unknown outcome and writing the
+	// bundle, so it is taken when those are over.
+	timeWorkflow := func() {
+		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
+		timings.ObservationMillis, timings.ResolutionMillis, timings.DispatchMillis = workflowPhaseTimings(result.Events)
+	}
+	if result.State.Phase == workflow.Unknown && !headless {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
 		if err = reconcileUnknownOutcome(ctx, reconciliationRequest{
@@ -935,21 +1109,24 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			entry:    e,
 			failFast: true,
 		}); err != nil {
-			failure = err
+			timeWorkflow()
 			recorder.file.Close()
-			return
+			return err
 		}
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
-		failure = err
-		return
+		timeWorkflow()
+		return err
 	}
+	timeWorkflow()
+	lastResult = &result
 	e.mu.Lock()
 	e.view.State = result.State
 	e.view.Observation = run.Observation()
 	expected := e.expected
 	lock := e.lock
 	e.mu.Unlock()
+	verifyStart := time.Now()
 	report, err := evidence.VerifyAgainstHeldOutLock(ctx, expected, lock)
 	if err != nil {
 		failure = err
@@ -961,20 +1138,45 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.view.Report = &report
 		e.mu.Unlock()
 	}
+	timings.VerificationMillis = time.Since(verifyStart).Milliseconds()
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
-	if req.Mode.AllowsInput() && (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
-		// A seeded fault says nothing about how the capability behaves, and
-		// neither does a run that sent no input.
+	if !headless && !seededRun(req) && req.Mode.AllowsInput() {
 		e.mu.Lock()
 		view := e.view
-		e.mu.Unlock()
 		if failure != nil {
 			view.Error = failure.Error()
 		}
-		a.recordReplayOutcome(p, view)
+		learned := e.learning.update(replaySucceeded(view))
+		e.mu.Unlock()
+		if req.PID != 0 {
+			learned.SettleMillis = 0 // the window was open already
+		}
+		// Advisory: a store that cannot be written leaves the older hints.
+		_, _ = a.hints.Record(hintKey, p, binding.Policy, learned)
 	}
+	return failure
+}
+
+// runHints reads what earlier runs of p measured. A seeded fault or variant is
+// run as if there were none, and teaches nothing. A damaged store only costs an
+// attended run its hints; a run nobody attends is refused.
+func (a *App) runHints(e *runEntry, key HintKey, p *workflow.Program, policy PolicyDocument, headless bool, req StartRequest) (*computer.RuntimeHints, error) {
+	if headless || seededRun(req) {
+		return nil, nil
+	}
+	entry, digest, _, err := a.hints.Load(key)
+	if err != nil {
+		if a.actsForAgent(a.runOperator(e)) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if req.PID != 0 {
+		entry.Settle = SettleStats{} // the window was open already
+	}
+	return BuildHints(entry, digest, p, policy), nil
 }
 
 // An interrupted admission may have created a session whose identity never
@@ -996,6 +1198,7 @@ func (a *App) entry(id string) (*runEntry, error) {
 	if e == nil {
 		return nil, errors.New("unknown run")
 	}
+	e.lastUsed = time.Now()
 	return e, nil
 }
 
@@ -1235,6 +1438,9 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	}
 	v := e.view
 	v.Assisted = e.assisted
+	if !v.Finished && !e.startedAt.IsZero() {
+		v.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
+	}
 	if v.DiscoveryProgress != nil {
 		p := *v.DiscoveryProgress
 		if !v.Finished && !e.startedAt.IsZero() {
@@ -1249,6 +1455,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	program := e.program
 	assistanceRunning := e.assistanceRunning
 	assistanceUsed := e.assistanceUsed
+	policy := e.policy
 	e.mu.Unlock()
 
 	total := len(snap.records)
@@ -1268,7 +1475,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadinessFrom(v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
+	v.AssistanceReadiness = computeAssistanceReadinessFrom(policy, v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if program != nil {
 			v.PendingActionID = v.State.ActionID(program)
@@ -1760,7 +1967,8 @@ type Diagnostic struct {
 	Qualification           string                        `json:"qualification"`
 	// Gusset is the Go-Rust FFI runtime self-test status: "ok", "not_linked"
 	// (a cgo-off build), or the failure. Live policy decisions run in Go
-	// fnmatch; a not_linked runtime is a fact about the build, not a fault.
+	// fnmatch, but text input needs the engine: not_linked fails a Unix build,
+	// which can link it, and is only a warning on Windows, which cannot.
 	Gusset string            `json:"gusset"`
 	Ready  bool              `json:"ready"`
 	Checks []DiagnosticCheck `json:"checks"`

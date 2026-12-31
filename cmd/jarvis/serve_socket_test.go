@@ -172,3 +172,94 @@ func TestServeListenSocketAndMCPGatewayEndToEnd(t *testing.T) {
 		t.Fatal("runServe did not exit after cancel")
 	}
 }
+
+// An inputs-only host needs no jarvis-bank binary, and the agent gate holds for
+// every inputs operation on its socket.
+func TestServeListenInputsWithoutBankBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket peer credentials require unix")
+	}
+	origShutdown := shutdownGusset
+	shutdownGusset = func(time.Duration) error { return nil }
+	defer func() { shutdownGusset = origShutdown }()
+	for _, mode := range []app.AgentMode{app.AgentModeDefault, app.AgentModeYolo} {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Setenv("JARVIS_AGENT_MODE", string(mode))
+			root := t.TempDir()
+			for _, name := range []string{"profiles/vani.json", "policies/vani.json"} {
+				raw, err := os.ReadFile(filepath.Join("..", "..", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sockPath := shortSocketPath(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stdout, stderr lockedBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- runServe(ctx, &serveFlags{rootFlags: rootFlags{root: root}, listen: sockPath, idleExit: time.Minute}, nil, strings.NewReader(""), &stdout, &stderr)
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for !strings.Contains(stderr.String(), "listening on") {
+				if time.Now().After(deadline) {
+					t.Fatalf("no socket: %s", stderr.String())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			for path, want := range map[string]os.FileMode{filepath.Dir(sockPath): 0o700, sockPath: 0o600} {
+				info, err := os.Lstat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != want {
+					t.Fatalf("%s perm = %04o, want %04o", path, info.Mode().Perm(), want)
+				}
+			}
+			caller := mcpserver.NewSocketCaller(mcpserver.SocketConfig{Path: sockPath})
+			defer caller.Close()
+			put := json.RawMessage(`{"application":"vani","key":"email","value":{"type":"string","text":"sock@example.com"}}`)
+			_, putErr := caller.Call(ctx, "jarvis.inputs.put", put)
+			_, insertErr := caller.Call(ctx, "jarvis.inputs.insert-input", json.RawMessage(`{"application":"vani","key":"email","approved":true,"target":{"name":"Email","pid":1}}`))
+			_, getErr := caller.Call(ctx, "jarvis.inputs.get", json.RawMessage(`{"application":"vani","key":"email"}`))
+			if getErr == nil || getErr.Code != app.ErrAgentRefused {
+				t.Fatalf("get = %v, want %s", getErr, app.ErrAgentRefused)
+			}
+			want := `{"keys":["email"]}`
+			if mode == app.AgentModeYolo {
+				if putErr != nil {
+					t.Fatalf("put: %v", putErr)
+				}
+				// Admitted, then refused: the target names no reviewed profile.
+				if insertErr == nil || insertErr.Code == app.ErrAgentRefused {
+					t.Fatalf("insert-input = %v", insertErr)
+				}
+			} else {
+				want = `{"keys":[]}`
+				if putErr == nil || putErr.Code != app.ErrAgentRefused || insertErr == nil || insertErr.Code != app.ErrAgentRefused {
+					t.Fatalf("put = %v, insert-input = %v, want %s", putErr, insertErr, app.ErrAgentRefused)
+				}
+			}
+			listed, listErr := caller.Call(ctx, "jarvis.inputs.list-keys", json.RawMessage(`{"application":"vani"}`))
+			if listErr != nil || string(listed) != want {
+				t.Fatalf("list-keys = %s, %v, want %s", listed, listErr, want)
+			}
+			_ = caller.Close()
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("runServe did not exit after cancel")
+			}
+		})
+	}
+}
