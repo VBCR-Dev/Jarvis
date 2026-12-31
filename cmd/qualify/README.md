@@ -77,6 +77,24 @@ creation/fault campaign. The `denial` scenario always denies. Overlay, missing
 and duplicate controls are observed and then safely cancelled; this command does
 not automatically dismiss overlays or resolve ambiguous targets.
 
+## Live Gemini scenarios
+
+`gemini-live` and `gemini-assist` need a Gemini credential in the environment and
+spend from the campaign ledger. Each is one staged run against the first tenant,
+not a stability matrix, and is never `qualified` as one.
+
+```sh
+go run ./cmd/qualify --scenario gemini-live --tenants north --run-timeout 5m --out evidence/gemini-live.json
+go run ./cmd/qualify --scenario gemini-assist --interactive --tenants north --run-timeout 5m --out evidence/gemini-assist.json
+```
+
+`gemini-live` discovers, continues the discovery, replays the published
+capability and verifies the replay. It asks nobody for approval. `gemini-assist`
+seeds an overlay and checks that a live model chose the recovery. A stage that
+could not be tried, for example without a credential, makes the report
+incomplete, not failed. Neither scenario has been run against the live service
+from this checkout.
+
 ## Independent outcomes
 
 The saved-state oracle is private to this executable and unavailable to discovery
@@ -113,13 +131,23 @@ in this controlled setup do not establish independent production reliability.
 
 ## Reproducibility and checks
 
-Schema-3 reports include exact path, resolved path, size and SHA-256 bindings for
+Reports include exact path, resolved path, size and SHA-256 bindings for
 capability, acceptance contract, broker, bank, verifier and this executable.
 Bindings are checked before each trial; replacing an artifact stops later trials.
 Git revision and clean/dirty/unavailable source status are recorded when possible.
 A dirty source tree is allowed. Source revision is context; the executable hashes
 identify what was actually admitted. These hashes do not authenticate artifacts
 against a malicious writer racing the trusted local workspace.
+
+Schema 4 adds optional fields to schema 3, whose reports still load: per-trial
+phase `timings`, `rung_indexes` (which reviewed selector each target resolved on)
+and `recoveries`, and p50/p95/p99 `latency_percentiles`. A percentile is the nearest
+rank, so with 20 trials p95 and p99 are among the slowest one or two.
+
+A `balance` or `creation` campaign also updates the stability of the registered
+capability, which ranks it for `jarvis run`. When that cannot be stored, for
+example because the capability is not registered, the campaign only says so;
+`--apply-catalog` makes it an error.
 
 ```sh
 go test ./cmd/qualify

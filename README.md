@@ -96,7 +96,13 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 
 A desktop target is a `profiles/<tenant>.json` that names a reviewed `policies/<id>.json`. The profile may only narrow its policy: window matching is an exact `window_title` or a `window_matcher` (`title`, `title_prefix`, `process_name`), and every program is checked against the policy's targets, step kinds and effects. Jarvis launches only the synthetic bank; any other application is attached with `--pid`. Fault and variant switches exist only for the bank. No profile for another application ships.
 
-A policy may declare a `sandbox`. The pinned native broker does not support sandbox manifests, so Jarvis refuses to attach under such a policy rather than run without the sandbox. No script action is reachable from a workflow.
+A policy may declare a `sandbox`. The pinned native broker does not support sandbox manifests, so Jarvis refuses to attach under such a policy rather than run without the sandbox.
+
+### Host-plane steps and tiers
+
+A schema 2 capability may also run steps on the host instead of in a window: `http_request`, `exec_script`, `run_command`, `run_applescript` and `run_browser_script`. They are refused unless the policy (`schema_version: 2`) has a `script_policy` that names the programs, argument patterns, working directories, environment keys, HTTP hosts and script digests allowed. A profile or an overlay may only narrow it, and a policy may not have both a `script_policy` and a `sandbox`: host-plane steps run outside the broker's confinement. Every command also passes one gate, which refuses destructive commands whatever the policy lists. A change step stops for approval, and so does any command the gate does not recognise as read-only. No shipped policy has a `script_policy`.
+
+A schema 2 capability may declare several `tiers` that do the same task, such as an API call and the window. A replay tries them best first by what each did before for that tenant (`.local/task-memory/store.json`); a tier that failed goes last for a while, not for good. The next tier runs only if the failed one certainly changed nothing, and never after a person denied or cancelled. `replay --tier NAME` runs one tier only. The run view names the tier and why an earlier one was left, and each tier writes its own evidence bundle.
 
 ### Browser pages
 
@@ -104,11 +110,17 @@ A policy may declare a `sandbox`. The pinned native broker does not support sand
 
 Workflows do not drive browser pages. The code also has a client for an extension bridge and for WebDriver BiDi, but no released extension host exists and nothing in Jarvis starts either, so an interactive browser session is refused.
 
+### What a run learns
+
+Each replay leaves hints for later replays of the same program and tenant in `.local/run-hints/`: which reviewed selector resolved, how long a freshly opened window needed to settle, and which notice a person's or an assisted recovery's read-only press cleared. A run uses them only within the policy. They reorder or narrow reviewed selectors, wait at most 3 seconds, and may repeat a press on a button the policy lists as read-only while the same notice is showing. Selectors and recoveries are learned only from runs that passed verification, and no recovery from an agent-operated run. The hints a run was given are sealed in its bundle as `run-hints.json`. A seeded fault or variant neither uses nor leaves any.
+
+Each file carries a plain SHA-256 that finds damage, not a deliberate forgery. With a damaged file, a run a person attends goes on without hints; an unattended or agent-operated one is refused. Delete the directory to start afresh. `jarvis memory export-overlay --capability PATH --tenant NAME --out FILE` writes what was learned as a tenant overlay to review; nothing uses it until a profile names it.
+
 ## Consumers
 
 - **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`). A Manvi agent loads Jarvis at runtime as an MCP server: Manvi's `mcp.Manager` finds the plugin manifest in `plugins/jarvis/`, refuses it until the operator trusts the server's fingerprint (`mcp-trust.json` or `MANVI_MCP_TRUST`), then runs `jarvis mcp`. `TestPluginManifestIsWhatManviLoads` holds the manifest to Manvi's own loader; no test here runs a Manvi agent end to end, and Manvi's `scripts/check-consumers.sh` still only build-checks Jarvis. The pinned Manvi has no `serve --module`, so Jarvis cannot yet be mounted inside a `manvi serve` host.
 - **Other MCP clients.** `jarvis mcp` speaks MCP on stdio, or over HTTP and WebSocket on `127.0.0.1` behind a per-launch bearer token with `--http`. Every call passes the agent gate. See [docs/agent-cli.md](docs/agent-cli.md#mcp-server).
-- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`). `inputs.get` is served only on the stdio host plane: the agent socket and the MCP server refuse it in every mode.
+- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete`, `jarvis.inputs.insert-input` and `jarvis.inputs.get`. Values are typed (string, integer, boolean, money, object, array or file). `insert-input` puts a text, JSON or file value into a reviewed editable field of a window you attach by process ID, after an approval, and does not return it. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`). `inputs.get` is served only on the stdio host plane: the agent socket and the MCP server refuse it in every mode.
 
 ## System Architecture
 
@@ -349,6 +361,7 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 - **Changes:** a capability that changes an account runs only with `--capability-id`, and still stops for approval of the exact action.
 - **Verification:** each replay needs an acceptance contract. Jarvis knows the contracts of the bundled bank scenarios; for anything else pass `--contract`.
 - **Drift:** if a read-only replay cannot find one of its controls, it is stopped, the drift is counted against that revision, and the task is discovered again. The new draft revision is preferred from then on. Any other failure is returned and nothing is discovered.
+- **A capability you name:** `--capability PATH` runs that artifact and needs no `--task`. With `--task` and `--allow-discovery`, a read-only one that fails in every tier is discovered anew. `--tier NAME` runs one of its tiers only.
 - **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted, or that has no promotion record, is refused. A good replay record ranks a revision higher but does not replace that approval.
 
 Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. It is bounded: past 16 MiB the oldest traces go first. Processes that share a checkout take turns writing it.
@@ -414,7 +427,7 @@ Live runs also ask the profile's decider whether a planned read-only step is ris
 
 A task that is a single plain command, such as `press Search`, `fill Member ID with member_id` or `scroll down 4 in Member ID`, runs without a model when the policy allows its target, exactly one matching control is enabled and no `--contract` was given. It is recorded with provider `fast-path` and `"live":false`. Anything else goes to the planner. An unchanged screenshot is not sent to the model again; the accessibility tree always is. The host can use pushed accessibility updates to shorten its waits, but the pinned native client does not push any, so today it uses the capture that ends each step or plan.
 
-Enable `--assisted` or the workbench checkbox for one explicitly requested safe recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. When exactly one of them is available it is pressed without a model call and without a Gemini credential; with both, the decider chooses. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
+Enable `--assisted` or the workbench checkbox for one explicitly requested safe recovery while paused. The choices are the unique enabled buttons that the policy lists as read-only. When exactly one Back or Dismiss button is among them it is pressed without a model call and without a Gemini credential; otherwise the decider chooses. `--assist-provider fixture` (optionally `--assist-fixture PATH`) rehearses that choice from a recorded transcript, labelled `not live`. The run's `assistance.json` records what was offered, asked and answered, and the cost. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
 
 ## Evidence and offline replay
 

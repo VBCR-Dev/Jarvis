@@ -176,9 +176,9 @@ terminal-only rule for `approve`, `act` and the rest.
 ### One-shot calls
 
 `jarvis call --yolo` also admits `jarvis.catalog.promote`, `jarvis.inputs.put`,
-`jarvis.inputs.delete`, `jarvis.memory.quirk.put`, `jarvis.memory.purge` and
-`jarvis.memory.export-lessons`. The two `put` operations and `inputs.delete` take
-params only from `@FILE` or `-`.
+`jarvis.inputs.delete`, `jarvis.inputs.insert-input`, `jarvis.memory.quirk.put`,
+`jarvis.memory.purge` and `jarvis.memory.export-lessons`. The two `put` operations,
+`inputs.delete` and `inputs.insert-input` take params only from `@FILE` or `-`.
 
 These stay refused even in yolo:
 
@@ -213,7 +213,8 @@ the run to the agent:
   revision whose latest promotion an agent made, whoever starts the replay. The
   catalog status alone says only "approved"; a person promoting the same
   revision again is what admits it. An approved revision with no promotion
-  record is refused too, because nothing says who approved it.
+  record is refused too, because nothing says who approved it. Damaged run hints
+  (README, "What a run learns") also refuse an unattended or agent-operated run.
 - **`cmd/qualify`** refuses to start when `JARVIS_AGENT_MODE` is set, and its
   interactive approver requires a terminal. It builds its own App with no
   operator, so the per-run refusal of an operator-marked run is defence in depth
@@ -259,7 +260,9 @@ underscores (`jarvis_run_list`), for clients that allow no dots.
   `assist_provider` and `assist_base_url` (`jarvis.run.start`), are refused
   outside yolo mode, because they choose which host is sent the screen. Only the
   fixture providers, which send nothing, may be named. A person sets the others
-  with the CLI flags or `.local/model-profile.json`.
+  with the CLI flags or `.local/model-profile.json`. `target` of
+  `jarvis.anchor.create` is refused too, in yolo mode as well: only a person keeps an
+  anchor for later runs.
 - A refused or failed operation is a tool result with `isError: true` and
   `{"op","code","message"}`. A JSON-RPC error means the message was malformed.
 - Background operations are polled to their result. `jarvis.frame.get` returns

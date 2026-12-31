@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Observations name a tagged `surface` instead of `window`, nodes a `handle` instead of `native_path`, and the screenshot may be absent, in evidence files, `jarvis.frame.get` and run views. Evidence recorded in the old shape can still be opened by Jarvis and the workbench.
 - `jarvis.memory.purge` also rebuilds the full-text index and empties the write-ahead log; `scrubbed: false` says another process was using the database and the log may still hold deleted text.
 - The qualification bridge takes a `human_act` only by `target_id`; it no longer accepts an act spec.
+- `jarvis doctor` fails on Linux and macOS when the host does not link the Go-Rust FFI runtime (a `CGO_ENABLED=0` build); before, it only warned. Windows still only warns.
+- Assisted recovery offers every unique enabled button the policy lists as read-only, not only Back and Dismiss. Only a lone Back or Dismiss is pressed without asking the decider.
+- Locator hits in `bundle.json` and `rung_indexes` in campaign reports name the reviewed selector, also when run hints tried it first.
+- A policy with `schema_version: 2` may allow host-plane steps with `script_policy`, but not together with `sandbox`.
 - A finished run is written to desktop memory in the background, so `jarvis.memory.runs` can show it a moment after the run ends.
 
 ### Added
@@ -29,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
 - `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.
 - Local desktop memory (`jarvis.memory.*`), profiles and policies for applications beyond the bank, and `jarvis browser-check`.
+- Host-plane steps (`http_request`, `exec_script`, `run_command`, `run_applescript`, `run_browser_script`) under a policy's `script_policy` and one command gate. No shipped policy allows any.
+- Execution tiers of schema 2 capabilities: `replay --tier`, and `run --capability`, `--tier` and `--allow-discovery`, with fallback only when the failed tier certainly changed nothing.
+- Run hints (`.local/run-hints`): learned selector order, settle time and read-only recoveries for later replays of the same program and tenant, sealed in each run's evidence as `run-hints.json`. `jarvis memory export-overlay` writes them as an overlay to review.
+- `jarvis.anchor.create` takes a `target` to keep the anchor for later runs; only a person may set it.
+- `jarvis.inputs.insert-input` types a stored value into a reviewed editable field. Stored inputs may be strings, integers, booleans, money, objects, arrays or files, and the bank binary is optional for `jarvis serve`.
+- `replay --assist-provider fixture` and `--assist-fixture`: offline rehearsal of assisted recovery. `assistance.json` records the choice, its cost and whether it was live.
+- `cmd/qualify`: scenarios `gemini-live` and `gemini-assist`, report schema 4 with phase timings and latency percentiles, and `--apply-catalog`.
 - Agents may not set `provider`, `base_url`, `assist_provider` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
 - `jarvis-safety` crate and `desktop/gusset-umbrella`: one archive holding DevCouncil's engine and the `jarvis.safety` opcode, built from a checked-in lockfile that `dev audit` covers.
 - Qualification operator bridge (`internal/qualifybridge`): a loopback page behind a bearer token for takeover, human acts, handback and digest-bound approval, used by `cmd/qualify --interactive` and `jarvis serve --qualify-bridge` (terminal only). New scenarios `session-expired`, `visual-click` and `uncertain-delivery`, and `--compare` for finished reports.
