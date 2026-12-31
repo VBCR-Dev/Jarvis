@@ -2,9 +2,11 @@ package app
 
 import (
 	"fmt"
-	"strconv"
+	"runtime"
 	"strings"
+	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -29,311 +31,249 @@ type instantMatch struct {
 	Role     string
 }
 
-// matchInstantCommand parses high-frequency single-step ad-hoc UI commands
-// (modeled on Freefall instant.py) and validates every candidate action against
-// PolicyDocument and the current sanitized observation. Its effect is derived
-// like any other step's, so a control that is not reviewed as read-only never
-// takes the fast path. Any ambiguity, complex phrasing, or policy refusal
-// declines cleanly and the task goes to the planner.
+// matchInstantCommand reads a command of the instant grammar and checks it
+// against PolicyDocument and the current sanitized observation. Its effect is
+// derived like any other step's, so a control that is not reviewed as read-only
+// never takes the fast path. A key chord does, as a change that waits for a
+// person, because the planner has no step for one. Any ambiguity, complex
+// phrasing, or policy refusal declines and the task goes to the planner.
 func matchInstantCommand(task string, obs *computer.Observation, profile Profile, policy PolicyDocument, inputs map[string]workflow.Value) (instantMatch, fastPathAuditEvent, bool) {
 	trimmed := strings.TrimSpace(task)
 	audit := fastPathAuditEvent{Command: trimmed}
-	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r;") {
-		audit.DeclineReason = "multi_line_or_empty"
+	decline := func(reason string) (instantMatch, fastPathAuditEvent, bool) {
+		audit.DeclineReason = reason
 		return instantMatch{}, audit, false
 	}
-	lower := strings.ToLower(trimmed)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r;") {
+		return decline("multi_line_or_empty")
+	}
 	// Multi-step instructions must escalate to the full planner.
+	lower := strings.ToLower(trimmed)
 	for _, sep := range []string{" then ", " and then ", ", then "} {
 		if strings.Contains(lower, sep) {
-			audit.DeclineReason = "multi_step_command"
-			return instantMatch{}, audit, false
+			return decline("multi_step_command")
 		}
 	}
 
-	cand, ok := parseInstantGrammar(trimmed, obs, policy)
+	cand, reason, ok := parseInstantGrammar(trimmed, obs, policy)
 	if !ok {
-		audit.DeclineReason = "grammar_no_match"
-		return instantMatch{}, audit, false
+		return decline(reason)
 	}
-	if cand.StepArgs.Kind == "scroll" && cand.Target == "" {
-		audit.Matched = true
-		audit.Kind = cand.StepArgs.Kind
-		audit.DeclineReason = "scroll_requires_target"
-		return instantMatch{}, audit, false
-	}
-	cand.Effect = interactionEffect(workflow.Selector{Strategies: cand.StepArgs.Strategies}, profile, policy)
+	kind := cand.StepArgs.Kind
 	audit.Matched = true
-	audit.Kind = cand.StepArgs.Kind
+	audit.Kind = kind
+	if cand.Target == "" {
+		return decline(kind + "_requires_target")
+	}
+	cand.Effect = stepEffect(kind, workflow.Selector{Strategies: cand.StepArgs.Strategies}, profile, policy)
 	audit.Target = cand.Target
 	audit.Effect = cand.Effect
 
 	// Enforce PolicyDocument invariants: never widen windows, targets, kinds,
 	// effects, or unattended_change.
 	if obs != nil && obs.Surface.Title != "" && !policy.AllowsWindow(obs.Surface.Title) {
-		audit.DeclineReason = "policy_window_denied"
-		return instantMatch{}, audit, false
+		return decline("policy_window_denied")
 	}
-	if !policy.AllowsStepKind(cand.StepArgs.Kind) {
-		audit.DeclineReason = "policy_step_kind_denied"
-		return instantMatch{}, audit, false
+	if !policy.AllowsStepKind(kind) {
+		return decline("policy_step_kind_denied")
 	}
 	if !policy.AllowsEffect(cand.Effect) {
-		audit.DeclineReason = "policy_effect_denied"
-		return instantMatch{}, audit, false
+		return decline("policy_effect_denied")
 	}
-	if cand.Effect == "change" && !policy.UnattendedChange {
-		audit.DeclineReason = "policy_unattended_change_denied"
-		return instantMatch{}, audit, false
+	if cand.Effect == "change" && !policy.UnattendedChange && kind != "key_chord" {
+		return decline("policy_unattended_change_denied")
 	}
 
-	switch cand.StepArgs.Kind {
-	case "press", "click":
-		sel := computer.Selector{Role: cand.Role, Name: cand.Target}
-		if !policy.AllowsReadOnly(sel) {
-			audit.DeclineReason = "policy_target_denied"
-			return instantMatch{}, audit, false
+	editable := false
+	switch kind {
+	case "press", "click", "scroll":
+		if !policy.AllowsReadOnly(computer.Selector{Role: cand.Role, Name: cand.Target}) {
+			return decline("policy_target_denied")
 		}
-		if obs != nil {
-			if err := requireUniqueEnabledNode(obs, cand.Role, cand.Target, false); err != nil {
-				audit.DeclineReason = err.Error()
-				return instantMatch{}, audit, false
-			}
-		}
-	case "set_value", "type_text":
-		wfSel := workflow.Selector{Role: cand.Role, Name: cand.Target}
-		if !policy.AllowsEditable(wfSel) {
-			audit.DeclineReason = "policy_editable_target_denied"
-			return instantMatch{}, audit, false
+	case "key_chord":
+	case "set_value":
+		editable = true
+		if !policy.AllowsEditable(workflow.Selector{Role: cand.Role, Name: cand.Target}) {
+			return decline("policy_editable_target_denied")
 		}
 		if _, exists := inputs[cand.StepArgs.Parameter]; !exists {
-			audit.DeclineReason = "unknown_input_parameter"
-			return instantMatch{}, audit, false
-		}
-		if obs != nil {
-			if err := requireUniqueEnabledNode(obs, cand.Role, cand.Target, true); err != nil {
-				audit.DeclineReason = err.Error()
-				return instantMatch{}, audit, false
-			}
-		}
-	case "scroll":
-		if cand.ScrollY == 0 || cand.ScrollY < -20 || cand.ScrollY > 20 {
-			audit.DeclineReason = "invalid_scroll_delta"
-			return instantMatch{}, audit, false
-		}
-		if cand.Role == "" || !policy.AllowsReadOnly(computer.Selector{Role: cand.Role, Name: cand.Target}) {
-			audit.DeclineReason = "policy_target_denied"
-			return instantMatch{}, audit, false
-		}
-		if obs != nil {
-			if err := requireUniqueEnabledNode(obs, cand.Role, cand.Target, false); err != nil {
-				audit.DeclineReason = err.Error()
-				return instantMatch{}, audit, false
-			}
+			return decline("unknown_input_parameter")
 		}
 	default:
-		audit.DeclineReason = "unsupported_fast_path_kind"
-		return instantMatch{}, audit, false
+		return decline("unsupported_fast_path_kind")
 	}
-
+	if obs != nil {
+		if err := requireUniqueEnabledNode(obs, cand.Role, cand.Target, editable); err != nil {
+			return decline(err.Error())
+		}
+	}
 	return cand, audit, true
 }
 
-func parseInstantGrammar(trimmed string, obs *computer.Observation, policy PolicyDocument) (instantMatch, bool) {
-	lower := strings.ToLower(trimmed)
-
-	// 1. Scroll commands: "scroll down|up [N] in <control>"
-	if strings.HasPrefix(lower, "scroll ") {
-		return parseScrollCommand(trimmed, policy)
+// parseInstantGrammar turns a command of the instant grammar into one step on a
+// named control. Without an observation it only says whether the task could be
+// one. The reason says why a command it knows is left to the planner.
+func parseInstantGrammar(trimmed string, obs *computer.Observation, policy PolicyDocument) (instantMatch, string, bool) {
+	// A button on the screen comes before a shortcut of the same name, as in
+	// "Back".
+	if name, ok := matchNamedButton(trimQuotes(trimmed), obs, policy); ok {
+		return namedMatch("press", name, "button"), "", true
 	}
-
-	// 2. Type / fill / set commands referencing a declared input parameter:
-	//    "type <param> into <field>"
-	//    "fill <field> with <param>"
-	//    "set <field> to <param>"
-	if param, field, ok := parseTypeCommand(trimmed); ok {
-		canonical := resolveCanonicalName(field, "text_field", obs, policy)
-		return instantMatch{
-			StepArgs: discoveryStepArgs{
-				Kind:      "set_value",
-				Name:      canonical,
-				Parameter: param,
-				Rationale: "deterministic fast-path fill command",
-				Stability: "semantic",
-				Strategies: []workflow.Selector{
-					{Role: "text_field", Name: canonical},
-				},
-			},
-			Target: canonical,
-			Role:   "text_field",
-		}, true
+	cmd, ok := instant.Parse(trimmed, runtime.GOOS)
+	if !ok {
+		return instantMatch{}, "grammar_no_match", false
 	}
-
-	// 3. Press / click / tap commands:
-	//    "press [button] <name>", "click [button] <name>", "tap [button] <name>", "hit [button] <name>"
-	for _, verb := range []struct {
-		prefix string
-		kind   string
-	}{
-		{"press ", "press"},
-		{"hit ", "press"},
-		{"click ", "click"},
-		{"tap ", "click"},
-	} {
-		if strings.HasPrefix(lower, verb.prefix) {
-			rest := strings.TrimSpace(trimmed[len(verb.prefix):])
-			rest = stripOptionalButtonPrefix(rest)
-			rest = trimQuotes(rest)
-			if rest == "" {
-				return instantMatch{}, false
-			}
-			canonical := resolveCanonicalName(rest, "button", obs, policy)
-			return instantMatch{
-				StepArgs: discoveryStepArgs{
-					Kind:      verb.kind,
-					Name:      canonical,
-					Rationale: "deterministic fast-path button command",
-					Stability: "semantic",
-					Strategies: []workflow.Selector{
-						{Role: "button", Name: canonical},
-					},
-				},
-				Target: canonical,
-				Role:   "button",
-			}, true
+	switch cmd.Kind {
+	case instant.KindNamedPress:
+		kind := "press"
+		if cmd.UseClick {
+			kind = "click"
 		}
+		name, role := resolvePressTarget(cmd.TargetName, cmd.TargetRole, obs, policy)
+		return namedMatch(kind, name, role), "", true
+	case instant.KindClickPoint:
+		if obs == nil {
+			return instantMatch{StepArgs: discoveryStepArgs{Kind: "press"}}, "", true
+		}
+		name, role, err := controlAt(obs, cmd.X, cmd.Y)
+		if err != nil {
+			return instantMatch{}, "no_control_at_point", false
+		}
+		return namedMatch("press", name, role), "", true
+	case instant.KindFill:
+		match := namedMatch("set_value", resolveCanonicalName(cmd.TargetName, "text_field", obs, policy), "text_field")
+		match.StepArgs.Parameter = cmd.Parameter
+		return match, "", true
+	case instant.KindScroll:
+		name, role := scrollTarget(cmd.TargetName, obs, policy)
+		match := namedMatch("scroll", name, role)
+		match.ScrollY = int64(cmd.ScrollY)
+		match.StepArgs.ScrollY = match.ScrollY
+		return match, "", true
+	case instant.KindKeyChord:
+		if obs == nil {
+			return instantMatch{StepArgs: discoveryStepArgs{Kind: "key_chord"}}, "", true
+		}
+		if cmd.BrowserOnly && !instant.AllowsBrowserShortcuts(obs.Surface, policy.Application) {
+			return instantMatch{}, "browser_only_shortcut", false
+		}
+		name, role := chordTarget(obs, policy)
+		match := namedMatch("key_chord", name, role)
+		match.StepArgs.Key, match.StepArgs.Modifiers = cmd.Key, cmd.Modifiers
+		return match, "", true
+	case instant.KindOpen:
+		// A run is attached to one window and starts no other application.
+		return instantMatch{}, "open_needs_planner", false
+	case instant.KindTypeText:
+		// Text enters a field only as a declared input, and never into a field
+		// that was not named.
+		return instantMatch{}, "literal_text_needs_input", false
+	default:
+		return instantMatch{}, "nothing_to_repeat", false
 	}
-
-	// 4. Bare named button (e.g. "Back", "Dismiss", "Search", "Continue", "Review")
-	bare := trimQuotes(trimmed)
-	if canonical, matched := matchNamedButton(bare, obs, policy); matched {
-		return instantMatch{
-			StepArgs: discoveryStepArgs{
-				Kind:      "press",
-				Name:      canonical,
-				Rationale: "deterministic fast-path named button",
-				Stability: "semantic",
-				Strategies: []workflow.Selector{
-					{Role: "button", Name: canonical},
-				},
-			},
-			Target: canonical,
-			Role:   "button",
-		}, true
-	}
-
-	return instantMatch{}, false
 }
 
-// parseScrollCommand reads "scroll down|up [N] [in|on <control>]". The broker
-// scrolls a named read-only control and nothing else, so the control's role
-// comes from the policy; without a control the match later declines.
-func parseScrollCommand(trimmed string, policy PolicyDocument) (instantMatch, bool) {
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 {
-		return instantMatch{}, false
-	}
-	amount := int64(3)
-	rest := fields[2:]
-	if len(rest) > 0 {
-		if n, err := strconv.ParseInt(rest[0], 10, 64); err == nil {
-			if n <= 0 || n > 20 {
-				return instantMatch{}, false
-			}
-			amount, rest = n, rest[1:]
-		}
-	}
-	switch strings.ToLower(fields[1]) {
-	case "down":
-	case "up":
-		amount = -amount
-	default:
-		return instantMatch{}, false
-	}
-	match := instantMatch{
+func namedMatch(kind, name, role string) instantMatch {
+	return instantMatch{
 		StepArgs: discoveryStepArgs{
-			Kind:      "scroll",
-			Rationale: "deterministic fast-path scroll command",
-			Stability: "semantic",
-			ScrollY:   amount,
+			Kind:       kind,
+			Name:       name,
+			Rationale:  "deterministic fast-path " + kind + " command",
+			Stability:  "semantic",
+			Strategies: []workflow.Selector{{Role: role, Name: name}},
 		},
-		ScrollY: amount,
+		Target: name,
+		Role:   role,
 	}
-	if len(rest) == 0 {
-		return match, true
+}
+
+// resolvePressTarget finds the control a press names. The role word, "button"
+// if there is none, picks between controls of one name; a reviewed control comes
+// before one that is only on the screen.
+func resolvePressTarget(name, roleWord string, obs *computer.Observation, policy PolicyDocument) (string, string) {
+	if roleWord == "" {
+		roleWord = "button"
 	}
-	if prep := strings.ToLower(rest[0]); len(rest) < 2 || (prep != "in" && prep != "on") {
-		return instantMatch{}, false
-	}
-	name := trimQuotes(strings.Join(rest[1:], " "))
-	role := ""
 	for _, sel := range policy.ReadOnlyTargets {
-		if strings.EqualFold(sel.Name, name) {
-			name, role = sel.Name, sel.Role
-			break
+		if strings.EqualFold(sel.Name, name) && instant.RoleMatches(sel.Role, roleWord) {
+			return sel.Name, sel.Role
 		}
 	}
-	match.Target, match.Role = name, role
-	match.StepArgs.Name = name
-	match.StepArgs.Strategies = []workflow.Selector{{Role: role, Name: name}}
-	return match, true
+	if obs != nil {
+		if found := instant.FindControls(obs.Nodes, name, roleWord); len(found) > 0 {
+			return found[0].Name, found[0].Role
+		}
+	}
+	return name, instant.RoleWords[roleWord][0]
 }
 
-func parseTypeCommand(trimmed string) (param, field string, ok bool) {
-	lower := strings.ToLower(trimmed)
-	switch {
-	case strings.HasPrefix(lower, "type "):
-		rest := trimmed[len("type "):]
-		idx := strings.Index(strings.ToLower(rest), " into ")
-		if idx <= 0 {
-			return "", "", false
+// scrollTarget is the reviewed control a scroll names, or the only reviewed
+// scroll area on the screen. The broker scrolls a named read-only control and
+// nothing else, so the role comes from the policy.
+func scrollTarget(name string, obs *computer.Observation, policy PolicyDocument) (string, string) {
+	if name != "" {
+		for _, sel := range policy.ReadOnlyTargets {
+			if strings.EqualFold(sel.Name, name) {
+				return sel.Name, sel.Role
+			}
 		}
-		param = trimQuotes(strings.TrimSpace(rest[:idx]))
-		field = trimQuotes(strings.TrimSpace(rest[idx+len(" into "):]))
-		return param, field, param != "" && field != ""
-	case strings.HasPrefix(lower, "fill "):
-		rest := trimmed[len("fill "):]
-		idx := strings.Index(strings.ToLower(rest), " with ")
-		if idx <= 0 {
-			return "", "", false
-		}
-		field = trimQuotes(strings.TrimSpace(rest[:idx]))
-		param = trimQuotes(strings.TrimSpace(rest[idx+len(" with "):]))
-		return param, field, param != "" && field != ""
-	case strings.HasPrefix(lower, "set "):
-		rest := trimmed[len("set "):]
-		idx := strings.Index(strings.ToLower(rest), " to ")
-		if idx <= 0 {
-			return "", "", false
-		}
-		field = trimQuotes(strings.TrimSpace(rest[:idx]))
-		param = trimQuotes(strings.TrimSpace(rest[idx+len(" to "):]))
-		return param, field, param != "" && field != ""
-	default:
-		return "", "", false
+		return name, ""
 	}
+	if obs == nil {
+		return "", ""
+	}
+	role := ""
+	for _, n := range obs.Nodes {
+		if n.Role != "scroll_area" || !n.Enabled || n.Name == "" || !policy.AllowsReadOnly(computer.Selector{Role: n.Role, Name: n.Name}) {
+			continue
+		}
+		if role != "" {
+			return "", ""
+		}
+		name, role = n.Name, n.Role
+	}
+	return name, role
 }
 
-func stripOptionalButtonPrefix(s string) string {
-	lower := strings.ToLower(s)
-	for _, p := range []string{"the button ", "button ", "the "} {
-		if strings.HasPrefix(lower, p) {
-			s = strings.TrimSpace(s[len(p):])
-			lower = strings.ToLower(s)
+// chordTarget names the control a chord is bound to. The keys go to whatever has
+// the focus, so that is the focused control, or else the window.
+func chordTarget(obs *computer.Observation, policy PolicyDocument) (string, string) {
+	sensitive := policy.SensitiveComputerSelectors()
+	fallback := computer.Node{}
+	for _, n := range obs.Nodes {
+		if !n.Enabled || n.Name == "" || instant.IsSensitive(n, sensitive) || requireUniqueEnabledNode(obs, n.Role, n.Name, false) != nil {
+			continue
+		}
+		if n.Focused {
+			return n.Name, n.Role
+		}
+		if n.Role == "window" && fallback.Name == "" {
+			fallback = n
 		}
 	}
-	if strings.HasSuffix(lower, " button") {
-		s = strings.TrimSpace(s[:len(s)-len(" button")])
-	}
-	return s
+	return fallback.Name, fallback.Role
 }
 
-func trimQuotes(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		return strings.TrimSpace(s[1 : len(s)-1])
+// repeatScope is the window that "again" refers to.
+func repeatScope(s computer.Session) string {
+	return fmt.Sprintf("%d:%d:%s", s.Window.PID, s.Window.ID, s.Window.ProcessIdentity)
+}
+
+// expandRepeat writes "again" and its variants out as the scroll they stand for.
+func expandRepeat(task string, repeat *instant.RepeatState, scope string) string {
+	cmd, ok := instant.Parse(task, runtime.GOOS)
+	if !ok || cmd.Kind != instant.KindRepeat || repeat == nil {
+		return task
 	}
-	return s
+	control, y, ok := repeat.Resolve(scope, cmd.Repeat, time.Now())
+	if !ok {
+		return task
+	}
+	direction := "down"
+	if y < 0 {
+		direction, y = "up", -y
+	}
+	return fmt.Sprintf("scroll %s %d in %q", direction, y, control)
 }
 
 func resolveCanonicalName(raw, role string, obs *computer.Observation, policy PolicyDocument) string {
@@ -393,4 +333,12 @@ func requireUniqueEnabledNode(obs *computer.Observation, role, name string, need
 		return fmt.Errorf("target_ambiguous:%s", name)
 	}
 	return nil
+}
+
+func trimQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
 }

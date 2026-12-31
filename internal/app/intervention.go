@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -59,14 +62,15 @@ func (a *App) Handback(ctx context.Context, runID string) error {
 }
 
 // ActHuman performs one human action against a named control while paused.
-// Spec is "kind name" e.g. "press Dismiss", or "set_value Passcode BRANCH-7741".
+// Spec is "set_value Passcode BRANCH-7741", or a press or click of the instant
+// grammar, such as "press Dismiss" or "press the Approve tab".
 func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
-	kind, name, text, err := parseActSpec(spec)
+	act, err := parseHumanAct(spec)
 	if err != nil {
 		return err
 	}
-	if text != nil {
-		if err := CheckInputSafety(ctx, *text); err != nil {
+	if act.Text != nil {
+		if err := CheckInputSafety(ctx, *act.Text); err != nil {
 			return err
 		}
 	}
@@ -89,35 +93,101 @@ func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
 	if o == nil || o.Epoch != s.Epoch {
 		return errors.New("fresh paused observation required; refresh first")
 	}
-	var target *computer.Node
-	for i := range o.Nodes {
-		n := &o.Nodes[i]
-		if n.Name == name && n.Enabled {
-			target = n
-			break
-		}
+	if !o.Complete {
+		return errors.New("the observation is incomplete; refresh first")
 	}
-	if target == nil {
-		return fmt.Errorf("no enabled control named %q in the current observation", name)
+	target, err := act.target(o.Nodes)
+	if err != nil {
+		return err
 	}
-	actionID := s.RunID + ":human:" + name
+	if !slices.Contains(target.Actions, act.Kind) {
+		return fmt.Errorf("control %q does not take a %s from here; do it in the application, then refresh", target.Name, act.Kind)
+	}
 	action := computer.Action{
-		ActionID:      actionID,
+		// Numbered, so that the same control can be used twice.
+		ActionID:      fmt.Sprintf("%s:human:%s:%d", s.RunID, act.Kind, a.humanActs.Add(1)),
 		ObservationID: o.ID,
 		TargetID:      target.ID,
-		Kind:          kind,
+		Kind:          act.Kind,
 		Effect:        "read",
-	}
-	if text != nil {
-		action.Text = text
+		Text:          act.Text,
 	}
 	return run.Send(ctx, computer.Control{
 		Kind:          "human_act",
 		Epoch:         s.Epoch,
-		ActionID:      actionID,
+		ActionID:      action.ActionID,
 		ObservationID: o.ID,
 		Action:        action,
 	})
+}
+
+type humanAct struct {
+	Kind     string
+	Name     string // exactly as it was given
+	Bare     string // without the role word at its end
+	RoleWord string
+	Text     *string
+}
+
+// parseHumanAct reads a human act. Entering text names its control and value;
+// everything else is the instant grammar.
+func parseHumanAct(spec string) (humanAct, error) {
+	cmd, ok := instant.Parse(spec, runtime.GOOS)
+	verb, rest, _ := strings.Cut(strings.TrimSpace(spec), " ")
+	verb = strings.ToLower(verb)
+	if verb == "press" || verb == "click" || verb == "tap" || verb == "hit" {
+		// A control on the screen may have the name of a key, so what follows the
+		// verb is always looked for there first.
+		if verb == "tap" || verb == "hit" {
+			spec = map[string]string{"tap": "click ", "hit": "press "}[verb] + rest
+		}
+		kind, name, _, err := parseActSpec(spec)
+		if err != nil {
+			return humanAct{}, err
+		}
+		act := humanAct{Kind: kind, Name: name}
+		if ok && cmd.Kind == instant.KindNamedPress {
+			act.Bare, act.RoleWord = cmd.TargetName, cmd.TargetRole
+		}
+		return act, nil
+	}
+	if ok {
+		switch cmd.Kind {
+		case instant.KindKeyChord, instant.KindScroll, instant.KindRepeat:
+			// The run controller takes named controls from a person and nothing
+			// else; it would refuse this without telling them.
+			return humanAct{}, errors.New("act takes a press, click or text entry on a named control; use the keyboard or scroll in the application itself, then refresh")
+		}
+	}
+	kind, name, text, err := parseActSpec(spec)
+	return humanAct{Kind: kind, Name: name, Text: text}, err
+}
+
+// target finds the one control an act is for.
+func (act humanAct) target(nodes []computer.Node) (computer.Node, error) {
+	found := instant.FindControls(nodes, act.Name, "")
+	if len(found) == 0 && act.Bare != "" {
+		found = instant.FindControls(nodes, act.Bare, act.RoleWord)
+	}
+	enabled := slices.DeleteFunc(slices.Clone(found), func(n computer.Node) bool { return !n.Enabled })
+	switch {
+	case len(found) == 0:
+		return computer.Node{}, fmt.Errorf("no control named %q in the current observation", act.Name)
+	case len(enabled) == 0:
+		return computer.Node{}, fmt.Errorf("control %q is disabled", act.Name)
+	}
+	if act.Text != nil {
+		// A label often has the name of its field.
+		if fields := slices.DeleteFunc(slices.Clone(enabled), func(n computer.Node) bool { return !n.Editable }); len(fields) > 0 {
+			enabled = fields
+		}
+	} else if able := slices.DeleteFunc(slices.Clone(enabled), func(n computer.Node) bool { return !slices.Contains(n.Actions, act.Kind) }); len(able) > 0 {
+		enabled = able
+	}
+	if len(enabled) > 1 {
+		return computer.Node{}, fmt.Errorf("%d controls are named %q; add a role, as in \"press the %s button\"", len(enabled), act.Name, act.Name)
+	}
+	return enabled[0], nil
 }
 
 func parseActSpec(spec string) (kind, name string, text *string, err error) {

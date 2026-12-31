@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -80,6 +81,8 @@ type App struct {
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
 	onQualificationNeeded func(catalog.Entry)
 	voice                 voiceState
+	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
+	humanActs             atomic.Uint64
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`

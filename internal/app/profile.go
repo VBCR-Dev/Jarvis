@@ -270,6 +270,9 @@ func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument
 		if step.Effect == "change" && !policy.UnattendedChange && unattended {
 			return fmt.Errorf("step %s requires unattended_change=true for unattended execution", step.ID)
 		}
+		if step.Kind == "key_chord" && step.Effect != "change" {
+			return fmt.Errorf("step %s: a key chord reaches the whole application and must have effect change", step.ID)
+		}
 		selector := p.Capability().Targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue

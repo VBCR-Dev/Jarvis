@@ -26,6 +26,9 @@ type discoveryStepArgs struct {
 	Otherwise  string              `json:"otherwise"`
 	Predicate  workflow.Predicate  `json:"predicate"`
 	ScrollY    int64               `json:"scroll_y,omitempty"`
+	// A chord comes from the instant grammar only; no planner may send one.
+	Key       string   `json:"-"`
+	Modifiers []string `json:"-"`
 }
 
 type discoveryPublishArgs struct {
@@ -120,6 +123,15 @@ func interactionEffect(ladder workflow.Selector, profile Profile, policy PolicyD
 	return "change"
 }
 
+// stepEffect is the effect of a step of any kind. Keys reach the whole
+// application, so no review of a control makes them a read.
+func stepEffect(kind string, ladder workflow.Selector, profile Profile, policy PolicyDocument) string {
+	if kind == "key_chord" {
+		return "change"
+	}
+	return interactionEffect(ladder, profile, policy)
+}
+
 func discoveryStepFromArgs(id, target string, args discoveryStepArgs, ladder workflow.Selector, profile Profile, policy PolicyDocument, inputs map[string]workflow.Value) (workflow.Step, error) {
 	step := workflow.Step{ID: id, Kind: args.Kind, Target: target, Next: args.Next, Otherwise: args.Otherwise, Outcome: args.Outcome, Predicate: args.Predicate}
 	switch args.Kind {
@@ -128,11 +140,12 @@ func discoveryStepFromArgs(id, target string, args discoveryStepArgs, ladder wor
 			return workflow.Step{}, errors.New("step needs a target")
 		}
 		step.Effect = "read"
-	case "press", "click", "scroll", "set_value", "type_text":
+	case "press", "click", "scroll", "set_value", "type_text", "key_chord":
 		if target == "" {
 			return workflow.Step{}, errors.New("step needs a target")
 		}
-		step.Effect = interactionEffect(ladder, profile, policy)
+		step.Effect = stepEffect(args.Kind, ladder, profile, policy)
+		step.Key, step.Modifiers = args.Key, args.Modifiers
 	case "conclude":
 		step.Target = ""
 		step.Effect = ""

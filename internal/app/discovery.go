@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/capture"
+	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -154,7 +156,7 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 	if req.Mode == computer.ModeGuide {
 		route.Exact = nil // a replay would only draw it; the guide has to explain it
 	}
-	if route.Exact == nil && keyErr != nil {
+	if route.Exact == nil && keyErr != nil && !a.mayRunInstantly(req, binding.Policy) {
 		// Only a run that will ask the model needs its key.
 		return "", keyErr
 	}
@@ -421,6 +423,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		find: func(id, revision string) (catalogRouteMatch, error) {
 			return a.findApprovedCapability(binding, id, revision, unattended)
 		},
+		repeat:    &a.instantRepeat,
 		frameGate: newLumaFrameGate(),
 		targets:   map[string]workflow.Selector{},
 	}
@@ -523,6 +526,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 	default:
 		opened, err = openPlannerProvider(planner, req.Fixture, a.credentials, auth, clean)
+		if err != nil && a.mayRunInstantly(req, binding.Policy) {
+			// Asked for only if the command does need the model after all.
+			opened, err = plannerProvider{Provider: unavailableProvider{name: planner.Provider, err: err}}, nil
+		}
 		if err != nil {
 			failure = err
 			return
@@ -747,14 +754,25 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	profile, policy := exec.binding.Profile, exec.binding.Policy
 	var fast fastPathOutcome
 	hint := ""
-	if _, ok := parseInstantGrammar(strings.TrimSpace(task.text), nil, policy); ok && !task.contract {
-		if o, err := exec.observe(ctx); err == nil {
-			match, audit, ok := matchInstantCommand(task.text, &o, profile, policy, exec.inputs)
+	command := expandRepeat(task.text, exec.repeat, repeatScope(exec.session))
+	if _, _, ok := parseInstantGrammar(strings.TrimSpace(command), nil, policy); ok && !task.contract {
+		if o, err := exec.observe(ctx); err == nil && o.Complete {
+			match, audit, ok := matchInstantCommand(command, &o, profile, policy, exec.inputs)
+			if !ok && strings.HasPrefix(audit.DeclineReason, "target_missing:") && (audit.Kind == "press" || audit.Kind == "click") {
+				// A reviewed control that is not there may be on its way.
+				if settled, _, err := instant.ResolveNamedControl(ctx, instant.ResolveOptions{Observe: exec.observe, Name: audit.Target, SensitiveTargets: policy.SensitiveComputerSelectors()}); err == nil {
+					o = settled
+					match, audit, ok = matchInstantCommand(command, &o, profile, policy, exec.inputs)
+				}
+			}
 			if ok {
 				committed := exec.commits()
 				if result := exec.runStep(ctx, match.StepArgs); !result.IsError {
 					audit.Executed, fast.completed = true, true
 					fast.hits++
+					if exec.repeat != nil && exec.mode != computer.ModeDryRun {
+						exec.repeat.Record(repeatScope(exec.session), match.Target, int32(match.ScrollY), time.Now())
+					}
 				} else {
 					audit.DeclineReason = "execution_failed"
 					if exec.commits() != committed && exec.stopped() == nil {
@@ -793,6 +811,34 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	}
 	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prompt}}})
 	return outcome, fast, err
+}
+
+// mayRunInstantly reports a task that could be one plain command, which needs no
+// model.
+func (a *App) mayRunInstantly(req DiscoveryRequest, policy PolicyDocument) bool {
+	if req.ContractPath != "" || req.Mode == computer.ModeGuide {
+		return false
+	}
+	_, _, ok := parseInstantGrammar(strings.TrimSpace(req.Task), nil, policy)
+	if cmd, parsed := instant.Parse(req.Task, runtime.GOOS); parsed && cmd.Kind == instant.KindRepeat {
+		ok = true
+	}
+	return ok
+}
+
+// unavailableProvider stands for a model that could not be opened, for a run
+// that may not need it.
+type unavailableProvider struct {
+	name string
+	err  error
+}
+
+func (p unavailableProvider) Name() string { return p.name }
+func (p unavailableProvider) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{}, false
+}
+func (p unavailableProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, p.err
 }
 
 func observationNames(o computer.Observation, name string) bool {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -62,6 +63,7 @@ type discoveryExecutor struct {
 	hints     []catalogRouteMatch
 	find      func(id, revision string) (catalogRouteMatch, error)
 	splitter  *splitDecider
+	repeat    *instant.RepeatState // the App's, so "again" can name an earlier run's scroll
 	frameGate *lumaFrameGate
 	wakeup    *AXWakeup
 	axPushed  bool
