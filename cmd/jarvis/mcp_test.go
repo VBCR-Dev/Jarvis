@@ -34,7 +34,23 @@ func shortSocketPath(t *testing.T) string {
 	return filepath.Join(dir, "j.sock")
 }
 
+// dialAndRequest sends reqs over one connection. A host may not have noticed yet
+// that the client before it left, so, like mcpserver's caller, it reconnects
+// while the host says so.
 func dialAndRequest(t *testing.T, sock string, reqs ...serve.Request) []serve.Response {
+	t.Helper()
+	busy := func(r serve.Response) bool {
+		return r.Error != nil && r.Error.Code == serve.ErrControllerBusy && r.Error.Retryable
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		out := requestOnce(t, sock, reqs...)
+		if !slices.ContainsFunc(out, busy) || time.Now().After(deadline) {
+			return out
+		}
+	}
+}
+
+func requestOnce(t *testing.T, sock string, reqs ...serve.Request) []serve.Response {
 	t.Helper()
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
@@ -78,7 +94,11 @@ func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
 
 	var stderr lockedBuffer
 	done := make(chan error, 1)
+	exited := make(chan struct{})
+	// The host reads shutdownGusset as it exits, so wait before restoring it.
+	t.Cleanup(func() { cancel(); <-exited })
 	go func() {
+		defer close(exited)
 		opts := &serveFlags{
 			rootFlags:   rootFlags{root: root},
 			listen:      sock,
@@ -88,12 +108,15 @@ func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
 		done <- runServe(ctx, opts, nil, bytes.NewReader(nil), io.Discard, &stderr)
 	}()
 
+	// The connection that finds the socket ready is client 1. Probing with one
+	// and dialing another would race the host's notice that the first left.
+	var conn1 net.Conn
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Lstat(sock); err == nil {
 			conn, dialErr := net.DialTimeout("unix", sock, 100*time.Millisecond)
 			if dialErr == nil {
-				_ = conn.Close()
+				conn1 = conn
 				break
 			}
 		}
@@ -102,6 +125,8 @@ func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+
+	defer func() { _ = conn1.Close() }()
 
 	info, err := os.Lstat(sock)
 	if err != nil {
@@ -114,12 +139,7 @@ func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
 		t.Fatalf("socket permissions = %04o, want 0600", perm)
 	}
 
-	// Client 1 connects, checks serve.status, and holds the controller slot.
-	conn1, err := net.DialTimeout("unix", sock, 2*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn1.Close() }()
+	// Client 1 checks serve.status and holds the controller slot.
 	_ = conn1.SetDeadline(time.Now().Add(5 * time.Second))
 	r1 := bufio.NewReader(conn1)
 	send1 := func(id, op string, params string) serve.Response {
