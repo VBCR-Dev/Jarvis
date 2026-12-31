@@ -250,7 +250,7 @@ func TestStateOfAControlIsShown(t *testing.T) {
 	}
 	node.ToggleState, node.Focused, node.Secure = strPtr("on"), true, true
 	turn := enc.Encode(sampleObservation("obs-2", 2, append(baseNodes(), node)))
-	if turn.IsFull || !strings.Contains(turn.Text, `~ #s switch "Alerts" toggle=on focused secure`) {
+	if turn.IsFull || !strings.Contains(turn.Text, `~#s switch "Alerts" toggle=on focused secure`) {
 		t.Fatalf("delta: %s", turn.Text)
 	}
 	if got := EncodeCompact(sampleObservation("obs-3", 3, []computer.Node{node})); !strings.Contains(got, "toggle=on focused secure") {
