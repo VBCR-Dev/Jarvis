@@ -79,6 +79,8 @@ type App struct {
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
 	onQualificationNeeded func(catalog.Entry)
 	voice                 voiceState
+	approvalGate          InsertApprovalGate
+	inputInjector         InputInjector
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -337,6 +339,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Verifier == "" {
 		cfg.Verifier = filepath.Join(root, "build", "dcverify"+suffix)
 	}
+	// The bank is optional: only launching one needs the binary, so an
+	// inputs-only host starts without it and doctor reports it missing.
 	if cfg.Bank == "" {
 		cfg.Bank = filepath.Join(root, "build", "jarvis-bank"+suffix)
 	}

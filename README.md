@@ -58,6 +58,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.memory.quirk.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.memory.purge` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.memory.export-lessons` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
+| `jarvis.inputs.insert-input` | human-only | admitted to `jarvis call` in yolo mode; types a stored value into a reviewed editable field and never returns it |
 | `jarvis.run.assist` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.assist.cancel` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.takeover` | human-only | needs a live run or credential; yolo reaches it through `--events` |

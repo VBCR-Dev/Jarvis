@@ -117,6 +117,7 @@ var agentOps = map[string]opPolicy{
 	"jarvis.catalog.promote":       {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.inputs.put":            {class: OpHumanOnly, yolo: true},
 	"jarvis.inputs.delete":         {class: OpHumanOnly, yolo: true},
+	"jarvis.inputs.insert-input":   {class: OpHumanOnly, yolo: true},
 	"jarvis.memory.quirk.put":      {class: OpHumanOnly, yolo: true},
 	"jarvis.memory.purge":          {class: OpHumanOnly, yolo: true, inline: true},
 	"jarvis.memory.export-lessons": {class: OpHumanOnly, yolo: true, inline: true},

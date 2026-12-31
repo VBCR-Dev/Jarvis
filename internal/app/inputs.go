@@ -2,6 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,12 +15,73 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
+// maxInputsStoreBytes bounds one application's store file, blobs excluded.
+const maxInputsStoreBytes = 1 << 20
+
 // parameterName is the capability parameter spelling workflow.Compile accepts.
 var parameterName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,95}$`)
+
+// InsertTarget identifies the destination control for blind secret injection.
+type InsertTarget struct {
+	Role       string `json:"role,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Identifier string `json:"identifier,omitempty"`
+	Window     string `json:"window,omitempty"`
+	PID        uint32 `json:"pid,omitempty"`
+	// Tenant names the reviewed desktop profile the control belongs to. The
+	// built-in injector refuses a target without one.
+	Tenant string `json:"tenant,omitempty"`
+}
+
+func (t InsertTarget) validate() error {
+	if (strings.TrimSpace(t.Name) == "" && strings.TrimSpace(t.Identifier) == "") ||
+		len(t.Name) > 512 || len(t.Identifier) > 512 || len(t.Role) > 128 || len(t.Window) > 512 || len(t.Tenant) > 128 {
+		return errors.New("insert-input target requires a bounded name or identifier")
+	}
+	if strings.EqualFold(strings.TrimSpace(t.Role), "password") {
+		return errors.New("insert-input refuses password targets")
+	}
+	return nil
+}
+
+// InsertApprovalRequest carries only non-secret metadata to an approval gate.
+type InsertApprovalRequest struct {
+	Application string       `json:"application"`
+	Key         string       `json:"key"`
+	Target      InsertTarget `json:"target"`
+}
+
+// InsertApprovalGate approves or denies a default-mode insert-input request.
+type InsertApprovalGate func(ctx context.Context, req InsertApprovalRequest) (bool, error)
+
+// InputInjector verifies a target control and injects resolved vault values
+// directly into the target without returning secrets to the caller.
+type InputInjector interface {
+	VerifyTarget(ctx context.Context, target InsertTarget) error
+	InjectText(ctx context.Context, target InsertTarget, text string) error
+	InjectFile(ctx context.Context, target InsertTarget, file workflow.FileAttachment, content []byte) error
+}
+
+var _ InputInjector = brokerInputInjector{}
+
+// SetInsertApprovalGate installs an approval gate for default-mode insert-input.
+func (a *App) SetInsertApprovalGate(gate InsertApprovalGate) {
+	a.mu.Lock()
+	a.approvalGate = gate
+	a.mu.Unlock()
+}
+
+// SetInputInjector installs a target verifier and injector for insert-input.
+func (a *App) SetInputInjector(inj InputInjector) {
+	a.mu.Lock()
+	a.inputInjector = inj
+	a.mu.Unlock()
+}
 
 // inputsPolicy is the reviewed catalog for an inputs application. It has no
 // window or desktop allowlist, so it cannot be the bank policy and the bank
@@ -52,6 +117,19 @@ type inputsKeyRequest struct {
 
 type inputsListRequest struct {
 	Application string `json:"application"`
+}
+
+type inputsInsertRequest struct {
+	Application string       `json:"application"`
+	Key         string       `json:"key"`
+	Target      InsertTarget `json:"target"`
+	Approved    bool         `json:"approved,omitempty"`
+}
+
+type inputsInsertResult struct {
+	Injected bool         `json:"injected"`
+	Key      string       `json:"key"`
+	Target   InsertTarget `json:"target"`
 }
 
 type inputsProfileInfo struct {
@@ -152,15 +230,31 @@ func validateParameterList(params []workflow.Parameter, inputsCatalog bool) erro
 		}
 		seen[p.Name] = true
 		switch p.Type {
-		case "string", "integer", "boolean", "money":
+		case "string", "integer", "boolean", "money", "object", "array", "file":
 		default:
 			return fmt.Errorf("parameter %s has unsupported type %q", p.Name, p.Type)
+		}
+		if p.Type != "file" && (p.MIMEType != "" || p.MaxBytes != 0) {
+			return fmt.Errorf("parameter %s only allows mime_type and max_bytes on file parameters", p.Name)
+		}
+		if p.Type == "file" {
+			if p.MIMEType != "" && !workflow.AllowedFileMIMEType(p.MIMEType) {
+				return fmt.Errorf("parameter %s has unsupported mime_type %q", p.Name, p.MIMEType)
+			}
+			if p.MaxBytes < 0 || p.MaxBytes > workflow.MaxFileAttachmentBytes {
+				return fmt.Errorf("parameter %s max_bytes exceeds limit", p.Name)
+			}
 		}
 		if !inputsCatalog {
 			continue
 		}
-		if p.Type != "string" || !p.Sensitive {
-			return fmt.Errorf("inputs parameter %s must be a sensitive string", p.Name)
+		if !p.Sensitive {
+			return fmt.Errorf("inputs parameter %s must be sensitive", p.Name)
+		}
+		switch p.Type {
+		case "string", "object", "array", "file":
+		default:
+			return fmt.Errorf("inputs parameter %s must be a sensitive string, object, array, or file", p.Name)
 		}
 		if p.Name == "member_id" || p.Name == "subaccount_name" {
 			return fmt.Errorf("inputs profile reuses bank parameter %s", p.Name)
@@ -237,6 +331,101 @@ func validateTaskInputs(profile Profile, inputs map[string]workflow.Value) error
 	return nil
 }
 
+func validateWorkHistoryArray(raw workflow.JSONData) error {
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return errors.New("work_history must be a JSON array of objects")
+	}
+	if len(rows) == 0 {
+		return errors.New("work_history must contain at least one entry")
+	}
+	for _, row := range rows {
+		if len(row) == 0 {
+			return errors.New("work_history entries must be non-empty objects")
+		}
+	}
+	return nil
+}
+
+func (a *App) inputsBlobPath(digest string) (string, error) {
+	if !isLowerHex64(digest) {
+		return "", errors.New("invalid inputs blob digest")
+	}
+	return filepath.Join(a.cfg.Root, ".local", "inputs", "blobs", digest), nil
+}
+
+func (a *App) writeInputsBlob(digest string, data []byte) error {
+	path, err := a.inputsBlobPath(digest)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("inputs blob path is not a regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeAtomic(path, data)
+}
+
+func (a *App) readInputsBlob(meta workflow.FileAttachment) ([]byte, error) {
+	if meta.Size <= 0 || meta.Size > workflow.MaxFileAttachmentBytes {
+		return nil, errors.New("inputs file blob metadata size out of bounds")
+	}
+	path, err := a.inputsBlobPath(meta.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, errors.New("inputs file blob is missing")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("inputs file blob is not a regular file")
+	}
+	raw, err := readBounded(path, workflow.MaxFileAttachmentBytes)
+	if err != nil {
+		return nil, errors.New("inputs file blob could not be read")
+	}
+	sum := sha256.Sum256(raw)
+	if int64(len(raw)) != meta.Size || hex.EncodeToString(sum[:]) != meta.SHA256 {
+		return nil, errors.New("inputs file blob integrity check failed")
+	}
+	return raw, nil
+}
+
+// removeUnusedBlob deletes a stored file once no application's store names it.
+// Blobs are named by content, so two applications can share one. A store that
+// cannot be read may still name it, and then the blob stays. The caller holds
+// inputsMu.
+func (a *App) removeUnusedBlob(digest string) {
+	path, err := a.inputsBlobPath(digest)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(filepath.Join(a.cfg.Root, ".local", "inputs"))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		application, isStore := strings.CutSuffix(entry.Name(), ".json")
+		if !isStore {
+			continue
+		}
+		doc, err := a.readInputsStore(application)
+		if err != nil {
+			return
+		}
+		for _, v := range doc.Values {
+			if v.Type == "file" && v.File.SHA256 == digest {
+				return
+			}
+		}
+	}
+	_ = os.Remove(path)
+}
+
 func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -249,11 +438,53 @@ func (a *App) inputsPut(ctx context.Context, application, key string, value work
 	if !ok || value.Type != param.Type || !param.Sensitive {
 		return errors.New("unknown inputs parameter")
 	}
-	if strings.TrimSpace(value.Text) == "" {
-		return errors.New("inputs value is empty")
-	}
 	if err = value.Validate(); err != nil {
 		return err
+	}
+	var blobDigest string
+	var blobBytes []byte
+	storedValue := value
+	switch param.Type {
+	case "string":
+		if strings.TrimSpace(value.Text) == "" {
+			return errors.New("inputs value is empty")
+		}
+	case "object", "array":
+		if value.JSON == "" {
+			return errors.New("inputs value is empty")
+		}
+		if key == "work_history" {
+			if err = validateWorkHistoryArray(value.JSON); err != nil {
+				return err
+			}
+		}
+	case "file":
+		if value.File.Data == "" {
+			return errors.New("inputs file value requires base64 data")
+		}
+		if param.MIMEType != "" && value.File.MIMEType != param.MIMEType {
+			return fmt.Errorf("inputs file mime_type must be %s", param.MIMEType)
+		}
+		raw, digest, decErr := value.File.DecodeBytes()
+		if decErr != nil {
+			return decErr
+		}
+		if param.MaxBytes > 0 && int64(len(raw)) > param.MaxBytes {
+			return fmt.Errorf("inputs file exceeds %d byte limit", param.MaxBytes)
+		}
+		blobDigest = digest
+		blobBytes = raw
+		storedValue = workflow.Value{
+			Type: "file",
+			File: workflow.FileAttachment{
+				Filename: value.File.Filename,
+				MIMEType: value.File.MIMEType,
+				Size:     int64(len(raw)),
+				SHA256:   digest,
+			},
+		}
+	default:
+		return errors.New("unsupported inputs parameter type")
 	}
 	a.inputsMu.Lock()
 	defer a.inputsMu.Unlock()
@@ -271,15 +502,67 @@ func (a *App) inputsPut(ctx context.Context, application, key string, value work
 	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
 		return err
 	}
+	var prevDigest string
+	if prev, exists := doc.Values[key]; exists && prev.Type == "file" {
+		prevDigest = prev.File.SHA256
+	}
+	if param.Type == "file" {
+		if err = a.writeInputsBlob(blobDigest, blobBytes); err != nil {
+			return err
+		}
+	}
 	line := inputsLogLine("put", application, key, a.actor(ctx))
 	if doc.Values == nil {
 		doc.Values = map[string]workflow.Value{}
 	}
-	doc.Values[key] = value
+	doc.Values[key] = storedValue
 	if err = a.writeInputsStore(application, doc); err != nil {
+		if blobDigest != "" {
+			a.removeUnusedBlob(blobDigest)
+		}
 		return err
 	}
+	if prevDigest != "" && prevDigest != blobDigest {
+		a.removeUnusedBlob(prevDigest)
+	}
 	return a.appendInputsLog(line)
+}
+
+func (a *App) resolveStoredInputLocked(application, key string, binding inputsBinding) (workflow.Value, []byte, error) {
+	doc, err := a.readInputsStore(application)
+	if errors.Is(err, os.ErrNotExist) {
+		return workflow.Value{}, nil, errors.New("inputs value is not stored")
+	}
+	if err != nil {
+		return workflow.Value{}, nil, err
+	}
+	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
+		return workflow.Value{}, nil, err
+	}
+	value, ok := doc.Values[key]
+	if !ok {
+		return workflow.Value{}, nil, errors.New("inputs value is not stored")
+	}
+	switch value.Type {
+	case "string":
+		if value.Text == "" {
+			return workflow.Value{}, nil, errors.New("inputs value is not stored")
+		}
+		return value, nil, nil
+	case "object", "array":
+		if value.JSON == "" {
+			return workflow.Value{}, nil, errors.New("inputs value is not stored")
+		}
+		return value, nil, nil
+	case "file":
+		blob, err := a.readInputsBlob(value.File)
+		if err != nil {
+			return workflow.Value{}, nil, err
+		}
+		return value, blob, nil
+	default:
+		return workflow.Value{}, nil, errors.New("inputs value is not stored")
+	}
 }
 
 func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.Value, error) {
@@ -298,24 +581,261 @@ func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.
 	if err = ctx.Err(); err != nil {
 		return workflow.Value{}, err
 	}
-	doc, err := a.readInputsStore(application)
-	if errors.Is(err, os.ErrNotExist) {
-		return workflow.Value{}, errors.New("inputs value is not stored")
-	}
+	value, blob, err := a.resolveStoredInputLocked(application, key, binding)
 	if err != nil {
 		return workflow.Value{}, err
 	}
-	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
-		return workflow.Value{}, err
-	}
-	value, ok := doc.Values[key]
-	if !ok || value.Text == "" {
-		return workflow.Value{}, errors.New("inputs value is not stored")
+	if value.Type == "file" {
+		value.File.Data = base64.StdEncoding.EncodeToString(blob)
 	}
 	if err = a.appendInputsLog(inputsLogLine("get", application, key, a.actor(ctx))); err != nil {
 		return workflow.Value{}, err
 	}
 	return value, nil
+}
+
+func scrubInsertError(err error, secretText string, blob []byte) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if secretText != "" && strings.Contains(msg, secretText) {
+		msg = strings.ReplaceAll(msg, secretText, "[redacted]")
+	}
+	if len(blob) > 0 {
+		if b64 := base64.StdEncoding.EncodeToString(blob); b64 != "" && strings.Contains(msg, b64) {
+			msg = strings.ReplaceAll(msg, b64, "[redacted]")
+		}
+		if rawStr := string(blob); rawStr != "" && strings.Contains(msg, rawStr) {
+			msg = strings.ReplaceAll(msg, rawStr, "[redacted]")
+		}
+	}
+	return errors.New(msg)
+}
+
+func (a *App) inputsInsertInput(ctx context.Context, req inputsInsertRequest) (inputsInsertResult, error) {
+	var zero inputsInsertResult
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	binding, err := a.inputsProfile(req.Application)
+	if err != nil {
+		return zero, err
+	}
+	param, ok := parameterByName(binding.Profile.Parameters, req.Key)
+	if !ok {
+		return zero, errors.New("unknown inputs parameter")
+	}
+	if err = req.Target.validate(); err != nil {
+		return zero, err
+	}
+	a.mu.Lock()
+	gate := a.approvalGate
+	injector := a.inputInjector
+	a.mu.Unlock()
+	// An agent reaches this handler only in yolo mode, which waives approvals. It
+	// cannot supply one: approved is a person's word and is ignored for an agent.
+	if !a.actsForAgent(a.requestOperator(ctx)) {
+		if gate != nil {
+			approved, gateErr := gate(ctx, InsertApprovalRequest{
+				Application: req.Application,
+				Key:         req.Key,
+				Target:      req.Target,
+			})
+			if gateErr != nil {
+				return zero, errors.New("insert-input approval failed")
+			}
+			if !approved {
+				return zero, errors.New("insert-input approval denied")
+			}
+		} else if !req.Approved {
+			return zero, errors.New("approval required for insert-input")
+		}
+	}
+	if injector == nil {
+		injector = brokerInputInjector{app: a, application: req.Application, param: param}
+	}
+	a.inputsMu.Lock()
+	if err = ctx.Err(); err != nil {
+		a.inputsMu.Unlock()
+		return zero, err
+	}
+	value, blob, err := a.resolveStoredInputLocked(req.Application, req.Key, binding)
+	a.inputsMu.Unlock()
+	if err != nil {
+		return zero, err
+	}
+	if err = injector.VerifyTarget(ctx, req.Target); err != nil {
+		return zero, scrubInsertError(err, value.Display(), blob)
+	}
+	// Logged before the value leaves: a failed injection may still have typed it.
+	a.inputsMu.Lock()
+	err = a.appendInputsLog(inputsLogLine("insert-input", req.Application, req.Key, a.actor(ctx)))
+	a.inputsMu.Unlock()
+	if err != nil {
+		return zero, err
+	}
+	switch value.Type {
+	case "string":
+		err = injector.InjectText(ctx, req.Target, value.Text)
+	case "object", "array":
+		err = injector.InjectText(ctx, req.Target, string(value.JSON))
+	case "file":
+		err = injector.InjectFile(ctx, req.Target, value.File, blob)
+	default:
+		err = errors.New("unsupported inputs value type")
+	}
+	if err != nil {
+		return zero, scrubInsertError(err, value.Display(), blob)
+	}
+	return inputsInsertResult{
+		Injected: true,
+		Key:      req.Key,
+		Target:   req.Target,
+	}, nil
+}
+
+// brokerInputInjector types a stored value through the native broker. Where a
+// value may go is decided by reviewed files, not by the request: the target must
+// be an editable field of a desktop profile that draws on the same catalog.
+// Otherwise an agent could send a secret to any window it can read, which is the
+// disclosure jarvis.inputs.get is refused for.
+type brokerInputInjector struct {
+	app         *App
+	application string
+	param       workflow.Parameter
+}
+
+func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error) {
+	if target.PID == 0 || target.Tenant == "" {
+		return tenantBinding{}, errors.New("insert-input requires a target pid and the tenant of a reviewed desktop profile")
+	}
+	binding, err := b.app.profile(target.Tenant)
+	if err != nil {
+		return tenantBinding{}, err
+	}
+	bound, ok := parameterByName(binding.Profile.Parameters, b.param.Name)
+	if b.app.inputsCatalogOf(binding.Profile) != b.application || !ok || bound != b.param {
+		return tenantBinding{}, fmt.Errorf("desktop profile %q does not draw on inputs application %q", target.Tenant, b.application)
+	}
+	selector := workflow.Selector{Role: target.Role, Name: target.Name, Identifier: target.Identifier}
+	if !binding.Policy.AllowsStepKind("set_value") || !binding.Policy.AllowsEffect("read") ||
+		!binding.Policy.AllowsEditable(selector) || !profileAllowsReadLadder(binding.Profile, selector) {
+		return tenantBinding{}, errors.New("target control is not a reviewed editable field")
+	}
+	return binding, nil
+}
+
+// inputsCatalogOf names the inputs application a desktop profile's parameters
+// come from, or "".
+func (a *App) inputsCatalogOf(p Profile) string {
+	if p.InputsApplication != "" {
+		return p.InputsApplication
+	}
+	if v, ok := a.adapterFor(p.Application).(*VaniDesktopAdapter); ok {
+		return v.catalog()
+	}
+	return ""
+}
+
+func (b brokerInputInjector) matchNode(obs computer.Observation, target InsertTarget) (computer.Node, error) {
+	if target.Window != "" && obs.Surface.Title != target.Window {
+		return computer.Node{}, errors.New("target window does not match expected title")
+	}
+	var matches []computer.Node
+	for _, n := range obs.Nodes {
+		if target.Role != "" && !strings.EqualFold(n.Role, target.Role) {
+			continue
+		}
+		if target.Name != "" && n.Name != target.Name {
+			continue
+		}
+		if target.Identifier != "" && (n.Identifier == nil || *n.Identifier != target.Identifier) {
+			continue
+		}
+		matches = append(matches, n)
+	}
+	if len(matches) != 1 {
+		return computer.Node{}, fmt.Errorf("target verification matched %d controls, want 1", len(matches))
+	}
+	node := matches[0]
+	if strings.EqualFold(node.Role, "password") {
+		return computer.Node{}, errors.New("insert-input refuses password controls")
+	}
+	if !node.Enabled || !node.Editable {
+		return computer.Node{}, errors.New("target control is not enabled and editable")
+	}
+	return node, nil
+}
+
+// withTarget opens a session on the reviewed window, finds the one matching
+// control in a fresh observation and hands it to use, which may be nil.
+func (b brokerInputInjector) withTarget(ctx context.Context, target InsertTarget, use func(*computer.Client, computer.Session, string, computer.Node) error) (err error) {
+	binding, err := b.binding(target)
+	if err != nil {
+		return err
+	}
+	runID, err := identifier()
+	if err != nil {
+		return err
+	}
+	as, err := b.app.openAppSession(ctx, appSessionOptions{
+		RunID:           runID,
+		Application:     binding.Profile.Application,
+		Tenant:          target.Tenant,
+		PID:             target.PID,
+		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
+		WindowMatcher:   binding.Profile.windowMatcher(),
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
+	})
+	if err != nil {
+		return err
+	}
+	defer as.close(&err, nil)
+	obs, err := as.client.Observe(ctx, as.session)
+	if err != nil {
+		return err
+	}
+	node, err := b.matchNode(obs, target)
+	if err != nil || use == nil {
+		return err
+	}
+	return use(as.client, as.session, obs.ID, node)
+}
+
+func (b brokerInputInjector) VerifyTarget(ctx context.Context, target InsertTarget) error {
+	return b.withTarget(ctx, target, nil)
+}
+
+// InjectText finds the control again rather than trusting VerifyTarget, whose
+// session is over.
+func (b brokerInputInjector) InjectText(ctx context.Context, target InsertTarget, text string) error {
+	return b.withTarget(ctx, target, func(client *computer.Client, session computer.Session, observationID string, node computer.Node) error {
+		actionID, err := identifier()
+		if err != nil {
+			return err
+		}
+		receipt, err := client.Act(ctx, session, computer.Action{
+			ActionID:      actionID,
+			ObservationID: observationID,
+			TargetID:      node.ID,
+			Kind:          "set_value",
+			Effect:        "read",
+			Text:          &text,
+			Sensitive:     true,
+		})
+		if err != nil {
+			return err
+		}
+		if receipt.Delivery != "sent" {
+			return fmt.Errorf("insert-input was not confirmed (delivery %q)", receipt.Delivery)
+		}
+		return nil
+	})
+}
+
+func (b brokerInputInjector) InjectFile(_ context.Context, _ InsertTarget, _ workflow.FileAttachment, _ []byte) error {
+	return errors.New("file target injection requires a configured file injector")
 }
 
 func (a *App) inputsList(ctx context.Context, application string) ([]string, error) {
@@ -381,11 +901,14 @@ func (a *App) inputsDelete(ctx context.Context, application, key string) (bool, 
 	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
 		return false, err
 	}
-	_, existed := doc.Values[key]
+	prev, existed := doc.Values[key]
 	if existed {
 		delete(doc.Values, key)
 		if err = a.writeInputsStore(application, doc); err != nil {
 			return false, err
+		}
+		if prev.Type == "file" {
+			a.removeUnusedBlob(prev.File.SHA256)
 		}
 	}
 	if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor(ctx))); err != nil {
@@ -461,7 +984,7 @@ func (a *App) inputsStorePath(application string) string {
 
 func (a *App) readInputsStore(application string) (inputsDocument, error) {
 	var doc inputsDocument
-	raw, err := readBounded(a.inputsStorePath(application), 1<<20)
+	raw, err := readBounded(a.inputsStorePath(application), maxInputsStoreBytes)
 	if err != nil {
 		return doc, err
 	}
@@ -474,6 +997,15 @@ func (a *App) readInputsStore(application string) (inputsDocument, error) {
 func (a *App) writeInputsStore(application string, doc inputsDocument) error {
 	doc.SchemaVersion = 1
 	doc.Application = application
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	// Half the read limit: the file is written indented. A store over the limit
+	// could never be read, or repaired, again.
+	if len(raw) > maxInputsStoreBytes/2 {
+		return errors.New("inputs store is full")
+	}
 	return writeJSON(a.inputsStorePath(application), doc)
 }
 
@@ -596,6 +1128,9 @@ func (a *App) configureInputs(register opRegistrar) error {
 				Key   string         `json:"key"`
 				Value workflow.Value `json:"value"`
 			}{p.Key, value}, err
+		}),
+		"jarvis.inputs.insert-input": handler(func(ctx context.Context, p inputsInsertRequest) (inputsInsertResult, error) {
+			return a.inputsInsertInput(ctx, p)
 		}),
 	}
 	for name, h := range ops {
