@@ -163,10 +163,8 @@ func OpenPath(path string) (*Store, error) {
 }
 
 func sqliteDSN(absPath string) string {
-	u := url.URL{
-		Scheme: "file",
-		Path:   filepath.ToSlash(absPath),
-	}
+	path := sqliteURIPath(absPath)
+	u := url.URL{Scheme: "file", Path: path, OmitHost: !strings.HasPrefix(path, "/")}
 	q := url.Values{}
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", DefaultBusyTimeoutMS))
 	q.Add("_pragma", "journal_mode(WAL)")
@@ -182,6 +180,21 @@ func sqliteDSN(absPath string) string {
 	q.Add("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+// sqliteURIPath spells an absolute path for a SQLite "file:" URI. The part after
+// "file://" up to the next slash is a server name to SQLite, so a drive path
+// needs a slash in front of it: file:///C:/x. url.URL escapes the characters
+// that would end the path (?, #) or start an escape (%).
+func sqliteURIPath(abs string) string {
+	if strings.HasPrefix(abs, `\\?\`) {
+		return abs // Windows reads this form only with its backslashes
+	}
+	path := filepath.ToSlash(abs)
+	if len(path) >= 2 && path[1] == ':' {
+		return "/" + path
+	}
+	return path
 }
 
 // Path returns the absolute path of the SQLite database file.

@@ -43,6 +43,55 @@ func TestOpenInitializesSchemaAndWAL(t *testing.T) {
 	}
 }
 
+// SQLite opens the store by URI, so a folder name must not change what the URI
+// says: the database is at the path it was asked for, with every setting on.
+func TestOpenAcceptsAnyFolderName(t *testing.T) {
+	names := []string{"with space", "a#b", "100%", "a%20b", "é ü", "a&_pragma=foreign_keys(OFF)"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "what?", "?mode=memory", `back\slash`, "C:")
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), name)
+			s, err := Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			var file string
+			if err := s.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := os.Stat(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			asked, err := os.Stat(DBPath(root))
+			if err != nil || asked.Size() == 0 || !os.SameFile(opened, asked) {
+				t.Fatalf("SQLite opened %s, want %s (%v)", file, DBPath(root), err)
+			}
+			var foreignKeys int
+			if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+				t.Fatalf("foreign_keys = %d, %v", foreignKeys, err)
+			}
+		})
+	}
+}
+
+func TestSQLiteURIPath(t *testing.T) {
+	for in, want := range map[string]string{
+		"/home/u/x.sqlite":        "file:///home/u/x.sqlite?",
+		"C:/Users/u/x.sqlite":     "file:///C:/Users/u/x.sqlite?",
+		"D:/a b/#1/50%/x.sqlite":  "file:///D:/a%20b/%231/50%25/x.sqlite?",
+		"//server/share/x.sqlite": "file:////server/share/x.sqlite?",
+		`\\?\C:\deep\x.sqlite`:    "file:%5C%5C%3F%5CC:%5Cdeep%5Cx.sqlite?",
+	} {
+		if got := sqliteDSN(in); !strings.HasPrefix(got, want) {
+			t.Errorf("sqliteDSN(%q) = %q, want it to start with %q", in, got, want)
+		}
+	}
+}
+
 func TestIngestQueryFTS5AndLatency(t *testing.T) {
 	root := t.TempDir()
 	store, err := Open(root)
