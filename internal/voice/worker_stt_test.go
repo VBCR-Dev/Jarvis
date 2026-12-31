@@ -135,3 +135,26 @@ func TestSubprocessTranscriberCancelsCleanlyDuringSlowLoad(t *testing.T) {
 		t.Fatalf("cancellation took too long (%v); worker blocked host stop controls", elapsed)
 	}
 }
+
+// Closing a worker that has left by itself is not a failure.
+func TestSubprocessTranscriberClosesAnExitedWorker(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewSubprocessTranscriber(SubprocessSTTConfig{Command: exe, Args: []string{"-test.run=^$"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.ensureStarted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-worker.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the worker did not exit")
+	}
+	if err := worker.Close(); err != nil {
+		t.Fatalf("closing a worker that had exited: %v", err)
+	}
+}

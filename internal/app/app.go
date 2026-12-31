@@ -25,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/instant"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
+	"github.com/bharathvbcr/Jarvis/internal/procexit"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -542,7 +543,7 @@ func (a *App) Close() error {
 		err = fmt.Errorf("close left %d run(s) without a finished exit", unfinished)
 	}
 	if c != nil {
-		err = errors.Join(err, closeBroker(c))
+		err = errors.Join(err, procexit.WithoutLateKill(c.Close()))
 	}
 	if !a.background.close(5 * time.Second) {
 		err = errors.Join(err, errors.New("close left background work unfinished"))
@@ -1188,7 +1189,7 @@ func (a *App) runHints(e *runEntry, key HintKey, p *workflow.Program, policy Pol
 // reached the host. Retire the broker and every helper before another owner is
 // admitted; a lost attach response cannot leave a hidden desktop session.
 func (a *App) discardBroker(c *computer.Client) error {
-	err := closeBroker(c)
+	err := procexit.WithoutLateKill(c.Close())
 	a.mu.Lock()
 	if a.client == c {
 		a.client = nil

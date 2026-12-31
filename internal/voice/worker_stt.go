@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/procexit"
 )
 
 const (
@@ -230,9 +231,6 @@ func (w *SubprocessTranscriber) killLocked() error {
 		_ = stdin.Close()
 	}
 	err := killWorkerGroup(cmd)
-	if errors.Is(err, os.ErrProcessDone) {
-		err = nil
-	}
 	if pipe != nil {
 		_ = pipe.Close()
 	}
@@ -240,7 +238,7 @@ func (w *SubprocessTranscriber) killLocked() error {
 	defer timer.Stop()
 	select {
 	case <-done:
-		return err
+		return procexit.WithoutLateKill(err)
 	case <-timer.C:
 		return errors.Join(err, errors.New("speech worker did not exit within cleanup deadline"))
 	}
