@@ -54,18 +54,20 @@ type watchOptions struct {
 
 // runEvent is one --events line.
 type runEvent struct {
-	Event         string                 `json:"event"`
-	RunID         string                 `json:"run_id"`
-	Phase         string                 `json:"phase,omitempty"`
-	Epoch         uint64                 `json:"epoch,omitempty"`
-	ActionID      string                 `json:"action_id,omitempty"`
-	ObservationID string                 `json:"observation_id,omitempty"`
-	Controller    string                 `json:"controller,omitempty"`
-	Reason        string                 `json:"reason,omitempty"`
-	Answer        string                 `json:"answer,omitempty"`
-	Path          string                 `json:"path,omitempty"`
-	Progress      *app.DiscoveryProgress `json:"progress,omitempty"`
-	Run           *app.RunView           `json:"run,omitempty"`
+	Event         string `json:"event"`
+	RunID         string `json:"run_id"`
+	Phase         string `json:"phase,omitempty"`
+	Epoch         uint64 `json:"epoch,omitempty"`
+	ActionID      string `json:"action_id,omitempty"`
+	ObservationID string `json:"observation_id,omitempty"`
+	Controller    string `json:"controller,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	// Detail is what a step that waits for approval would do.
+	Detail   []string               `json:"detail,omitempty"`
+	Answer   string                 `json:"answer,omitempty"`
+	Path     string                 `json:"path,omitempty"`
+	Progress *app.DiscoveryProgress `json:"progress,omitempty"`
+	Run      *app.RunView           `json:"run,omitempty"`
 }
 
 // controlEvent acknowledges one answer line. Sent means the control reached
@@ -255,7 +257,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					return err
 				}
 				if atHumanGate(v.State.Phase) {
-					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}
+					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Detail: v.PendingDetail}
 					if err := cancelAtGate(v.State.Epoch); err != nil {
 						return err
 					}
@@ -349,7 +351,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			}
 			if !o.events {
 				if linesClosed {
-					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}
+					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Detail: v.PendingDetail}
 					if err := cancelAtGate(v.State.Epoch); err != nil {
 						return err
 					}
@@ -358,7 +360,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				fmt.Fprint(o.stderr, formatGatePrompt(v))
 				continue
 			}
-			gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason}
+			gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason, Detail: v.PendingDetail}
 			if answering && !stdinClosed {
 				gate.Answer = "stdin"
 			}

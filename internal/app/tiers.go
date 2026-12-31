@@ -212,17 +212,7 @@ func (a *App) executeTiers(ctx context.Context, e *runEntry, plans []tierPlan, b
 					return err
 				}
 			}
-			e.mu.Lock()
-			e.run = nil
-			e.program = tier.program
-			e.frameIndex, e.frameIndexScanned = nil, false
-			e.view.Capability = tier.program.Capability()
-			e.view.ExecutionTier = tier.name
-			e.view.State = workflow.State{Phase: "admitted"}
-			e.view.Observation, e.view.Report = nil, nil
-			// Each tier has its own sealed bundle.
-			e.view.EvidenceDir = filepath.Join(a.cfg.Root, "evidence", "private", id+"-"+tier.name)
-			e.mu.Unlock()
+			e.startTier(tier, filepath.Join(a.cfg.Root, "evidence", "private", id+"-"+tier.name))
 		}
 		e.mu.Lock()
 		firstRecord := len(e.view.Records)
@@ -249,6 +239,23 @@ func (a *App) executeTiers(ctx context.Context, e *runEntry, plans []tierPlan, b
 		e.mu.Unlock()
 	}
 	return nil
+}
+
+// startTier turns the entry to the next tier. Each has its own sealed bundle in
+// dir, and the records of the tiers before it stay in the view with their frames.
+func (e *runEntry) startTier(tier tierPlan, dir string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ended := &runEntry{view: RunView{RunID: e.view.RunID, EvidenceDir: e.view.EvidenceDir}, frameIndex: e.frameIndex, frameIndexScanned: e.frameIndexScanned}
+	e.earlierTiers = append([]*runEntry{ended}, e.earlierTiers...)
+	e.run = nil
+	e.program = tier.program
+	e.frameIndex, e.frameIndexScanned = nil, false
+	e.view.Capability = tier.program.Capability()
+	e.view.ExecutionTier = tier.name
+	e.view.State = workflow.State{Phase: "admitted"}
+	e.view.Observation, e.view.Report = nil, nil
+	e.view.EvidenceDir = dir
 }
 
 func (a *App) recordTier(tier tierPlan, req StartRequest, view RunView, succeeded bool, took time.Duration) {

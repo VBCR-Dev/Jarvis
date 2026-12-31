@@ -2,12 +2,14 @@ package app
 
 import (
 	"archive/zip"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -483,8 +485,26 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		return computer.Observation{}, err
 	}
 	if observation == "" {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
+	e.mu.Lock()
+	tiers := append([]*runEntry{e}, e.earlierTiers...)
+	e.mu.Unlock()
+	var missing error
+	for _, tier := range tiers {
+		o, err := tier.frame(ctx, observation)
+		if !errors.Is(err, errFrameNotFound) && !errors.Is(err, fs.ErrNotExist) {
+			return o, err
+		}
+		missing = cmp.Or(missing, err)
+	}
+	return computer.Observation{}, missing
+}
+
+var errFrameNotFound = errors.New("observation frame not found")
+
+// frame reads one capture from the entry's own evidence directory.
+func (e *runEntry) frame(ctx context.Context, observation string) (computer.Observation, error) {
 	e.mu.Lock()
 	dir := e.view.EvidenceDir
 	prefix, indexed := e.frameIndex[observation]
@@ -500,7 +520,7 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 			return o, nil
 		}
 	} else if scanned {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
 
 	files, err := os.ReadDir(dir)
@@ -540,26 +560,28 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	}
 
 	e.mu.Lock()
-	if e.frameIndex == nil {
-		e.frameIndex = make(map[string]string, len(found))
-	}
-	if indexed && e.frameIndex[observation] == prefix {
-		if matchedPrefix != "" {
-			e.frameIndex[observation] = matchedPrefix
-		} else {
-			delete(e.frameIndex, observation)
+	if e.view.EvidenceDir == dir { // else the next tier's index is there now
+		if e.frameIndex == nil {
+			e.frameIndex = make(map[string]string, len(found))
 		}
-	}
-	for obsID, p := range found {
-		if _, exists := e.frameIndex[obsID]; !exists {
-			e.frameIndex[obsID] = p
+		if indexed && e.frameIndex[observation] == prefix {
+			if matchedPrefix != "" {
+				e.frameIndex[observation] = matchedPrefix
+			} else {
+				delete(e.frameIndex, observation)
+			}
 		}
+		for obsID, p := range found {
+			if _, exists := e.frameIndex[obsID]; !exists {
+				e.frameIndex[obsID] = p
+			}
+		}
+		e.frameIndexScanned = true
 	}
-	e.frameIndexScanned = true
 	e.mu.Unlock()
 
 	if matchedPrefix == "" {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
 	if err := ctx.Err(); err != nil {
 		return matched, err

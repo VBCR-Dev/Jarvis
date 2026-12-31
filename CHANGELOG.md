@@ -11,9 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Go 1.27.5: `go.mod`, the `go.work` that `cmd/dev` writes, and the README prerequisites move from 1.27.4 to 1.27.5, which fixes GO-2026-7038 (`encoding/json`), GO-2026-7049, GO-2026-7051 (`net/http`) and GO-2026-7052 (`net/http/internal/http2`), reported by the new `govulncheck` job.
 
+- Host-plane steps are judged by what they do. A command, AppleScript or browser script that its capability labels `read` no longer passes `unattended_change: false`, and is not run again by another tier. `script_policy` folders and command arguments that reach the product's private state are refused.
+- `jarvis.inputs.insert-input` types only into a field the policy lists in `sensitive_targets`, and an agent outside yolo mode can no longer start a discovery or a task in `drive` mode.
+
 ### Changed
 
-- `jarvis discover`, `jarvis.discovery.start` and the discovery that `jarvis run` falls back to are dry runs unless a mode says otherwise (`--live`, or `mode: "drive"`). A dry run records `planned-capability.json` and publishes nothing.
+- `jarvis discover`, `jarvis.discovery.start` and the discovery that `jarvis run` falls back to are dry runs unless a mode says otherwise (`--live`, or `mode: "drive"`). A dry run records `planned-capability.json` and publishes nothing; one that ends without a plan fails.
 - `events.jsonl` records carry `schema_version: 2` and, for timed actions, six clocks from capture to feedback. Version 1 journals still load.
 - An agent-operated replay, discovery or task, whether from `--yolo` or a yolo MCP client on a person's host, refuses a change step unless the policy sets `unattended_change: true`. The shipped bank policy does not. `--unattended` accepts only a revision a person promoted.
 - A discovery is verified against the same held-out lock as a replay before it publishes a capability, and by `jarvis.evidence.verify` afterwards.
@@ -21,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
 
 - The no-model fast path has a larger grammar (`internal/instant`): role words, fills, scroll amounts and repeats, and key chords, which always wait for a person. A task it can carry out needs no model key. The bank policy permits `key_chord`, and a program that marks one as a read is refused. `act` takes a role word, such as `press the Approve tab`, refuses an ambiguous name, and says so when a key chord or scroll cannot be done from there.
-- Discovery checks each step against the state the broker reads back, and the last screen before it publishes a capability or finishes a routed one: no open menu, no unsaved document, the address, tab, switch and JSON the task asked for. The verdict is `done_proof` in the run view and `done-proof.json` in the evidence. It can only refuse; the evidence verifier still decides.
+- Discovery checks each step against the state the broker reads back, and the last screen before it publishes a capability or finishes a routed one: no open menu, no unsaved document, the address, tab, switch and JSON the task asked for. The verdict is `done_proof` in the run view and `done-proof.json` in the evidence. It can only refuse; the evidence verifier still decides. It takes a fresh capture, tells controls with one label apart, compares the query and fragment of a named address, and refuses a change that no screen has shown; a step with no visible effect is reported to the model instead of being counted as verified.
 - Discovery and assisted recovery send the controls on the screen as compact text: one full `[AX SNAPSHOT]`, then `[AX DELTA]` results with what changed. An image the model already has is not sent again, and prompt cache hints are set for the providers that take them.
 - Cached Gemini input is charged at a quarter of the input rate (price table `google-standard-2027-conservative-cached-2026-12-30`); `jarvis.budget.get` names the table, and `cache_hit_rate` in a discovery says how much of the input was cached.
 - Observations name a tagged `surface` instead of `window`, nodes a `handle` instead of `native_path`, and the screenshot may be absent, in evidence files, `jarvis.frame.get` and run views. Evidence recorded in the old shape can still be opened by Jarvis and the workbench.
@@ -32,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Locator hits in `bundle.json` and `rung_indexes` in campaign reports name the reviewed selector, also when run hints tried it first.
 - A policy with `schema_version: 2` may allow host-plane steps with `script_policy`, but not together with `sandbox`.
 - A finished run is written to desktop memory in the background, so `jarvis.memory.runs` can show it a moment after the run ends.
+
+- The approval prompt of `jarvis replay` and `discover`, the `needs_human` event, the run view (`pending_detail`) and the workbench show the command, script, request or keys that wait. The workbench can approve or deny a host-plane step, which has no control on the screen.
+- `[AX SNAPSHOT]` and `[AX DELTA]` lines carry `toggle=`, `focused` and `secure`.
+- A `sandbox` that names `allowed_commands` is refused; nothing read it.
 
 ### Added
 
@@ -46,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Execution tiers of schema 2 capabilities: `replay --tier`, and `run --capability`, `--tier` and `--allow-discovery`, with fallback only when the failed tier certainly changed nothing. A dry run or a guide plans host steps without running them, does not fall back and does not touch the health of a tier.
 - Run hints (`.local/run-hints`): learned selector order, settle time and read-only recoveries for later replays of the same program and tenant, sealed in each run's evidence as `run-hints.json`. `jarvis memory export-overlay` writes them as an overlay to review.
 - `jarvis.anchor.create` takes a `target` to keep the anchor for later runs; only a person may set it.
-- `jarvis.inputs.insert-input` types a stored value into a reviewed editable field. Stored inputs may be strings, integers, booleans, money, objects, arrays or files, and the bank binary is optional for `jarvis serve`.
+- `jarvis.inputs.insert-input` types a stored value into a reviewed editable field. Stored inputs may be sensitive strings, objects, arrays or files (files cannot be inserted yet), and the bank binary is optional for `jarvis serve`.
 - `replay --assist-provider fixture` and `--assist-fixture`: offline rehearsal of assisted recovery. `assistance.json` records the choice, its cost and whether it was live.
 - `cmd/qualify`: scenarios `gemini-live` and `gemini-assist`, report schema 4 with phase timings and latency percentiles, and `--apply-catalog`.
 - Agents may not set `provider`, `base_url`, `assist_provider` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.

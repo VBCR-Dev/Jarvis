@@ -381,9 +381,12 @@ type runEntry struct {
 	assistCancel      context.CancelFunc
 	frameIndex        map[string]string
 	frameIndexScanned bool
-	policy            *PolicyDocument // the reviewed policy of a replay
-	learning          runLearning
-	lastUsed          time.Time // guarded by App.mu
+	// earlierTiers are the tiers that ran before this one, latest first. The view
+	// keeps their records, and each has its frames in a directory of its own.
+	earlierTiers []*runEntry
+	policy       *PolicyDocument // the reviewed policy of a replay
+	learning     runLearning
+	lastUsed     time.Time // guarded by App.mu
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {

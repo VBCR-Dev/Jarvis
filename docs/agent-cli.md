@@ -84,7 +84,7 @@ stdout carries one JSON object per line. stderr keeps its human-readable lines.
 |---|---|
 | `started` | `run_id` |
 | `phase` | `phase`, `epoch`, `controller`, `reason`, on every phase change |
-| `needs_human` | `phase` (`awaiting_approval` or `paused`), `action_id`, `observation_id`, `epoch` |
+| `needs_human` | `phase` (`awaiting_approval` or `paused`), `action_id`, `observation_id`, `epoch`, and `detail`: what the step would do (its command, script, request or keys) |
 | `timeout` | `phase`, `epoch`, `reason`, emitted before `finished` when `--timeout` expires |
 | `cancelled` | `phase`, `epoch`, `reason`, emitted when the run is cancelled by an interrupt |
 | `finished` | `phase` and `run`, the final run view (the shape `jarvis.run.get` returns) |
@@ -263,7 +263,7 @@ underscores (`jarvis_run_list`), for clients that allow no dots.
   session that a person opened is refused in every mode. Close it when done: it
   holds the desktop for up to 15 idle minutes.
 - `jarvis.discovery.start` and a `jarvis.task.run` that discovers send no input
-  unless `mode` is `drive` or `background`. Without `mode` a discovery is a dry
+  unless `mode` is `drive` or `background`, and `drive` needs yolo mode. Without `mode` a discovery is a dry
   run: read `mode` in the run view or the task result before you report a task
   as done.
 - `provider` and `base_url` (`jarvis.discovery.start`, `jarvis.task.run`), and
