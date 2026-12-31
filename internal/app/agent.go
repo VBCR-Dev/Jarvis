@@ -151,6 +151,11 @@ var agentOps = map[string]opPolicy{
 	"jarvis.voice.stop":       {class: OpHumanOnly, live: true},
 	"jarvis.voice.status":     {class: OpHumanOnly, live: true},
 	"jarvis.voice.transcribe": {class: OpHumanOnly, live: true},
+	"jarvis.session.open":     {class: OpProcessScoped},
+	"jarvis.session.mode":     {class: OpProcessScoped},
+	"jarvis.session.step":     {class: OpProcessScoped},
+	"jarvis.session.get":      {class: OpProcessScoped},
+	"jarvis.session.close":    {class: OpProcessScoped},
 }
 
 // safeControls are the jarvis.run.control kinds that can only stop or
@@ -185,6 +190,8 @@ func AgentOps(served []string) []OpInfo {
 			switch {
 			case op == "jarvis.run.control":
 				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
+			case strings.HasPrefix(op, "jarvis.session."):
+				info.Note = "drive mode, live voice and approvals are human-only (or yolo mode); an agent reaches only sessions an agent opened"
 			case p.live:
 				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo or jarvis mcp --yolo"
 			}
@@ -232,6 +239,11 @@ func (a *App) admitAgent(op string, params json.RawMessage, inline bool, mode Ag
 	if op == "jarvis.run.control" && mode != AgentModeYolo {
 		if kind, needs := controlNeedsHuman(params); needs {
 			return refuse(ErrAgentRefused, "jarvis.run.control kind %q is not an allowlisted safe control; approve or intervene at a terminal (jarvis replay) or in the workbench", kind)
+		}
+	}
+	if mode != AgentModeYolo {
+		if what, needs := sessionNeedsHuman(op, params); needs {
+			return refuse(ErrAgentRefused, "%s: %s is for a person to ask for (or an agent in yolo mode)", op, what)
 		}
 	}
 	switch {

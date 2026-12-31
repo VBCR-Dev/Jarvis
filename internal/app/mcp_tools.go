@@ -223,6 +223,27 @@ var mcpToolDefs = map[string]mcpToolDef{
 		description: "Cancel a running task and the run it started.",
 		schema:      `{"type":"object","properties":{"task_id":{"type":"string","description":"Task identifier."}},"required":["task_id"],"additionalProperties":false}`,
 	},
+	"jarvis.session.open": {
+		description: "Open an interactive session on a tenant's application and step it by hand. It holds the desktop until it is closed or idle. Dry run by default. Poll jarvis.session.get while busy; see its screen with jarvis.run.get.",
+		schema:      `{"type":"object","properties":{"tenant":{"type":"string","description":"Target tenant: the name of a desktop profile in profiles/, such as north or south."},"pid":{"type":"integer","minimum":0,"description":"Existing process to attach to. Required for any application but the synthetic bank."},"mode":{"type":"string","enum":["drive","background","dry_run","guide"],"description":"dry_run (default) checks and records steps; background acts through accessibility; guide points; drive acts in the foreground and is human-only outside yolo mode."},"inputs":{"type":"object","description":"Typed workflow inputs."},"voice_enabled":{"type":"boolean","description":"Open live voice too. Human-only outside yolo mode."},"live_provider":{"type":"string","enum":["gemini","fixture"],"description":"Live voice provider; fixture answers offline."}},"required":["tenant"],"additionalProperties":false}`,
+	},
+	"jarvis.session.mode": {
+		description: "Attach an interactive session again in another mode. Its epoch moves on and planned steps are dropped.",
+		schema:      `{"type":"object","properties":{"session_id":{"type":"string","description":"Session identifier, which is also a run_id."},"mode":{"type":"string","enum":["drive","background","dry_run","guide"],"description":"New mode. drive is human-only outside yolo mode."},"epoch":{"type":"integer","minimum":0,"description":"Current epoch; a stale one is refused."},"reason":{"type":"string","description":"Recorded in the journal."}},"required":["session_id","mode"],"additionalProperties":false}`,
+	},
+	"jarvis.session.step": {
+		description: "Take one step in an interactive session: observe, plan, deny, guide or barge_in; approve and voice are human-only outside yolo mode. A step that changes something waits for approval with jarvis.run.control.",
+		schema:      `{"type":"object","properties":{"session_id":{"type":"string","description":"Session identifier, which is also a run_id."},"kind":{"type":"string","enum":["observe","plan","approve","deny","guide","voice","barge_in"],"description":"What to do."},"epoch":{"type":"integer","minimum":0,"description":"Current epoch; a stale one is refused."},"action_id":{"type":"string","description":"For approve and deny: the planned step."},"step":` + desktopStepSchema + `,"overlay":` + guideOverlaySchema + `,"prompt":{"type":"string","description":"For voice: what to say in text."},"audio_pcm16_base64":{"type":"string","description":"For voice: mono PCM16LE audio."},"sample_rate_hz":{"type":"integer","minimum":0,"description":"Audio sample rate (default 16000)."}},"required":["session_id","kind"],"additionalProperties":false}`,
+	},
+	"jarvis.session.get": {
+		description: "Inspect an interactive session: its mode, planned steps, last result and the events after a cursor.",
+		readOnly:    true,
+		schema:      `{"type":"object","properties":{"session_id":{"type":"string","description":"Session identifier, which is also a run_id."},"cursor_events":{"type":"integer","minimum":0,"description":"event_cursor of the last answer."}},"required":["session_id"],"additionalProperties":false}`,
+	},
+	"jarvis.session.close": {
+		description: "Close an interactive session and free the desktop.",
+		schema:      `{"type":"object","properties":{"session_id":{"type":"string","description":"Session identifier, which is also a run_id."},"reason":{"type":"string","description":"Recorded in the journal."}},"required":["session_id"],"additionalProperties":false}`,
+	},
 	"jarvis.voice.start": {
 		description: "Start a live voice session (human-only; requires yolo mode over MCP). The host captures no microphone, so this is always refused; use jarvis voice --mode live --audio-in.",
 		schema:      `{"type":"object","properties":{"model":{"type":"string","description":"Live model."},"system_instruction":{"type":"string","description":"System instruction."},"voice_name":{"type":"string","description":"Voice."},"resumption_handle":{"type":"string","description":"Handle of a session to resume."}},"additionalProperties":false}`,

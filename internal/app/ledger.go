@@ -120,6 +120,9 @@ func (m *liveMeter) hold(ctx context.Context) error {
 
 // touch records that the session sent or received something not yet reported.
 func (m *liveMeter) touch() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	m.unreported = true
 	m.mu.Unlock()
@@ -134,6 +137,9 @@ func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error)
 	}
 	if charge == 0 {
 		return 0, nil
+	}
+	if m == nil { // an offline session reported usage: refuse, never ignore it
+		return 0, errors.New("live voice usage has no meter")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -162,6 +168,9 @@ func (m *liveMeter) charge(ctx context.Context, u LiveMediaUsage) (int64, error)
 // close resolves the last hold: released when everything was reported, kept as
 // spent when the session ended with usage the server never reported.
 func (m *liveMeter) close(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.held {

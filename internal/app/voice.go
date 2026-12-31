@@ -18,6 +18,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
+// voiceToolRefused is the notification for a tool call the model made.
+const voiceToolRefused = "tool_refused"
+
 // VoiceStartRequest configures an opt-in Gemini Live voice session on the host.
 type VoiceStartRequest struct {
 	// Endpoint receives the API key and raw audio, Audio is the only thing a
@@ -25,6 +28,9 @@ type VoiceStartRequest struct {
 	Endpoint string                         `json:"-"`
 	Audio    voice.AudioSource              `json:"-"`
 	Notify   func(voice.RunnerNotification) `json:"-"`
+	// offline replaces the provider with a session that sends nothing, so it
+	// needs no key and is not metered.
+	offline voice.LiveSession
 
 	Model             string `json:"model,omitempty"`
 	SystemInstruction string `json:"system_instruction,omitempty"`
@@ -66,6 +72,7 @@ type voiceState struct {
 	mu               sync.Mutex
 	active           bool
 	runner           *voice.LiveRunner
+	send             func(context.Context, string) error
 	cancel           context.CancelFunc
 	done             chan struct{}
 	resumptionHandle string
@@ -189,7 +196,7 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 		if err != nil && !stopped {
 			a.voice.lastError = a.scrubVoiceText(err.Error())
 		}
-		a.voice.active, a.voice.runner, a.voice.cancel = false, nil, nil
+		a.voice.active, a.voice.runner, a.voice.send, a.voice.cancel = false, nil, nil, nil
 		a.voice.mu.Unlock()
 		close(done)
 	}
@@ -220,6 +227,9 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 		// No tool is declared to the model. A call it makes anyway is refused
 		// by the agent policy, or because nothing here dispatches it.
 		OnToolCall: func(_ context.Context, call voice.ToolCall) (map[string]any, error) {
+			if req.Notify != nil {
+				req.Notify(voice.RunnerNotification{Kind: voiceToolRefused, Text: a.scrubVoiceText(call.Name)})
+			}
 			if refusal := a.AdmitVoiceOp(call.Name, call.Args); refusal != nil {
 				return nil, fmt.Errorf("%s: %s", refusal.Code, refusal.Message)
 			}
@@ -248,6 +258,10 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 	})
 	a.voice.mu.Lock()
 	a.voice.runner = runner
+	a.voice.send = func(ctx context.Context, text string) error {
+		meter.touch()
+		return session.SendText(ctx, text, true)
+	}
 	a.voice.mu.Unlock()
 
 	go func() {
@@ -263,6 +277,9 @@ func (a *App) StartVoice(ctx context.Context, req VoiceStartRequest) (VoiceStatu
 // connectVoice reserves budget first, so an exhausted or unreadable campaign
 // ledger refuses the session before anything is sent.
 func (a *App) connectVoice(ctx context.Context, req VoiceStartRequest) (voice.LiveSession, *liveMeter, error) {
+	if req.offline != nil {
+		return req.offline, nil, req.offline.Connect(ctx)
+	}
 	secret, err := a.voiceCredential(req.Endpoint)
 	if err != nil {
 		return nil, nil, err
@@ -318,6 +335,22 @@ func (a *App) voiceCredential(endpoint string) (credentials.Secret, error) {
 		return credentials.Secret{}, fmt.Errorf("live voice: no Gemini key is bound to %s", u.Host)
 	}
 	return secret, nil
+}
+
+// sendVoiceText sends one written turn to the live session that owner names by
+// its done channel.
+func (a *App) sendVoiceText(ctx context.Context, owner <-chan struct{}, text string) error {
+	a.voice.mu.Lock()
+	send := a.voice.send
+	current := a.voice.done == owner
+	a.voice.mu.Unlock()
+	if send == nil || !current {
+		return errors.New("the live voice session has ended")
+	}
+	if err := send(ctx, text); err != nil {
+		return errors.New(a.scrubVoiceText(err.Error()))
+	}
+	return nil
 }
 
 // StopVoice ends the active live voice session, if any, and waits for its

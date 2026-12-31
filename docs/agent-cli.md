@@ -255,6 +255,12 @@ underscores (`jarvis_run_list`), for clients that allow no dots.
   operations admitted: a person's decisions stay refused, `run.control` takes
   only the safe kinds, and path params must resolve inside the root and outside
   `.local/`.
+- `jarvis.session.*` steps an application by hand. An answer with `busy` set is
+  still being worked on: poll `jarvis.session.get` with the last `event_cursor`.
+  An agent may open a session in `dry_run`, `background` or `guide`; `drive`,
+  `voice_enabled` and the step kinds `approve` and `voice` need yolo mode, and a
+  session that a person opened is refused in every mode. Close it when done: it
+  holds the desktop for up to 15 idle minutes.
 - `jarvis.discovery.start` and a `jarvis.task.run` that discovers send no input
   unless `mode` is `drive` or `background`. Without `mode` a discovery is a dry
   run: read `mode` in the run view or the task result before you report a task

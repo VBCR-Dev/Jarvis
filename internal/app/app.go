@@ -59,6 +59,7 @@ type App struct {
 	memoryClosed   bool
 	active         string
 	runs           map[string]*runEntry
+	sessions       map[string]*interactiveSession
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	modelProfile   ModelProfile

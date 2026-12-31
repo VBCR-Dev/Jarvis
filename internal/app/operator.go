@@ -20,6 +20,18 @@ func withOperator(ctx context.Context, operator string) context.Context {
 	return context.WithValue(ctx, operatorKey{}, operator)
 }
 
+type agentCallerKey struct{}
+
+// withAgentCaller marks a request that came over an agent transport, in any mode.
+func withAgentCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agentCallerKey{}, true)
+}
+
+func (a *App) fromAgent(ctx context.Context) bool {
+	marked, _ := ctx.Value(agentCallerKey{}).(bool)
+	return marked || a.requestOperator(ctx) == OperatorAgent
+}
+
 // requestOperator is who a host-plane request acts for: the operator its
 // transport was opened with, or else this App's.
 func (a *App) requestOperator(ctx context.Context) string {

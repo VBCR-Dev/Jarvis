@@ -52,6 +52,11 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.task.run` | process-scoped | path params confined to the product root |
 | `jarvis.task.get` | process-scoped | - |
 | `jarvis.task.cancel` | process-scoped | - |
+| `jarvis.session.open` | process-scoped | interactive session (default `dry_run`, voice off); `drive` and voice are human-only without `--yolo` |
+| `jarvis.session.mode` | process-scoped | attaches again in another mode and drops planned steps; `drive` is human-only without `--yolo` |
+| `jarvis.session.step` | process-scoped | observe, plan, deny, guide, barge_in; `approve` and `voice` are human-only without `--yolo` |
+| `jarvis.session.get` | process-scoped | an agent reaches only sessions an agent opened |
+| `jarvis.session.close` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
@@ -90,6 +95,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 - **Approvals:** by default an agent is refused approval, takeover, credential and sensitive-input operations, and the interactive CLI accepts `approve` only from a terminal. `replay --events` and `discover --events` stream NDJSON and cancel at the first human gate (exit 4).
 - **Memory** is a local SQLite store at `.local/memory/jarvis-memory.sqlite`, owner-only and separate from the evidence. Finished runs add redacted control names, selector hits, recoveries and run summaries, never screenshots or watched values. Discovery and assisted recovery receive a short, fenced excerpt as untrusted reference; it grants nothing. Writing a quirk, purging and exporting are human-only. Recording is best effort: a failure to record never changes a run.
 - **Yolo mode** (`--yolo` or `JARVIS_AGENT_MODE=yolo`) lets an agent operate Jarvis end to end: it answers gates with NDJSON controls on `--events` stdin, acts, takes over, promotes, and stores inputs. Each agent-operated run is marked (an `operator.json` sidecar, journal actor `agent`, `"operator":"agent"` in the run view), never counts as a human approval, and is refused by `cmd/qualify`.
+- **Interactive sessions** (`jarvis.session.open|mode|step|get|close`) let a client step a tenant's application by hand instead of asking a planner. A session holds the desktop like a run and its `session_id` is a `run_id`. It starts as a `dry_run`; changing mode attaches again, moves the epoch on and drops planned steps. Each step is compiled and checked against the tenant's policy, and one that changes something waits for `jarvis.run.control`. Live voice is opt-in, billed to the campaign ledger, and cannot act.
+- **Interactive sessions** (`jarvis.session.open`, `jarvis.session.mode`, `jarvis.session.step`, `jarvis.session.close`) default to safe `dry-run` mode (zero OS input) and support epoch-fenced mid-session transitions across `dry-run`, `background` (Accessibility-only without stealing focus), `guide` (portable overlay primitives without acting), and `drive` (foreground control requiring explicit human authorization or `--yolo`). Full-duplex PCM16 live voice is opt-in (`voice_enabled: true`), scrubbed through `Manvi`'s `PrivacyPolicy`, metered against the campaign budget ledger, and isolated from deterministic `jarvis.run.start` replays.
 
 ### Desktop applications beyond the bank
 

@@ -107,6 +107,10 @@ func (m agentModule) Configure(r *serve.Router) error {
 			if err := m.app.AdmitAgentLive(name, raw, m.mode); err != nil {
 				return nil, err
 			}
+			if err := m.app.admitSessionCaller(name, raw); err != nil {
+				return nil, err
+			}
+			ctx = withAgentCaller(ctx)
 			if m.mode == AgentModeYolo {
 				if err := m.app.admitRunDecision(name, raw); err != nil {
 					return nil, err
@@ -402,6 +406,7 @@ func (a *App) configureWith(register opRegistrar) error {
 		a.configureTaskRouter(register),
 		a.configureDiscovery(register),
 		a.configureVoice(register),
+		a.configureSession(register),
 	)
 }
 

@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jarvis trace replay` reads `events.jsonl`, and `--table` prints its action timings.
 - Model providers (`internal/llmrouter`) for the planner and decider roles of `.local/model-profile.json`: Gemini, Anthropic, Bedrock, OpenAI, xAI, OpenRouter and OpenAI-compatible or local servers, charged to one campaign ledger. A vendor's key goes only to that vendor's host.
 - `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
+- Interactive sessions (`jarvis.session.open|mode|step|get|close`): step a tenant's application by hand in any mode, with an epoch that fences mode changes and opt-in live voice. Drive mode, voice and approvals are refused to agents outside yolo mode, and an agent cannot reach a session a person opened.
 - `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.
 - Local desktop memory (`jarvis.memory.*`), profiles and policies for applications beyond the bank, and `jarvis browser-check`.
 - Agents may not set `provider`, `base_url`, `assist_provider` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
