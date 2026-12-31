@@ -288,6 +288,11 @@ func (s *GeminiLiveSession) connect(ctx context.Context, resumeHandle string) er
 	case <-s.ready:
 		return nil
 	case <-readDone:
+		select {
+		case <-s.ready: // set up and already over: the events say how it ended
+			return nil
+		default:
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.readErr != nil {
