@@ -109,7 +109,7 @@ func TestSplitDeciderBoundsASilentBackend(t *testing.T) {
 
 func TestSummarizedContextStaysValidJSON(t *testing.T) {
 	big := strings.Repeat("x", 4096)
-	o := computer.Observation{Window: computer.Window{Title: "Bank"}}
+	o := computer.Observation{Surface: computer.OSWindowSurface(computer.Window{Title: "Bank"})}
 	for range 100 {
 		o.Nodes = append(o.Nodes, computer.Node{Role: "text_field", Name: big, Enabled: true})
 	}

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -844,9 +845,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	}
 	e.mu.Unlock()
 	onRecord := a.replaySink(recorder, e)
-	privacy := bankPrivacy(binding.Policy, req.Inputs)
-	privacy.PID = session.Window.PID
-	privacy.WindowID = session.Window.ID
+	privacy := capture.Scope(bankPrivacy(binding.Policy, req.Inputs), session)
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
@@ -1102,8 +1101,7 @@ func appendRecordSnapshot(prev *recordSnapshot, owned computer.Record) *recordSn
 // touched: the caller's record is left exactly as it was.
 func (e *runEntry) appendRecord(record computer.Record) error {
 	if record.Observation != nil {
-		withoutFrame := *record.Observation
-		withoutFrame.Screenshot.Base64 = ""
+		withoutFrame := capture.WithoutPixels(*record.Observation)
 		record.Observation = &withoutFrame
 	}
 	owned := ownedCopy(record)
@@ -1144,14 +1142,13 @@ type viewOptions struct {
 }
 
 func omitObservationScreenshot(obs *computer.Observation, opts viewOptions) *computer.Observation {
-	if obs == nil || obs.Screenshot.Base64 == "" {
+	if obs == nil || obs.Screenshot == nil || obs.Screenshot.Base64 == "" {
 		return obs
 	}
 	if !opts.OmitScreenshot && (opts.KnownObservationID == "" || obs.ID != opts.KnownObservationID) {
 		return obs
 	}
-	withoutFrame := *obs
-	withoutFrame.Screenshot.Base64 = ""
+	withoutFrame := capture.WithoutPixels(*obs)
 	return &withoutFrame
 }
 
@@ -1565,7 +1562,7 @@ func recordMatches(r computer.Record, cq compiledRunQuery) bool {
 			strings.Contains(strings.ToLower(r.RecoveryID), cq.query)
 		if !matched && r.Observation != nil {
 			matched = strings.Contains(strings.ToLower(r.Observation.ID), cq.query) ||
-				strings.Contains(strings.ToLower(r.Observation.Window.Title), cq.query)
+				strings.Contains(strings.ToLower(r.Observation.Surface.Title), cq.query)
 		}
 		if !matched {
 			return false

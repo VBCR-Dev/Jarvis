@@ -98,12 +98,15 @@ func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appS
 		bank:                bank,
 		ignoreCleanupErrors: opts.IgnoreCleanupErrors,
 	}
-	if !opts.WindowMatcher.Matches(session.Window) {
+	// Match the window that will be observed: captures are bound to the
+	// session's surface, so a reply that names another window must not pass here.
+	window, isWindow := session.EffectiveSurface().OSWindow()
+	if !isWindow || window.PID != pid || !opts.WindowMatcher.Matches(window) {
 		var mismatchErr error
 		if opts.MismatchError != nil {
-			mismatchErr = opts.MismatchError(session.Window)
+			mismatchErr = opts.MismatchError(window)
 		} else {
-			mismatchErr = fmt.Errorf("attached window %q (%s) does not match expected %s", session.Window.Title, session.Window.ProcessIdentity, opts.WindowMatcher.describe())
+			mismatchErr = fmt.Errorf("attached window %q (%s) does not match expected %s", window.Title, window.ProcessIdentity, opts.WindowMatcher.describe())
 		}
 		as.close(&mismatchErr, nil)
 		return nil, mismatchErr

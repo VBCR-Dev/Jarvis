@@ -91,7 +91,7 @@ func TestOneBadNodeDoesNotLoseTheRunsMemory(t *testing.T) {
 	}
 	long := strings.Repeat("x", 2048-len(secret)/2) + secret + strings.Repeat("y", 9000)
 	if err := writeJSON(filepath.Join(dir, "frame-000001.json"), computer.Observation{
-		ID: "o", Complete: true, Window: computer.Window{PID: 1, ID: 2, Title: "Bank", Bounds: computer.Bounds{Width: 100, Height: 80}, Scale: 1},
+		ID: "o", Complete: true, Surface: computer.OSWindowSurface(computer.Window{PID: 1, ID: 2, Title: "Bank", Bounds: computer.Bounds{Width: 100, Height: 80}, Scale: 1}),
 		Nodes: []computer.Node{node("long", long), node("image", "iVBORw0KGgoAAAA"), node("ok", "Search")},
 	}); err != nil {
 		t.Fatal(err)

@@ -38,8 +38,8 @@ func TestQueryRunFiltersAndPaginatesBeyond4096Records(t *testing.T) {
 			rec.Actor = "operator"
 			rec.Reason = fmt.Sprintf("stale approval at %d", i)
 			rec.Observation = &computer.Observation{
-				ID:     fmt.Sprintf("obs-%04d", i),
-				Window: computer.Window{Title: "Bank Main Window"},
+				ID:      fmt.Sprintf("obs-%04d", i),
+				Surface: computer.OSWindowSurface(computer.Window{Title: "Bank Main Window"}),
 			}
 		}
 		records[i] = rec
@@ -162,8 +162,8 @@ func TestQueryRunFacetsPlainLanguageLabelsAndCrossPageFrameLinks(t *testing.T) {
 			Actor:    "coordinator",
 			Epoch:    1,
 			Observation: &computer.Observation{
-				ID:     "obs-before",
-				Window: computer.Window{Title: "Main"},
+				ID:      "obs-before",
+				Surface: computer.OSWindowSurface(computer.Window{Title: "Main"}),
 			},
 		},
 		{
@@ -188,8 +188,8 @@ func TestQueryRunFacetsPlainLanguageLabelsAndCrossPageFrameLinks(t *testing.T) {
 			Actor:    "coordinator",
 			Epoch:    2,
 			Observation: &computer.Observation{
-				ID:     "obs-after",
-				Window: computer.Window{Title: "Main"},
+				ID:      "obs-after",
+				Surface: computer.OSWindowSurface(computer.Window{Title: "Main"}),
 			},
 		},
 	}

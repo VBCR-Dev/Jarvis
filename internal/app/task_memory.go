@@ -48,7 +48,7 @@ func FingerprintFromObservation(obs *computer.Observation, clean func(string) st
 	if scrub == nil {
 		scrub = func(s string) string { return s }
 	}
-	title := strings.TrimSpace(scrub(obs.Window.Title))
+	title := strings.TrimSpace(scrub(obs.Surface.Title))
 	labelSet := map[string]struct{}{}
 	for _, n := range obs.Nodes {
 		role := strings.TrimSpace(strings.ToLower(n.Role))

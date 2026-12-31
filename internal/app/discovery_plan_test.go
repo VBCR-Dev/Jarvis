@@ -37,9 +37,9 @@ func (d *fakePlanDesktop) Observe(_ context.Context, s computer.Session) (comput
 		ID:       "obs-" + string(rune('0'+n)),
 		Epoch:    s.Epoch,
 		Complete: true,
-		Window:   s.Window,
+		Surface:  s.EffectiveSurface(),
 		Nodes:    d.nodes,
-		Screenshot: computer.Screenshot{
+		Screenshot: &computer.Screenshot{
 			MIMEType: "image/png",
 			Base64:   d.pngBase64,
 			Width:    100,

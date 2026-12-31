@@ -137,7 +137,7 @@ func TestFrameGateSendsWhatItsSamplesMiss(t *testing.T) {
 		"a dot between samples": makeTestPNG(t, 1024, 640, grey, &offSample, color.RGBA{255, 255, 255, 255}),
 	} {
 		gate := newLumaFrameGate()
-		o := computer.Observation{Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base, Width: 1024, Height: 640}}
+		o := computer.Observation{Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base, Width: 1024, Height: 640}}
 		formatDiscoveryObservationResult(o, gate)
 		o.Screenshot.Base64 = next
 		if res, diff := formatDiscoveryObservationResult(o, gate); !diff.Changed || len(res.Content) != 2 {

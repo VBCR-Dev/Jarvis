@@ -3,13 +3,13 @@ package app
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"image"
 	"image/png"
 	"sync"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -222,11 +222,11 @@ type discoveryObservationPayload struct {
 // observation. The image is omitted, and the frame reported unchanged, only when
 // it is the one sent before. A decode error attaches the full PNG.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
-	pngBytes, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
+	pngBytes, err := capture.PNG(o)
 	if err != nil {
 		return tools.Result{Text: err.Error(), IsError: true}, lumaDiff{Changed: true}
 	}
-	o.Screenshot.Base64 = ""
+	o = capture.WithoutPixels(o)
 	diff := lumaDiff{Changed: true}
 	if gate != nil && len(pngBytes) > 0 {
 		if evaluated, evalErr := gate.evaluatePNG(pngBytes); evalErr == nil {
@@ -252,7 +252,11 @@ func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGat
 	if err != nil {
 		return tools.Result{Text: err.Error(), IsError: true}, diff
 	}
-	return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}, llm.ImageBlock{MediaType: "image/png", Data: pngBytes}}}, diff
+	content := llm.Content{llm.TextBlock{Text: string(raw)}}
+	if len(pngBytes) > 0 {
+		content = append(content, llm.ImageBlock{MediaType: "image/png", Data: pngBytes})
+	}
+	return tools.Result{Content: content}, diff
 }
 
 func lumaBT601(r, g, b uint8) uint8 {

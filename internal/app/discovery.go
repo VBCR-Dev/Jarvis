@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -315,9 +315,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	unattended := a.actsForAgent(a.runOperator(e))
 	scrubber := a.newScrubber()
 	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
-	privacy := bankPrivacy(binding.Policy, req.Inputs)
-	privacy.PID = s.Window.PID
-	privacy.WindowID = s.Window.ID
+	privacy := capture.Scope(bankPrivacy(binding.Policy, req.Inputs), s)
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
@@ -946,4 +944,3 @@ func stopDiscoveryAfterStep(cancel context.CancelFunc, result computer.RunResult
 	cancel()
 	return errors.Join(runErr, fmt.Errorf("discovery stopped after executed step ended %s: %s", result.State.Phase, result.State.Reason))
 }
-func encodeImage(b []byte) string { return base64.StdEncoding.EncodeToString(b) }

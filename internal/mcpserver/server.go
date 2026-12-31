@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -326,8 +327,11 @@ func frameResult(raw json.RawMessage) mcp.CallToolResult {
 	if err := json.Unmarshal(raw, &frame); err != nil {
 		return errorResult("jarvis.frame.get", &serve.Error{Code: serve.ErrInternal, Message: "decode frame: " + err.Error()})
 	}
-	image, mimeType := frame.Observation.Screenshot.Base64, frame.Observation.Screenshot.MIMEType
-	frame.Observation.Screenshot.Base64 = ""
+	image, mimeType := "", ""
+	if shot := frame.Observation.Screenshot; shot != nil {
+		image, mimeType = shot.Base64, shot.MIMEType
+	}
+	frame.Observation = capture.WithoutPixels(frame.Observation)
 	meta, err := json.Marshal(frame)
 	if err != nil {
 		return errorResult("jarvis.frame.get", &serve.Error{Code: serve.ErrInternal, Message: "encode frame: " + err.Error()})

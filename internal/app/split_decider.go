@@ -298,7 +298,7 @@ func (s *splitDecider) askOne(ctx context.Context, task string, q splitQuestion)
 		Slots:   []decide.Slot{{Name: slot, Options: options}},
 	}
 	if q.Observation != nil {
-		question.Facts = map[string]string{"window": q.Observation.Window.Title}
+		question.Facts = map[string]string{"window": q.Observation.Surface.Title}
 	}
 	start := time.Now()
 	answer, err := router.Route(ctx, question)
@@ -330,7 +330,7 @@ func (s *splitDecider) routeTarget(ctx context.Context, task string, obs compute
 	}
 	options := policyAllowedTargets(obs, policy)
 	switch {
-	case !policy.AllowsWindow(obs.Window.Title):
+	case !policy.AllowsWindow(obs.Surface.Title):
 		audit.Error = "policy_window_denied"
 	case len(options) < 2 || len(options) > decide.MaxOptions:
 		audit.Error = "candidate_count_out_of_bounds"
@@ -383,7 +383,7 @@ func summarizeSanitizedContext(task string, obs *computer.Observation) []byte {
 		Truncated bool          `json:"truncated,omitempty"`
 	}{Task: task, Nodes: []nodeSummary{}}
 	if obs != nil {
-		summary.Window = obs.Window.Title
+		summary.Window = obs.Surface.Title
 		for _, n := range obs.Nodes {
 			if len(summary.Nodes) == maxDeciderNodes {
 				summary.Truncated = true

@@ -216,7 +216,7 @@ func TestRunGetConditionalScreenshotOmission(t *testing.T) {
 		if view.Observation.ID != liveObs.ID ||
 			view.Observation.Epoch != liveObs.Epoch ||
 			view.Observation.Complete != liveObs.Complete ||
-			view.Observation.Window != liveObs.Window ||
+			!reflect.DeepEqual(view.Observation.Surface, liveObs.Surface) ||
 			len(view.Observation.Nodes) != len(liveObs.Nodes) ||
 			view.Observation.Screenshot.MIMEType != liveObs.Screenshot.MIMEType ||
 			view.Observation.Screenshot.Width != liveObs.Screenshot.Width ||

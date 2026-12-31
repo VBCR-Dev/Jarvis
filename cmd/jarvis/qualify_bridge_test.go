@@ -62,7 +62,7 @@ func TestStartQualifyBridgeExposesLoopbackEndpointWithBearerToken(t *testing.T) 
 				ID:       "obs-1",
 				Epoch:    2,
 				Complete: true,
-				Window:   computer.Window{PID: 77, Title: "Jarvis Bank"},
+				Surface:  computer.OSWindowSurface(computer.Window{PID: 77, Title: "Jarvis Bank"}),
 				Nodes: []computer.Node{
 					{ID: "n-member", Role: "text_field", Name: "Member ID", Value: &pass, Enabled: true, Editable: true},
 					{ID: "n-continue", Role: "button", Name: "Continue", Enabled: true},

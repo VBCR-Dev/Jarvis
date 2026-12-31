@@ -28,7 +28,7 @@ import (
 
 func reviewedView() app.RunView {
 	member, name, status := "[redacted]", "[redacted]", "Ready for confirmation"
-	return app.RunView{RunID: "run-1", PendingActionID: "run-1:confirm", State: workflow.State{RunID: "run-1", SessionID: "session-1", Epoch: 3, Phase: workflow.AwaitingApproval, Observation: workflow.Observation{ID: "obs-1", TargetID: "confirm", Complete: true, Actionable: true, Matches: 1}}, Capability: workflow.Capability{Application: "jarvis-bank", Targets: map[string]workflow.Selector{"confirm": {Role: "button", Name: "Confirm creation"}}, Steps: []workflow.Step{{ID: "confirm", Target: "confirm", Kind: "press", Effect: "change"}}}, Observation: &computer.Observation{ID: "obs-1", Epoch: 3, Complete: true, Window: computer.Window{PID: 123, Title: "Jarvis Bank"}, Nodes: []computer.Node{{ID: "member", Role: "text_field", Name: "Member ID", Value: &member}, {ID: "name", Role: "text_field", Name: "Subaccount name", Value: &name}, {ID: "status", Role: "text_field", Name: "Status", Value: &status}, {ID: "confirm", Role: "button", Name: "Confirm creation", Enabled: true}}}}
+	return app.RunView{RunID: "run-1", PendingActionID: "run-1:confirm", State: workflow.State{RunID: "run-1", SessionID: "session-1", Epoch: 3, Phase: workflow.AwaitingApproval, Observation: workflow.Observation{ID: "obs-1", TargetID: "confirm", Complete: true, Actionable: true, Matches: 1}}, Capability: workflow.Capability{Application: "jarvis-bank", Targets: map[string]workflow.Selector{"confirm": {Role: "button", Name: "Confirm creation"}}, Steps: []workflow.Step{{ID: "confirm", Target: "confirm", Kind: "press", Effect: "change"}}}, Observation: &computer.Observation{ID: "obs-1", Epoch: 3, Complete: true, Surface: computer.OSWindowSurface(computer.Window{PID: 123, Title: "Jarvis Bank"}), Nodes: []computer.Node{{ID: "member", Role: "text_field", Name: "Member ID", Value: &member}, {ID: "name", Role: "text_field", Name: "Subaccount name", Value: &name}, {ID: "status", Role: "text_field", Name: "Status", Value: &status}, {ID: "confirm", Role: "button", Name: "Confirm creation", Enabled: true}}}}
 }
 
 type scriptedHost struct {
@@ -330,7 +330,7 @@ func visualClickTestView(t *testing.T) app.RunView {
 			ID:       "obs-vis",
 			Epoch:    2,
 			Complete: true,
-			Window:   computer.Window{PID: 55, Title: "Jarvis Bank"},
+			Surface:  computer.OSWindowSurface(computer.Window{PID: 55, Title: "Jarvis Bank"}),
 			Nodes: []computer.Node{
 				{ID: "member", Role: "text_field", Name: "Member ID", Value: &member},
 				{ID: "name", Role: "text_field", Name: "Subaccount name", Value: &name},
@@ -456,7 +456,7 @@ func TestSessionExpiredBridgeTakeoverMultiWordHumanActHandbackAndApproval(t *tes
 				ID:       "obs-paused-1",
 				Epoch:    1,
 				Complete: true,
-				Window:   computer.Window{PID: 99, Title: "Jarvis Bank"},
+				Surface:  computer.OSWindowSurface(computer.Window{PID: 99, Title: "Jarvis Bank"}),
 				Nodes: []computer.Node{
 					{ID: "ctrl-member", Role: "text_field", Name: "Member ID", Value: &member, Enabled: true, Editable: true},
 					{ID: "ctrl-passcode", Role: "text_field", Name: "Passcode", Value: &pass, Enabled: true, Editable: true},

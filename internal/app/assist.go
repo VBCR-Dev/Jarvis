@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -445,7 +445,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		return
 	}
 
-	imageBytes, err := base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
+	imageBytes, err := capture.PNG(*observation)
 	if err != nil {
 		failure = err
 		return
@@ -457,8 +457,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 		return
 	}
 
-	obsCopy := *observation
-	obsCopy.Screenshot.Base64 = ""
+	obsCopy := capture.WithoutPixels(*observation)
 	text, err := json.Marshal(obsCopy)
 	if err != nil {
 		failure = err

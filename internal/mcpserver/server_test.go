@@ -194,7 +194,7 @@ func TestFrameGetReturnsMetadataAndImage(t *testing.T) {
 		}
 		raw, err := json.Marshal(map[string]any{"observation": computer.Observation{
 			ID: "obs-42", Epoch: 3,
-			Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: image, Width: 640, Height: 480},
+			Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: image, Width: 640, Height: 480},
 		}})
 		if err != nil {
 			t.Error(err)
@@ -275,5 +275,16 @@ func TestServerGatesBeforeTheHost(t *testing.T) {
 	}
 	if res := fakeServer(t, a, app.AgentModeYolo, host, 0).callTool(context.Background(), "jarvis_run_control", json.RawMessage(approve)); res.IsError || reached != "jarvis.run.control" {
 		t.Fatalf("yolo approve: %+v (reached %q)", res, reached)
+	}
+}
+
+func TestFrameWithoutAScreenshotIsMetadataOnly(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{"observation": computer.Observation{ID: "page-1", Surface: computer.DOMFrameSurface("https://bank.example", "main", "Page")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := frameResult(raw)
+	if res.IsError || len(res.Content) != 1 || !strings.Contains(res.Content[0].Text, `"dom_frame"`) {
+		t.Fatalf("frame result = %+v", res)
 	}
 }

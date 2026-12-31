@@ -51,8 +51,8 @@ func TestLumaGateDiscoveryObserveSkipsUnchangedPNGAndDetectsExcursion(t *testing
 		ID:       "obs-1",
 		Epoch:    1,
 		Complete: true,
-		Window:   computer.Window{Title: "Jarvis Bank — North Cooperative"},
-		Screenshot: computer.Screenshot{
+		Surface:  computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank — North Cooperative"}),
+		Screenshot: &computer.Screenshot{
 			MIMEType: "image/png",
 			Base64:   base64Frame1,
 			Width:    256,
@@ -191,7 +191,7 @@ func testBankPolicy() PolicyDocument {
 func TestInstantCommandMatcherPolicyEnforcementAndEscalation(t *testing.T) {
 	policy, profile := testBankPolicy(), testBankBinding(t).Profile
 	obs := &computer.Observation{
-		Window: computer.Window{Title: "Jarvis Bank — North Cooperative"},
+		Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank — North Cooperative"}),
 		Nodes: []computer.Node{
 			{ID: "n1", Role: "button", Name: "Search", Enabled: true, Actions: []string{"press", "click"}},
 			{ID: "n2", Role: "button", Name: "Back", Enabled: true, Actions: []string{"press"}},
@@ -247,14 +247,14 @@ func TestInstantCommandMatcherPolicyEnforcementAndEscalation(t *testing.T) {
 		{
 			"disallowed window",
 			"press Search",
-			&computer.Observation{Window: computer.Window{Title: "Untrusted Window"}, Nodes: obs.Nodes},
+			&computer.Observation{Surface: computer.OSWindowSurface(computer.Window{Title: "Untrusted Window"}), Nodes: obs.Nodes},
 			"policy_window_denied",
 		},
 		{
 			"ambiguous duplicate button",
 			"press Search",
 			&computer.Observation{
-				Window: obs.Window,
+				Surface: obs.Surface,
 				Nodes: []computer.Node{
 					{ID: "a", Role: "button", Name: "Search", Enabled: true},
 					{ID: "b", Role: "button", Name: "Search", Enabled: true},
@@ -299,7 +299,7 @@ func (m mockDecideBackend) Decide(_ context.Context, q decide.Question) (decide.
 func TestSplitDeciderRoutesStepDoneAndTargetWithFallbackAndRule7(t *testing.T) {
 	policy := testBankPolicy()
 	obs := computer.Observation{
-		Window: computer.Window{Title: "Jarvis Bank — North Cooperative"},
+		Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank — North Cooperative"}),
 		Nodes: []computer.Node{
 			{ID: "n1", Role: "button", Name: "Search", Enabled: true},
 			{ID: "n2", Role: "button", Name: "Back", Enabled: true},

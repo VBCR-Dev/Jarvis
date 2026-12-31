@@ -143,8 +143,8 @@ func visualClickView(t *testing.T) (app.RunView, string) {
 			ID:       "obs-vis-1",
 			Epoch:    4,
 			Complete: true,
-			Window:   computer.Window{PID: 42, ID: 9, Title: "Jarvis Bank — North", Bounds: computer.Bounds{Width: 200, Height: 120}, Scale: 1},
-			Screenshot: computer.Screenshot{
+			Surface:  computer.OSWindowSurface(computer.Window{PID: 42, ID: 9, Title: "Jarvis Bank — North", Bounds: computer.Bounds{Width: 200, Height: 120}, Scale: 1}),
+			Screenshot: &computer.Screenshot{
 				MIMEType: "image/png",
 				Base64:   frameB64,
 				Width:    200,
@@ -461,5 +461,31 @@ func TestADecisionInFlightDoesNotBlockTheSession(t *testing.T) {
 	close(deliver)
 	if _, denied := srv.TrialDecisions("run-1"); !denied {
 		t.Error("the decision in flight was missed")
+	}
+}
+
+func TestAnObservationWithoutAScreenshotIsStillRedacted(t *testing.T) {
+	view, _ := visualClickView(t)
+	o := view.Observation
+	o.Screenshot = nil
+	secret := *o.Nodes[0].Value
+	o.Nodes[2].Secure = true
+	safe := sanitizeObservationForBridge(o, (&Server{}).privacyPolicy(o, ExpectedForm{}))
+	if safe.Screenshot != nil || *safe.Nodes[0].Value != "[redacted]" || safe.Nodes[2].Value != nil {
+		t.Fatalf("bridge observation = %+v", safe)
+	}
+	if *o.Nodes[0].Value != secret || o.Nodes[2].Value == nil {
+		t.Fatal("redaction changed the run's own observation")
+	}
+}
+
+func TestApprovalNeedsAnObservedWindow(t *testing.T) {
+	view, _ := visualClickView(t)
+	if _, err := MakeApprovalPrompt(view, view.RunID, ExpectedForm{}); err != nil {
+		t.Fatal(err)
+	}
+	view.Observation.Surface = computer.DOMFrameSurface("https://bank.example", "main", "Jarvis Bank")
+	if _, err := MakeApprovalPrompt(view, view.RunID, ExpectedForm{}); err == nil {
+		t.Fatal("a page was approved as the bank's window")
 	}
 }

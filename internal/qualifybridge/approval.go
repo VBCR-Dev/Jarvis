@@ -86,7 +86,11 @@ func selectorSemanticName(sel workflow.Selector) string {
 // steps and visual-anchor click steps on the synthetic bank.
 func MakeApprovalPrompt(view app.RunView, id string, expected ExpectedForm) (ApprovalPrompt, error) {
 	s, o := view.State, view.Observation
-	if view.Finished || view.RunID != id || s.RunID != id || s.SessionID == "" || s.Epoch == 0 || s.Phase != workflow.AwaitingApproval || view.PendingActionID == "" || s.Observation.ID == "" || s.Observation.TargetID == "" || !s.Observation.Complete || !s.Observation.Actionable || s.Observation.Matches != 1 || o == nil || !o.Complete || o.Window.PID == 0 || o.ID != s.Observation.ID || o.Epoch != s.Epoch || o.TruncatedReason != "" || len(o.Nodes) > 2000 {
+	var window computer.Window
+	if o != nil {
+		window, _ = o.Surface.OSWindow()
+	}
+	if view.Finished || view.RunID != id || s.RunID != id || s.SessionID == "" || s.Epoch == 0 || s.Phase != workflow.AwaitingApproval || view.PendingActionID == "" || s.Observation.ID == "" || s.Observation.TargetID == "" || !s.Observation.Complete || !s.Observation.Actionable || s.Observation.Matches != 1 || o == nil || !o.Complete || window.PID == 0 || o.ID != s.Observation.ID || o.Epoch != s.Epoch || o.TruncatedReason != "" || len(o.Nodes) > 2000 {
 		return ApprovalPrompt{}, errors.New("approval requires a complete, current, uniquely bound native observation")
 	}
 	if s.StepIndex < 0 || s.StepIndex >= len(view.Capability.Steps) {
@@ -125,7 +129,7 @@ func MakeApprovalPrompt(view app.RunView, id string, expected ExpectedForm) (App
 		ObservationID: o.ID,
 		TargetID:      s.Observation.TargetID,
 		Epoch:         s.Epoch,
-		Window:        o.Window,
+		Window:        window,
 		Expected:      expected,
 		Captured:      []FormField{},
 	}

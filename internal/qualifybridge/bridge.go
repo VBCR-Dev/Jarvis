@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -308,8 +309,7 @@ func (s *Server) privacyPolicy(obs *computer.Observation, expected ExpectedForm)
 		Watched:          watched,
 	}
 	if obs != nil {
-		policy.PID = obs.Window.PID
-		policy.WindowID = obs.Window.ID
+		policy = capture.ScopeSurface(policy, obs.Surface)
 	}
 	return policy
 }
@@ -320,14 +320,13 @@ func sanitizeObservationForBridge(obs *computer.Observation, policy computer.Pri
 	}
 	// If a screenshot is present, run computer.Sanitize to mask sensitive pixel
 	// rectangles and scrub watched values. Never fall back to serving unmasked pixels.
-	if obs.Screenshot.Base64 != "" {
+	if obs.Screenshot != nil && obs.Screenshot.Base64 != "" {
 		safe, err := computer.Sanitize(*obs, policy)
 		if err == nil {
 			redactSensitiveNodes(&safe, policy)
 			return &safe
 		}
-		stripped := *obs
-		stripped.Screenshot.Base64 = ""
+		stripped := capture.WithoutPixels(*obs)
 		stripped.Nodes = append([]computer.Node(nil), obs.Nodes...)
 		redactSensitiveNodes(&stripped, policy)
 		return &stripped
@@ -339,10 +338,15 @@ func sanitizeObservationForBridge(obs *computer.Observation, policy computer.Pri
 }
 
 func redactSensitiveNodes(obs *computer.Observation, policy computer.PrivacyPolicy) {
-	obs.Window.Title = policy.Scrub(obs.Window.Title)
+	obs.Surface.Title = policy.Scrub(obs.Surface.Title)
+	obs.Surface.URL = policy.Scrub(obs.Surface.URL)
 	for i := range obs.Nodes {
 		n := &obs.Nodes[i]
 		n.Name = policy.Scrub(n.Name)
+		n.Handle.Key = policy.Scrub(n.Handle.Key)
+		if n.Secure {
+			n.Value = nil
+		}
 		if n.Value == nil {
 			continue
 		}

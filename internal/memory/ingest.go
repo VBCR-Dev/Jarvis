@@ -179,7 +179,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		}
 	}
 	for i, f := range in.Frames {
-		if f.Observation.Screenshot.Base64 != "" {
+		if f.Observation.Screenshot != nil && f.Observation.Screenshot.Base64 != "" {
 			return fmt.Errorf("%w: frame %d carries non-empty screenshot base64", ErrScreenshotRejected, i)
 		}
 		if err := in.Guard.ValidateText("frame.prefix", f.FramePrefix); err != nil {
@@ -188,7 +188,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		if err := in.Guard.ValidateText("frame.observation_id", f.Observation.ID); err != nil {
 			return err
 		}
-		if err := in.Guard.ValidateText("frame.window_title", f.Observation.Window.Title); err != nil {
+		if err := in.Guard.ValidateText("frame.window_title", f.Observation.Surface.Title); err != nil {
 			return err
 		}
 		for _, n := range f.Observation.Nodes {
@@ -397,7 +397,7 @@ func (s *Store) ingestFrameBatch(ctx context.Context, run RunRecord, frames []Fr
 	defer stmt.Close()
 	seenAt := finishedAt.UTC().Format(timeLayout)
 	for _, f := range frames {
-		paths, ancestors := buildNodePaths(f.Observation.Window.Title, f.Observation.Nodes)
+		paths, ancestors := buildNodePaths(f.Observation.Surface.Title, f.Observation.Nodes)
 		for i, n := range f.Observation.Nodes {
 			idStr := ""
 			if n.Identifier != nil {

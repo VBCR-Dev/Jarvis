@@ -112,19 +112,18 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
-			w := window
 			var attachReq struct {
 				PID uint32 `json:"pid"`
 			}
 			if json.Unmarshal(r.Payload, &attachReq) == nil && attachReq.PID != 0 {
-				w.PID = attachReq.PID
+				window.PID = attachReq.PID
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: w})
+			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window})
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
 			}
-			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Window: window, Nodes: nodes, Complete: true, Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
+			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Surface: computer.OSWindowSurface(window), Nodes: nodes, Complete: true, Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
 		case "resolve":
 			if os.Getenv("JARVIS_DIAGNOSTIC_NO_TARGET") == "1" {
 				if encoder.Encode(struct {

@@ -87,10 +87,10 @@ func (d *fakeStreamingDesktop) snapshotLocked(s computer.Session) computer.Obser
 		Epoch:            s.Epoch,
 		CapturedAtMillis: now,
 		TreeAtMillis:     now,
-		Window:           s.Window,
+		Surface:          s.EffectiveSurface(),
 		Nodes:            nodes,
 		Complete:         true,
-		Screenshot: computer.Screenshot{
+		Screenshot: &computer.Screenshot{
 			MIMEType: "image/png",
 			Base64:   d.pngBase64,
 			Width:    100,
@@ -572,7 +572,7 @@ func TestAXWakeupTriggersImmediatelyWithout100msSleep(t *testing.T) {
 	wakeup := NewAXWakeup()
 	initialVal := "$0.00"
 	updatedVal := "$125.00"
-	sameScreenshot := computer.Screenshot{MIMEType: "image/png", Base64: "identical-pixels", Width: 100, Height: 80}
+	sameScreenshot := &computer.Screenshot{MIMEType: "image/png", Base64: "identical-pixels", Width: 100, Height: 80}
 
 	obs1 := computer.Observation{
 		ID:         "obs-1",

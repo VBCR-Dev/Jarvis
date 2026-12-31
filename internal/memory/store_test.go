@@ -79,8 +79,8 @@ func TestIngestQueryFTS5AndLatency(t *testing.T) {
 		Frames: []FrameSnapshot{{
 			FramePrefix: "frame-000001",
 			Observation: computer.Observation{
-				ID:     "obs-1",
-				Window: computer.Window{Title: "Jarvis Bank — North Cooperative"},
+				ID:      "obs-1",
+				Surface: computer.OSWindowSurface(computer.Window{Title: "Jarvis Bank — North Cooperative"}),
 				Nodes: []computer.Node{
 					{ID: parentID, Role: "panel", Name: "Lookup Form", Enabled: true},
 					{ID: "n-search", Role: "button", Name: "Search", Identifier: &btnID, Parent: &parentID, Enabled: true},
@@ -188,7 +188,7 @@ func TestWriteGuardRejectsScreenshotsAndWatchedSecrets(t *testing.T) {
 			FramePrefix: "frame-000001",
 			Observation: computer.Observation{
 				ID:         "obs-1",
-				Screenshot: computer.Screenshot{Base64: "iVBORw0KGgoAAAANSUhEUg=="},
+				Screenshot: &computer.Screenshot{Base64: "iVBORw0KGgoAAAANSUhEUg=="},
 			},
 		}},
 	})

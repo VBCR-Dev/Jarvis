@@ -70,7 +70,7 @@ func matchInstantCommand(task string, obs *computer.Observation, profile Profile
 
 	// Enforce PolicyDocument invariants: never widen windows, targets, kinds,
 	// effects, or unattended_change.
-	if obs != nil && obs.Window.Title != "" && !policy.AllowsWindow(obs.Window.Title) {
+	if obs != nil && obs.Surface.Title != "" && !policy.AllowsWindow(obs.Surface.Title) {
 		audit.DeclineReason = "policy_window_denied"
 		return instantMatch{}, audit, false
 	}

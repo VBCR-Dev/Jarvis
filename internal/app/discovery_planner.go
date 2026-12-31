@@ -125,7 +125,7 @@ func (p *linePlanner) handleLine(ctx context.Context, call tools.Call) tools.Res
 
 func (p *linePlanner) newParser() *LineParser {
 	parser := NewLineParser(LineParserConfig{CoordMode: CoordModePixels})
-	if o := p.shownObservation(); o != nil {
+	if o := p.shownObservation(); o != nil && o.Screenshot != nil {
 		parser.SetViewport(int(o.Screenshot.Width), int(o.Screenshot.Height))
 	}
 	return parser
@@ -192,8 +192,8 @@ func controlAt(o *computer.Observation, x, y float64) (name, role string, err er
 	if o == nil {
 		return "", "", errors.New("no screen has been shown to you yet: observe, read the result, then click a point on it")
 	}
-	w := o.Window.Bounds
-	if o.Screenshot.Width == 0 || o.Screenshot.Height == 0 || w.Width <= 0 || w.Height <= 0 {
+	w, ok := o.Surface.EffectiveBounds()
+	if !ok || o.Screenshot == nil || o.Screenshot.Width == 0 || o.Screenshot.Height == 0 || w.Width <= 0 || w.Height <= 0 {
 		return "", "", errors.New("the last observation has no usable geometry; name the control in a step")
 	}
 	wx := w.X + x*w.Width/float64(o.Screenshot.Width)

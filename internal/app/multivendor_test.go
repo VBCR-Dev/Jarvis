@@ -172,7 +172,7 @@ func TestAssistWithKeylessLocalOllamaProvider(t *testing.T) {
 		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
 		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
 	})
-	fake.obs.Screenshot.Base64 = base64.StdEncoding.EncodeToString([]byte("fakepng"))
+	fake.obs.Screenshot = &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString([]byte("fakepng"))}
 
 	if err := a.AssistWithOptions("run-1", AssistOptions{
 		Provider: "ollama:qwen2.5-vl:7b",

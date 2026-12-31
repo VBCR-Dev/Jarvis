@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -80,7 +80,7 @@ func (a *App) memoryCleaner(privacy computer.PrivacyPolicy) (func(string) string
 // minimal1x1PNGBase64 is a valid 1x1 transparent PNG used only so
 // computer.Sanitize can run its full node/sensitive-target/watched-string
 // redaction on screenshot-stripped frame-NNNNNN.json observations; the result's
-// Screenshot.Base64 is immediately cleared before any memory write.
+// image is immediately cleared before any memory write.
 const minimal1x1PNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 
 // Every field is cleaned whole, then cut to the store's bound, since a cut may
@@ -94,18 +94,19 @@ func sanitizeObservationForMemory(o computer.Observation, privacy computer.Priva
 		}
 		return text
 	}
-	// Never feed real screenshots into memory sanitization; supply a 1x1
-	// placeholder so computer.Sanitize runs its full node redaction pipeline.
-	o.Screenshot.Base64 = minimal1x1PNGBase64
-	o.Screenshot.MIMEType = "image/png"
-	o.Screenshot.Width = 1
-	o.Screenshot.Height = 1
+	// Never feed real screenshots into memory sanitization. A window needs a
+	// frame for computer.Sanitize to run its node redaction, so it gets a 1x1
+	// placeholder; any other surface is sanitized without one.
+	o.Screenshot = nil
+	if o.Surface.RequiresScreenshot() {
+		o.Screenshot = &computer.Screenshot{MIMEType: "image/png", Base64: minimal1x1PNGBase64, Width: 1, Height: 1}
+	}
 	sanitized, err := computer.Sanitize(o, privacy)
 	if err != nil {
 		return computer.Observation{}, err
 	}
-	sanitized.Screenshot.Base64 = ""
-	sanitized.Window.Title = field(sanitized.Window.Title)
+	sanitized = capture.WithoutPixels(sanitized)
+	sanitized.Surface.Title = field(sanitized.Surface.Title)
 	for i := range sanitized.Nodes {
 		sanitized.Nodes[i].ID = field(sanitized.Nodes[i].ID)
 		if sanitized.Nodes[i].Parent != nil {
@@ -155,8 +156,8 @@ func readFramesForMemory(ctx context.Context, dir string, privacy computer.Priva
 		if err != nil {
 			continue
 		}
-		var obs computer.Observation
-		if err := json.Unmarshal(raw, &obs); err != nil {
+		obs, err := capture.Decode(raw)
+		if err != nil {
 			continue
 		}
 		sanitized, err := sanitizeObservationForMemory(obs, privacy, clean, guard)

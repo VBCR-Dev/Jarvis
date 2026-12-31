@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -445,8 +446,8 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err != nil {
 		return computer.Observation{}, false, nil
 	}
-	var o computer.Observation
-	if err := json.Unmarshal(raw, &o); err != nil {
+	o, err := capture.Decode(raw)
+	if err != nil {
 		return computer.Observation{}, false, nil
 	}
 	if o.ID != observation {
@@ -455,6 +456,9 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err := ctx.Err(); err != nil {
 		return o, true, err
 	}
+	if o.Screenshot == nil {
+		return o, true, nil // a surface without pixels has no image file
+	}
 	png, err := readBounded(filepath.Join(dir, prefix+".png"), 16<<20)
 	if err != nil {
 		return o, true, err
@@ -462,8 +466,7 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err := ctx.Err(); err != nil {
 		return o, true, err
 	}
-	o.Screenshot.Base64 = encodeImage(png)
-	return o, true, nil
+	return capture.WithPNG(o, png), true, nil
 }
 
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
@@ -518,8 +521,8 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		if err != nil {
 			continue
 		}
-		var o computer.Observation
-		if err := json.Unmarshal(raw, &o); err != nil || o.ID == "" {
+		o, err := capture.Decode(raw)
+		if err != nil || o.ID == "" {
 			continue
 		}
 		if _, exists := found[o.ID]; !exists {
@@ -556,6 +559,9 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	if err := ctx.Err(); err != nil {
 		return matched, err
 	}
+	if matched.Screenshot == nil {
+		return matched, nil
+	}
 	png, err := readBounded(filepath.Join(dir, matchedPrefix+".png"), 16<<20)
 	if err != nil {
 		return matched, err
@@ -563,8 +569,7 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	if err := ctx.Err(); err != nil {
 		return matched, err
 	}
-	matched.Screenshot.Base64 = encodeImage(png)
-	return matched, nil
+	return capture.WithPNG(matched, png), nil
 }
 func (a *App) Export(id, destination string) (string, error) { return a.export(a.ctx, id, destination) }
 func (a *App) ExportContext(ctx context.Context, id, destination string) (string, error) {
