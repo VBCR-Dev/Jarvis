@@ -595,6 +595,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		ExtraArgs:       adapter.LaunchArgs(req),
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		WindowMatcher:   binding.Profile.windowMatcher(),
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission

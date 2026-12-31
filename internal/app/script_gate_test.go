@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"testing"
 )
 
@@ -174,4 +176,55 @@ func TestCheckScriptCommandEnforcesApprovalBinaryAndOrigin(t *testing.T) {
 	if !v.Allowed {
 		t.Fatalf("expected allowlisted browser script to pass, got %+v", v)
 	}
+}
+
+func TestCheckScriptCommandFailsClosedWithoutExplicitAllowance(t *testing.T) {
+	base := ScriptAction{Kind: "run_command", Argv: []string{"/bin/echo", "hi"}, Effect: "read"}
+	browser := ScriptAction{Kind: "eval_browser_script", Interpreter: "/bin/sh", Script: "document.title", Origin: "https://bank.example", Effect: "read"}
+	cases := []struct {
+		name   string
+		policy func(*SandboxPolicy)
+		action ScriptAction
+		edit   func(*ScriptAction)
+	}{
+		{"no allowed_commands", func(s *SandboxPolicy) { s.AllowedCommands = nil }, base, nil},
+		{"no allowed_origins", func(s *SandboxPolicy) { s.AllowedOrigins = nil }, browser, nil},
+		{"bare name in another directory", nil, base, func(a *ScriptAction) { a.Argv = []string{"/tmp/evil/cat", "x"} }},
+		{"timeout above policy", nil, base, func(a *ScriptAction) { a.TimeoutMS = 5001 }},
+		{"rm root at end", func(s *SandboxPolicy) { s.AllowedCommands = []string{"*"} }, ScriptAction{Kind: "run_script", Interpreter: "/bin/sh", Script: "rm -rf /", Effect: "read"}, nil},
+		{"rm split flags", func(s *SandboxPolicy) { s.AllowedCommands = []string{"*"} }, ScriptAction{Kind: "run_script", Interpreter: "/bin/sh", Script: "rm -r -f ~", Effect: "read"}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := testSandboxPolicyDoc()
+			if tc.policy != nil {
+				tc.policy(doc.Sandbox)
+			}
+			action := tc.action
+			if tc.edit != nil {
+				tc.edit(&action)
+			}
+			if v := CheckScriptCommand(doc, action, t.TempDir()); v.Allowed {
+				t.Fatalf("%s was allowed", tc.name)
+			}
+		})
+	}
+}
+
+// A policy that declares a sandbox must never end in an unsandboxed session,
+// whichever way the session was asked for.
+func TestSandboxPolicyRefusesBrokerWithoutSandboxSupport(t *testing.T) {
+	a, _ := diagnosticApp(t, "Diagnostic bank")
+	t.Setenv("JARVIS_DIAGNOSTIC_NO_SANDBOX_FIELD", "1")
+	doc := testSandboxPolicyDoc()
+	opts := appSessionOptions{RunID: "sandboxed", Application: "erp-desk", Tenant: "north", PID: 77, WindowMatcher: WindowMatcher{Title: "Diagnostic bank"}, Sandbox: doc.CompileSandboxManifest()}
+	if s, err := a.openAppSession(context.Background(), opts); s != nil || !errors.Is(err, errSandboxUnsupported) {
+		t.Fatalf("session = %v, err = %v; want errSandboxUnsupported", s, err)
+	}
+	opts.Sandbox = nil
+	s, err := a.openAppSession(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("policy without a sandbox: %v", err)
+	}
+	s.close(nil, nil)
 }

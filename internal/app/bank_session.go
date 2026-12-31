@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -134,11 +135,27 @@ func (s *appSession) close(failure *error, resolve func() computer.Session) {
 	}
 }
 
-// attachFocusedWithSandbox sends the reviewed SandboxManifest on the broker
-// attach payload using the exact desktop-core Attach schema.
+const (
+	sandboxAttachWindow  = 25 * time.Second
+	sandboxAttachGrace   = 10 * time.Second
+	sandboxAttachBackoff = 250 * time.Millisecond
+)
+
+// errSandboxUnsupported reports a broker that does not know the sandbox field.
+// Jarvis never falls back to attaching without the reviewed sandbox.
+var errSandboxUnsupported = errors.New("the policy declares a sandbox, but this native broker does not support sandbox manifests; refusing to attach without it")
+
+// attachFocusedWithSandbox sends the reviewed SandboxManifest with the attach
+// request. It keeps the bounds and retry rules of Client.AttachFocusedReady,
+// which has no sandbox parameter.
+//
+// The broker Jarvis pins refuses unknown attach fields, so there a policy that
+// declares a sandbox cannot attach at all. That is the intended result: an older
+// broker must not turn a reviewed sandbox into no sandbox.
 func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runID string, pid uint32, readOnly []computer.Selector, sandbox *SandboxManifest) (computer.Session, computer.AttachmentReadiness, error) {
+	var diag computer.AttachmentReadiness
 	if runID == "" || pid == 0 {
-		return computer.Session{}, computer.AttachmentReadiness{}, errors.New("run identity and target PID required")
+		return computer.Session{}, diag, errors.New("run identity and target PID required")
 	}
 	if readOnly == nil {
 		readOnly = []computer.Selector{}
@@ -147,16 +164,19 @@ func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runI
 		PID      uint32              `json:"pid"`
 		ReadOnly []computer.Selector `json:"read_only_targets"`
 		Focus    bool                `json:"focus"`
-		Sandbox  *SandboxManifest    `json:"sandbox,omitempty"`
+		Sandbox  *SandboxManifest    `json:"sandbox"`
 	}{pid, readOnly, true, sandbox})
 	if err != nil {
-		return computer.Session{}, computer.AttachmentReadiness{}, err
+		return computer.Session{}, diag, err
 	}
-	var diag computer.AttachmentReadiness
-	for attempt := 1; attempt <= 32; attempt++ {
-		diag.Attempts = attempt
+	call, cancelCall := context.WithTimeout(ctx, sandboxAttachWindow+sandboxAttachGrace)
+	defer cancelCall()
+	window, cancelWindow := context.WithTimeout(call, sandboxAttachWindow)
+	defer cancelWindow()
+	for {
+		diag.Attempts++
 		s := computer.Session{RunID: runID}
-		raw, callErr := client.Call(ctx, "attach", &s, payload)
+		raw, callErr := client.Call(call, "attach", &s, payload)
 		if callErr == nil {
 			if err := json.Unmarshal(raw, &s); err != nil {
 				return s, diag, err
@@ -168,19 +188,26 @@ func attachFocusedWithSandbox(ctx context.Context, client *computer.Client, runI
 			return s, diag, nil
 		}
 		var native *computer.BrokerError
-		if !errors.As(callErr, &native) || native.Delivery != "not_sent" ||
-			(native.Code != "window_missing" && native.Code != "window_ambiguous" && native.Code != "accessibility_pending") {
+		if !errors.As(callErr, &native) || native.Delivery != "not_sent" {
+			return computer.Session{}, diag, callErr
+		}
+		switch native.Code {
+		case "window_missing", "window_ambiguous", "accessibility_pending":
+		case "invalid_request":
+			if strings.Contains(native.Message, "unknown field `sandbox`") {
+				return computer.Session{}, diag, fmt.Errorf("%w: %w", errSandboxUnsupported, callErr)
+			}
+			return computer.Session{}, diag, callErr
+		default:
 			return computer.Session{}, diag, callErr
 		}
 		diag.LastTransientCode = native.Code
-		if attempt == 32 {
-			return computer.Session{}, diag, fmt.Errorf("native attachment readiness exhausted after %d attempts: %w", diag.Attempts, callErr)
-		}
+		timer := time.NewTimer(sandboxAttachBackoff)
 		select {
-		case <-ctx.Done():
-			return computer.Session{}, diag, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-window.Done():
+			timer.Stop()
+			return computer.Session{}, diag, fmt.Errorf("native attachment not ready after %d attempt(s): last reason %s: %w", diag.Attempts, diag.LastTransientCode, window.Err())
+		case <-timer.C:
 		}
 	}
-	return computer.Session{}, diag, errors.New("native attachment readiness exhausted")
 }

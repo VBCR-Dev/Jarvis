@@ -116,6 +116,7 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		BankDirName:     "drift-" + runID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
 		WindowMatcher:   binding.Profile.windowMatcher(),
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
 		MismatchError: func(actual computer.Window) error {
 			return fmt.Errorf("attached window %q does not match profile", actual.Title)
 		},

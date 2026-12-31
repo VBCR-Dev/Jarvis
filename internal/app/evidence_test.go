@@ -175,6 +175,10 @@ func TestRecordScriptExecutionAndDCVerifyBundle(t *testing.T) {
 		t.Fatalf("expected sandbox_violation in degraded, got %v", bundle.Degraded)
 	}
 
+	if bundle.Actions[0].Disposition != "succeeded" || bundle.Actions[1].Disposition != "failed" {
+		t.Fatalf("unexpected dispositions: %+v", bundle.Actions)
+	}
+
 	// Verify artifact bytes on disk match recorded SHA-256.
 	scriptBytes, err := os.ReadFile(filepath.Join(r.dir, art.Path))
 	if err != nil {
@@ -182,6 +186,9 @@ func TestRecordScriptExecutionAndDCVerifyBundle(t *testing.T) {
 	}
 	if got := digest(scriptBytes); got != art.SHA256 {
 		t.Fatalf("artifact digest mismatch: got %s want %s", got, art.SHA256)
+	}
+	if strings.Contains(string(scriptBytes), "hello sandbox") {
+		t.Fatalf("script output text was persisted:\n%s", scriptBytes)
 	}
 
 	// Verify the bundle passes evidence.Verify (dcverify contract) with a verifier

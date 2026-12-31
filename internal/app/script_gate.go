@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -72,7 +71,7 @@ var scriptInjectionDenyRules = []scriptHardDenyRule{
 	{
 		rule:    "script.injection.destructive_rm",
 		reason:  "destructive recursive delete on root or home is denied",
-		pattern: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)\b|\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/|~|\$HOME)\b`),
+		pattern: regexp.MustCompile(`(?i)\brm\s+(-\S+\s+)*-\S*r\S*\s+(-\S+\s+)*["']?(/|~|\$HOME|\$\{HOME\})`),
 	},
 	{
 		rule:    "script.injection.privilege_escalation",
@@ -111,6 +110,10 @@ func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) Sc
 		return ScriptGateVerdict{Allowed: false, Rule: "approval_required", Reason: "change-effect script action requires a valid approval_id"}
 	}
 
+	if limit := doc.CompileSandboxManifest().MaxTimeoutMS; action.TimeoutMS > limit {
+		return ScriptGateVerdict{Allowed: false, Rule: "sandbox.timeout_denied", Reason: fmt.Sprintf("timeout_ms %d exceeds the policy maximum %d", action.TimeoutMS, limit)}
+	}
+
 	var commandLine string
 	var binary string
 	switch action.Kind {
@@ -138,7 +141,7 @@ func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) Sc
 		if strings.TrimSpace(action.Script) == "" {
 			return ScriptGateVerdict{Allowed: false, Rule: "script.invalid", Reason: "eval_browser_script requires non-empty script"}
 		}
-		if len(doc.Sandbox.AllowedOrigins) > 0 && !slices.Contains(doc.Sandbox.AllowedOrigins, action.Origin) {
+		if !slices.Contains(doc.Sandbox.AllowedOrigins, action.Origin) {
 			return ScriptGateVerdict{Allowed: false, Rule: "sandbox.origin_denied", Reason: fmt.Sprintf("browser origin %q is not allowlisted", action.Origin)}
 		}
 		binary = action.Interpreter
@@ -167,23 +170,17 @@ func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) Sc
 		return ScriptGateVerdict{Allowed: true}
 	}
 
-	// Pre-check command string via DevCouncil policy.CommandGate (matching
+	// The policy must name the commands it allows: with no allowed_commands,
+	// nothing runs. Pre-check command string via DevCouncil policy.CommandGate (matching
 	// Manvi/manvi/serve/policy.go policy.check.command).
 	gate := policy.CommandGate{Root: root}
-	var task *dc.Task
-	enforceAllowlist := len(doc.Sandbox.AllowedCommands) > 0
-	if enforceAllowlist {
-		task = &dc.Task{
-			ID:              "jarvis-sandbox-script",
-			Title:           "Jarvis reviewed sandbox script policy",
-			AllowedCommands: doc.Sandbox.AllowedCommands,
-		}
+	task := &dc.Task{
+		ID:              "jarvis-sandbox-script",
+		Title:           "Jarvis reviewed sandbox script policy",
+		AllowedCommands: doc.Sandbox.AllowedCommands,
 	}
 	decision := gate.EvaluateCommand(commandLine, task)
 	if decision.Blocked() {
-		if !enforceAllowlist && (decision.Rule == policy.RuleCommandNoLease || decision.Rule == policy.RuleCommandNotAllowed) {
-			return ScriptGateVerdict{Allowed: true}
-		}
 		return ScriptGateVerdict{
 			Allowed: false,
 			Rule:    string(decision.Rule),
@@ -193,20 +190,13 @@ func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) Sc
 	return ScriptGateVerdict{Allowed: true}
 }
 
+// sandboxAllowsBinary matches exactly. A bare name admits only the bare name,
+// not a file of that name in some other directory.
 func sandboxAllowsBinary(allowed []string, binary string) bool {
 	if len(allowed) == 0 {
 		return false
 	}
-	base := filepath.Base(binary)
-	for _, entry := range allowed {
-		if entry == binary {
-			return true
-		}
-		if !strings.ContainsAny(entry, `/\`) && entry == base {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(allowed, binary)
 }
 
 // DispatchSandboxedScript pre-checks a script action against policy and hard

@@ -296,14 +296,31 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	return facts
 }
 
-// RecordScriptExecution records a sandboxed broker script execution into the
-// evidence bundle as a durable JSON artifact, updates the action disposition,
-// emits typed script.* observation facts for dcverify, and flags any sandbox
-// violations in bundle.Degraded.
+// RecordScriptExecution records a sandboxed broker script execution: a durable
+// JSON artifact, the action's disposition, typed script.* facts for dcverify, and
+// sandbox_violation in bundle.Degraded. Output is kept as digest and size only;
+// its text may hold secrets. Nothing calls this in production yet: the pinned
+// broker has no script actions.
 func (r *Recorder) RecordScriptExecution(actionID string, epoch uint64, delivery string, exec evidence.ScriptExecution) (evidence.Artifact, error) {
 	if strings.TrimSpace(actionID) == "" {
 		return evidence.Artifact{}, errors.New("script execution requires non-empty action_id")
 	}
+	disposition := "unknown"
+	switch delivery {
+	case "sent":
+		switch {
+		case exec.TimedOut || len(exec.Violations) > 0:
+			disposition = "failed"
+		case exec.ExitCode == nil:
+		case *exec.ExitCode == 0:
+			disposition = "succeeded"
+		default:
+			disposition = "failed"
+		}
+	case "not_sent":
+		return evidence.Artifact{}, errors.New("a script that was not sent has no execution to record")
+	}
+	exec.StdoutPreview, exec.StderrPreview = "", ""
 	facts, err := evidence.ScriptExecutionFacts(exec)
 	if err != nil {
 		return evidence.Artifact{}, err
@@ -316,60 +333,45 @@ func (r *Recorder) RecordScriptExecution(actionID string, epoch uint64, delivery
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	disposition := "unknown"
-	switch delivery {
-	case "sent":
-		disposition = "succeeded"
-	case "not_sent":
-		disposition = "not_dispatched"
-	}
-	if idx := r.actionIndex(actionID); idx < 0 {
-		r.appendAction(actionID, disposition)
-	} else {
-		r.bundle.Actions[idx].Disposition = disposition
+	if r.closed {
+		return evidence.Artifact{}, errors.New("evidence recorder is closed")
 	}
 
-	r.sequence++
-	prefix := fmt.Sprintf("script-%06d", r.sequence)
+	// The artifact is written first, so a failed write leaves the bundle as it was.
+	actionIndex := r.actionIndex(actionID)
+	artifactSequence := r.sequence + 1
+	if actionIndex < 0 {
+		artifactSequence++
+	}
+	prefix := fmt.Sprintf("script-%06d", artifactSequence)
 	path := prefix + ".json"
 	if err := writeAtomicSync(filepath.Join(r.dir, path), payload, r.sync); err != nil {
 		return evidence.Artifact{}, err
 	}
-	artifact := evidence.Artifact{
-		ID:        prefix,
-		Path:      path,
-		SHA256:    digest(payload),
-		SizeBytes: uint64(len(payload)),
+	artifact := evidence.Artifact{ID: prefix, Path: path, SHA256: digest(payload), SizeBytes: uint64(len(payload))}
+	if actionIndex < 0 {
+		r.appendAction(actionID, disposition)
+	} else {
+		r.bundle.Actions[actionIndex].Disposition = disposition
 	}
+	r.sequence = artifactSequence
 	r.bundle.Artifacts = append(r.bundle.Artifacts, artifact)
 
-	obsEpoch := epoch
-	if obsEpoch == 0 {
-		obsEpoch = r.bundle.Epoch
+	if epoch == 0 {
+		epoch = r.bundle.Epoch
 	}
 	r.sequence++
 	r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{
 		Sequence:      r.sequence,
 		RunID:         r.bundle.RunID,
 		SessionID:     r.bundle.SessionID,
-		Epoch:         obsEpoch,
+		Epoch:         epoch,
 		AfterActionID: actionID,
 		Facts:         facts,
 		ArtifactIDs:   []string{artifact.ID},
 	})
-
-	if len(exec.Violations) > 0 {
-		hasViolation := false
-		for _, d := range r.bundle.Degraded {
-			if d == "sandbox_violation" {
-				hasViolation = true
-				break
-			}
-		}
-		if !hasViolation {
-			r.bundle.Degraded = append(r.bundle.Degraded, "sandbox_violation")
-		}
+	if len(exec.Violations) > 0 && !slices.Contains(r.bundle.Degraded, "sandbox_violation") {
+		r.bundle.Degraded = append(r.bundle.Degraded, "sandbox_violation")
 	}
 	return artifact, nil
 }
