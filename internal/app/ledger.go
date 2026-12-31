@@ -6,8 +6,10 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // campaignPriceRevision names the rate table below in the discovery record.
@@ -23,6 +25,88 @@ var campaignLedgerPrices = budget.Prices{Rates: budget.Rates{
 	CacheWrite: 1500,
 	CacheRead:  1500,
 }}
+
+// Conservative Gemini Live multimodal token rates in nano-USD per token.
+const (
+	campaignLiveAudioInputRate  int64 = 3000  // $3.00 / 1M audio input tokens
+	campaignLiveAudioOutputRate int64 = 12000 // $12.00 / 1M audio output tokens
+	campaignLiveVideoInputRate  int64 = 3000  // $3.00 / 1M video/frame input tokens
+)
+
+// LiveMediaUsage holds per-modality token counts from a Gemini Live session
+// turn for campaign budget metering.
+type LiveMediaUsage struct {
+	TextInputTokens   int `json:"text_input_tokens,omitempty"`
+	TextOutputTokens  int `json:"text_output_tokens,omitempty"`
+	AudioInputTokens  int `json:"audio_input_tokens,omitempty"`
+	AudioOutputTokens int `json:"audio_output_tokens,omitempty"`
+	VideoInputTokens  int `json:"video_input_tokens,omitempty"`
+}
+
+// ComputeLiveMediaChargeNanoUSD computes the conservative nano-USD charge for
+// live text, audio, and video tokens.
+func ComputeLiveMediaChargeNanoUSD(u LiveMediaUsage) (int64, error) {
+	if u.TextInputTokens < 0 || u.TextOutputTokens < 0 ||
+		u.AudioInputTokens < 0 || u.AudioOutputTokens < 0 ||
+		u.VideoInputTokens < 0 {
+		return 0, errors.New("live media token counts must be non-negative")
+	}
+	charge := int64(u.TextInputTokens)*campaignLedgerPrices.Input +
+		int64(u.TextOutputTokens)*campaignLedgerPrices.Output +
+		int64(u.AudioInputTokens)*campaignLiveAudioInputRate +
+		int64(u.AudioOutputTokens)*campaignLiveAudioOutputRate +
+		int64(u.VideoInputTokens)*campaignLiveVideoInputRate
+	return charge, nil
+}
+
+// RecordLiveUsage reserves and settles a Gemini Live multimodal usage increment
+// against the shared campaign ledger, returning the settled charge in nano-USD.
+func RecordLiveUsage(ctx context.Context, ledger *budget.Ledger, model, sessionID string, u LiveMediaUsage) (int64, error) {
+	if ledger == nil {
+		return 0, errors.New("campaign ledger is required")
+	}
+	charge, err := ComputeLiveMediaChargeNanoUSD(u)
+	if err != nil {
+		return 0, err
+	}
+	if charge == 0 {
+		return 0, nil
+	}
+	promptTokens := u.TextInputTokens + u.AudioInputTokens + u.VideoInputTokens
+	outputTokens := u.TextOutputTokens + u.AudioOutputTokens
+	attemptID, err := ledger.Reserve(ctx, budget.ReserveRequest{
+		Provider:      "gemini",
+		Model:         model,
+		AmountNanoUSD: charge,
+		PromptTokens:  promptTokens,
+		OutputTokens:  outputTokens,
+		SessionID:     sessionID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if err := ledger.TransportResult(ctx, attemptID, transport.AttemptResult{
+		State:  transport.AttemptAccepted,
+		Status: 101,
+	}, false); err != nil {
+		return 0, err
+	}
+	settled, err := ledger.Settle(ctx, budget.SettleRequest{
+		AttemptID: attemptID,
+		Provider:  "gemini",
+		Model:     model,
+		Usage: llm.Usage{
+			InputTokens:  promptTokens,
+			OutputTokens: outputTokens,
+		},
+		ChargeNanoUSD: charge,
+		SessionID:     sessionID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return settled, nil
+}
 
 const campaignLedgerSoftCap = 25_000_000_000
 

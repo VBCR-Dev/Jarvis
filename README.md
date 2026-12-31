@@ -49,6 +49,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.task.run` | process-scoped | - |
 | `jarvis.task.get` | process-scoped | - |
 | `jarvis.task.cancel` | process-scoped | - |
+| `jarvis.voice.stop` | process-scoped | - |
+| `jarvis.voice.status` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
@@ -59,6 +61,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.run.act` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.key.set` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.evidence.export` | human-only | needs a live run or credential; yolo reaches it through `--events` |
+| `jarvis.voice.start` | human-only | needs a live run or credential; opt-in Gemini Live voice session |
+| `jarvis.voice.transcribe` | human-only | needs a live run or credential; opt-in local STT transcription |
 | `jarvis.inputs.get` | human-only | refused in every mode: it would print a stored secret into the transcript |
 
 ### CLI quickstart

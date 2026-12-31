@@ -351,7 +351,10 @@ func (a *App) Configure(r *serve.Router) error {
 	if err := a.configureTaskRouter(r); err != nil {
 		return err
 	}
-	return a.configureDiscovery(r)
+	if err := a.configureDiscovery(r); err != nil {
+		return err
+	}
+	return a.configureVoice(r)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.

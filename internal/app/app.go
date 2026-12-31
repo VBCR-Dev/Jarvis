@@ -57,6 +57,7 @@ type App struct {
 	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
 	onQualificationNeeded func(catalog.Entry)
+	voice                 voiceState
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -297,6 +298,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.StopVoice()
 	// ScheduleDistillation checks the context and joins the group under a.mu, so
 	// after this empty section no distillation can join while Close waits.
 	a.mu.Lock()
