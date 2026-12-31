@@ -507,29 +507,67 @@ func (a *App) noteRecovery(e *runEntry, source, kind string, target PolicySelect
 	if a.actsForAgent(a.runOperator(e)) {
 		return
 	}
-	blocking, role := blockingNotice(o, target.Name)
+	blocking, role := blockingNotice(o, target)
+	if blocking == "" {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.learning.recoveries = append(e.learning.recoveries, RecoveryCandidate{Source: source, BlockingName: blocking, BlockingRole: role, ActionKind: kind, Target: target})
 }
 
-// blockingNotice finds the notice a recovery cleared by its own name.
-func blockingNotice(o *computer.Observation, pressed string) (name, role string) {
+// blockingNotice finds the notice that a press on pressed cleared: the nearest
+// thing around the control that is a notice by its role or its name, or else the
+// one text beside the control that says so. What the tree does not tie to the
+// control is not the notice, whatever it is called, and then nothing is learned:
+// the recovery would run in a later run because an unrelated link was on screen.
+func blockingNotice(o *computer.Observation, pressed PolicySelector) (name, role string) {
 	if o == nil {
 		return "", ""
 	}
+	byID := make(map[string]computer.Node, len(o.Nodes))
+	var control computer.Node
+	found := 0
 	for _, n := range o.Nodes {
-		if n.Name == "" || n.Name == pressed {
-			continue
-		}
-		lower := strings.ToLower(n.Name)
-		for _, word := range []string{"notice", "alert", "dialog", "modal", "banner"} {
-			if strings.Contains(lower, word) {
-				return n.Name, n.Role
-			}
+		byID[n.ID] = n
+		if n.Role == pressed.Role && n.Name == pressed.Name {
+			control = n
+			found++
 		}
 	}
-	return "", ""
+	if found != 1 {
+		return "", ""
+	}
+	for at, left := control, len(o.Nodes); at.Parent != nil && left > 0; left-- {
+		parent, ok := byID[*at.Parent]
+		if !ok {
+			break
+		}
+		if role := strings.ToLower(parent.Role); parent.Name != "" && role != "window" && role != "application" && (saysNotice(role) || saysNotice(parent.Name)) {
+			return parent.Name, parent.Role
+		}
+		at = parent
+	}
+	var beside []computer.Node
+	for _, n := range o.Nodes {
+		if n.ID != control.ID && samePointee(n.Parent, control.Parent) && !n.Editable && len(n.Actions) == 0 &&
+			n.Name != "" && (saysNotice(n.Role) || strings.Contains(strings.ToLower(n.Role), "text") && saysNotice(n.Name)) {
+			beside = append(beside, n)
+		}
+	}
+	if len(beside) != 1 {
+		return "", ""
+	}
+	return beside[0].Name, beside[0].Role
+}
+
+func saysNotice(text string) bool {
+	text = strings.ToLower(text)
+	return slices.ContainsFunc([]string{"notice", "alert", "dialog", "modal", "banner"}, func(word string) bool { return strings.Contains(text, word) })
+}
+
+func samePointee(a, b *string) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 // readOnlyAllowlist is the policy's read-only targets, for assisted recovery.

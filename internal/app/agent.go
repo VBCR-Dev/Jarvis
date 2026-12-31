@@ -193,6 +193,8 @@ func AgentOps(served []string) []OpInfo {
 				info.Note = "only control kinds " + strings.Join(safeControls, ", ") + " are non-human controls; all other kinds are human-only (in yolo mode answer them on replay/discover --events --yolo stdin)"
 			case strings.HasPrefix(op, "jarvis.session."):
 				info.Note = "drive mode, live voice and approvals are human-only (or yolo mode); an agent reaches only sessions an agent opened"
+			case op == "jarvis.discovery.start" || op == "jarvis.task.run":
+				info.Note = "drive mode is human-only (or yolo mode)"
 			case p.live:
 				info.Note = "needs a live run or credential; in yolo mode use replay/discover --events --yolo or jarvis mcp --yolo"
 			}

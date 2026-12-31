@@ -324,15 +324,16 @@ func TestBrokerInjectorTypesOnlyIntoReviewedEditableFields(t *testing.T) {
 			SchemaVersion:      1,
 			Application:        application,
 			Windows:            []string{"Diagnostic bank"},
-			ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Balance"}, {Role: "text_field", Name: "Email"}},
-			EditableFields:     []PolicySelector{{Role: "text_field", Name: "Email"}},
+			ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Balance"}, {Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
+			EditableFields:     []PolicySelector{{Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
+			SensitiveTargets:   []PolicySelector{{Role: "text_field", Name: "Email"}},
 			PermittedStepKinds: []string{"set_value"},
 			PermittedEffects:   []string{"read"},
 		})
 		profile := Profile{
 			SchemaVersion: 1, Tenant: application, Application: application,
 			Platforms: []string{runtime.GOOS}, WindowTitle: "Diagnostic bank",
-			ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Balance"}, {Role: "text_field", Name: "Email"}},
+			ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Balance"}, {Role: "text_field", Name: "Email"}, {Role: "text_field", Name: "Search"}},
 		}
 		if application == "unrelated" {
 			profile.Parameters = []workflow.Parameter{{Name: "email", Type: "string", Sensitive: true}}
@@ -361,6 +362,7 @@ func TestBrokerInjectorTypesOnlyIntoReviewedEditableFields(t *testing.T) {
 		"other catalog":       func(t *InsertTarget) { t.Tenant = "unrelated" },
 		"unreviewed field":    func(t *InsertTarget) { t.Name = "Member ID" },
 		"read-only field":     func(t *InsertTarget) { t.Name = "Balance" },
+		"not sensitive":       func(t *InsertTarget) { t.Name = "Search" },
 		"field without role":  func(t *InsertTarget) { t.Role = "" },
 		"other window":        func(t *InsertTarget) { t.Window = "Notes" },
 		"password role field": func(t *InsertTarget) { t.Role = "password" },

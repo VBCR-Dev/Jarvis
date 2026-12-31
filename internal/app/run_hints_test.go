@@ -722,6 +722,30 @@ func TestExportHintsOverlayValidatesWithCompileAndPolicy(t *testing.T) {
 	}
 }
 
+// A recovery is keyed on the notice it cleared. Keyed on some other node that
+// has "alert" in its name, it would press its button in runs with no notice.
+func TestBlockingNoticeIsTheOneAroundTheControl(t *testing.T) {
+	at := func(id string) *string { return &id }
+	link := computer.Node{ID: "l", Role: "link", Name: "Fraud alerts", Parent: at("w"), Actions: []string{"press"}}
+	window := computer.Node{ID: "w", Role: "window", Name: "Bank notices"}
+	button := computer.Node{ID: "b", Role: "button", Name: "Dismiss", Parent: at("g"), Actions: []string{"press"}}
+	for name, tc := range map[string]struct {
+		nodes []computer.Node
+		want  string
+	}{
+		"dialog role":           {[]computer.Node{window, link, {ID: "g", Role: "dialog", Name: "Session expiring", Parent: at("w")}, button}, "Session expiring"},
+		"named group":           {[]computer.Node{window, link, {ID: "g", Role: "group", Name: "Session notice", Parent: at("w")}, button}, "Session notice"},
+		"text beside":           {[]computer.Node{window, link, {ID: "g", Role: "group", Parent: at("w")}, {ID: "t", Role: "static_text", Name: "Security notice", Parent: at("g")}, button}, "Security notice"},
+		"two texts beside":      {[]computer.Node{window, {ID: "g", Role: "group", Parent: at("w")}, {ID: "t", Role: "static_text", Name: "Security notice", Parent: at("g")}, {ID: "u", Role: "static_text", Name: "Notice period", Parent: at("g")}, button}, ""},
+		"only an unrelated one": {[]computer.Node{window, link, {ID: "g", Role: "group", Parent: at("w")}, button}, ""},
+		"control not there":     {[]computer.Node{window, link}, ""},
+	} {
+		if got, _ := blockingNotice(&computer.Observation{Nodes: tc.nodes}, PolicySelector{Role: "button", Name: "Dismiss"}); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 func TestAgentTeachesNoRecoveryAndKeepsNoAnchor(t *testing.T) {
 	a, _ := newBankHintApp(t)
 	notice := &computer.Observation{Nodes: []computer.Node{{ID: "n", Role: "static_text", Name: "Session notice"}, {ID: "d", Role: "button", Name: "Dismiss", Enabled: true}}}

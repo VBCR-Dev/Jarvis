@@ -723,6 +723,14 @@ func (b brokerInputInjector) binding(target InsertTarget) (tenantBinding, error)
 		!binding.Policy.AllowsEditable(selector) || !profileAllowsReadLadder(binding.Profile, selector) {
 		return tenantBinding{}, errors.New("target control is not a reviewed editable field")
 	}
+	// A capture masks only the policy's sensitive targets. Any other field would
+	// show the value to the next observation.
+	if !slices.ContainsFunc(binding.Policy.SensitiveTargets, func(s PolicySelector) bool {
+		return (s.Role != "" || s.Name != "" || s.Identifier != "") && (s.Role == "" || s.Role == target.Role) &&
+			(s.Name == "" || s.Name == target.Name) && (s.Identifier == "" || s.Identifier == target.Identifier)
+	}) {
+		return tenantBinding{}, errors.New("target control is not in the policy's sensitive_targets, so a capture would show the value")
+	}
 	return binding, nil
 }
 

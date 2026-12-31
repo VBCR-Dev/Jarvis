@@ -95,6 +95,17 @@ func TestLiveAgentMayNotRedirectTheScreen(t *testing.T) {
 			wantCode(t, a.AdmitAgentLive(op, params, AgentModeYolo), "")
 		}
 	}
+	// Steps nobody reviewed take the pointer and keyboard only for a person, or in
+	// yolo mode, whichever operation asks for it.
+	for _, op := range []string{"jarvis.task.run", "jarvis.discovery.start"} {
+		for _, params := range []string{`{"tenant":"north","mode":"drive"}`, `{"tenant":"north","MODE":" Drive "}`, `{"tenant":"north","mode":1}`} {
+			wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params), AgentModeDefault), ErrAgentRefused)
+		}
+		wantCode(t, a.AdmitAgentLive(op, json.RawMessage(`{"tenant":"north","mode":"drive"}`), AgentModeYolo), "")
+		for _, params := range []string{`{"tenant":"north"}`, `{"tenant":"north","mode":"dry_run"}`, `{"tenant":"north","mode":"background"}`} {
+			wantCode(t, a.AdmitAgentLive(op, json.RawMessage(params), AgentModeDefault), "")
+		}
+	}
 	// Task and discovery contracts and fixtures are bounded like every path.
 	for _, params := range []string{`{"contract_path":".local/model-profile.json"}`, `{"contract_path":"/etc/hostname"}`, `{"fixture":"/etc/hostname"}`} {
 		for _, op := range []string{"jarvis.task.run", "jarvis.discovery.start"} {

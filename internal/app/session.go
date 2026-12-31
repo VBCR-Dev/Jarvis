@@ -783,9 +783,12 @@ func (s *interactiveSession) result(cursor uint64) SessionStepResult {
 
 // sessionNeedsHuman reports what in a session request only a person, or an agent
 // in yolo mode, may ask for: control of the pointer and keyboard, a microphone's
-// audio sent to a provider, and an approval.
+// audio sent to a provider, and an approval. A discovery and a task take the same
+// drive mode for steps nobody has reviewed, so the mode is held there too. A
+// replay is not: its steps are a capability the policy admitted.
 func sessionNeedsHuman(op string, params json.RawMessage) (string, bool) {
-	if op != "jarvis.session.open" && op != "jarvis.session.mode" && op != "jarvis.session.step" {
+	session := op == "jarvis.session.open" || op == "jarvis.session.mode" || op == "jarvis.session.step"
+	if !session && op != "jarvis.discovery.start" && op != "jarvis.task.run" {
 		return "", false
 	}
 	fields, err := objectFields(params)
@@ -801,6 +804,11 @@ func sessionNeedsHuman(op string, params json.RawMessage) (string, bool) {
 			if !isText || text == string(computer.ModeDrive) {
 				return "drive mode", true
 			}
+		}
+		if !session {
+			continue
+		}
+		switch strings.ToLower(key) {
 		case "voice_enabled":
 			if enabled := false; json.Unmarshal(value, &enabled) != nil || enabled {
 				return "live voice", true
