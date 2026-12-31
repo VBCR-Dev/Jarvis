@@ -1,0 +1,29 @@
+package app
+
+import (
+	"errors"
+	"os"
+	"syscall"
+	"testing"
+)
+
+func TestWithoutLateKillDropsOnlyTheRefusedTermination(t *testing.T) {
+	late := os.NewSyscallError("TerminateProcess", syscall.Errno(5))
+	pipe := errors.New("pipe")
+	for name, tc := range map[string]struct{ in, want error }{
+		"nothing":          {nil, nil},
+		"late kill":        {late, nil},
+		"joined late kill": {errors.Join(late), nil},
+		"kill and pipe":    {errors.Join(late, pipe), pipe},
+		"another call":     {os.NewSyscallError("DuplicateHandle", syscall.Errno(5)), syscall.Errno(5)},
+		"another refusal":  {os.NewSyscallError("TerminateProcess", syscall.Errno(6)), syscall.Errno(6)},
+	} {
+		got := withoutLateKill(tc.in)
+		if tc.want == nil && got != nil || tc.want != nil && !errors.Is(got, tc.want) {
+			t.Errorf("%s: withoutLateKill(%v) = %v, want %v", name, tc.in, got, tc.want)
+		}
+		if errors.Is(got, late.(*os.SyscallError)) {
+			t.Errorf("%s: the late kill is still reported: %v", name, got)
+		}
+	}
+}

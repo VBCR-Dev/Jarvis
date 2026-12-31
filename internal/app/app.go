@@ -320,7 +320,7 @@ func (a *App) Close() error {
 		err = fmt.Errorf("close left %d run(s) without a finished exit", unfinished)
 	}
 	if c != nil {
-		err = errors.Join(err, c.Close())
+		err = errors.Join(err, closeBroker(c))
 	}
 	return err
 }
@@ -705,7 +705,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 // reached the host. Retire the broker and every helper before another owner is
 // admitted; a lost attach response cannot leave a hidden desktop session.
 func (a *App) discardBroker(c *computer.Client) error {
-	err := c.Close()
+	err := closeBroker(c)
 	a.mu.Lock()
 	if a.client == c {
 		a.client = nil
@@ -1335,13 +1335,11 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 		Binaries:      map[string]bool{"broker": false, "bank": false, "verifier": false},
 		Qualification: "not_tested",
 	}
-	compatCtx, cancelCompat := context.WithTimeout(ctx, 10*time.Second)
-	compatResults, compatErr := verifyBinariesCompat(compatCtx, []CompatBinaryTarget{
+	compatResults, compatErr := verifyBinariesCompat(ctx, a.cfg.Verifier, []CompatBinaryTarget{
 		{Name: "broker", Path: a.cfg.Broker},
 		{Name: "bank", Path: a.cfg.Bank},
 		{Name: "verifier", Path: a.cfg.Verifier},
 	})
-	cancelCompat()
 	if compatErr != nil {
 		d.CompatError = compatErr.Error()
 	} else {

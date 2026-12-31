@@ -194,7 +194,7 @@ func (a *App) Configure(r *serve.Router) error {
 		}) (empty, error) {
 			return empty{}, a.ActHuman(ctx, p.RunID, p.Spec)
 		}),
-		"jarvis.doctor": asyncHandler(a, "jarvis.doctor", 10*time.Second, func(ctx context.Context, _ empty) (Diagnostic, error) {
+		"jarvis.doctor": asyncHandler(a, "jarvis.doctor", doctorBudget, func(ctx context.Context, _ empty) (Diagnostic, error) {
 			d := a.Doctor(ctx)
 			if err := ctx.Err(); err != nil {
 				return d, err
