@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/childenv"
-	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Jarvis/internal/memory"
@@ -72,7 +71,6 @@ type App struct {
 	distillErrs    []error    // guarded by mu
 	stabilityMu    sync.Mutex // serializes read-fold-write of stability
 	publishMu      sync.Mutex // serializes revision allocation
-	decideRouter   *decide.Router
 	tasks          taskRegistry
 	background     backgroundWork
 	// The two hooks stand in for a real run in tests.
@@ -1392,33 +1390,6 @@ func humanizeToken(token string) string {
 		return ""
 	}
 	return strings.ToUpper(string(runes[0])) + string(runes[1:])
-}
-
-func computeTimelineFacets(records []computer.Record) *TimelineFacets {
-	if len(records) == 0 {
-		return nil
-	}
-	kindCounts := map[string]int{}
-	stageCounts := map[string]int{}
-	actorCounts := map[string]int{}
-	for _, r := range records {
-		if r.Kind != "" {
-			kindCounts[r.Kind]++
-		}
-		if stage := canonicalStageValue(r.Stage); stage != "" {
-			stageCounts[stage]++
-		}
-		actorCounts[canonicalActorValue(r.Actor)]++
-	}
-	facets := &TimelineFacets{
-		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
-		Stages: buildFacetOptions(stageCounts, RecordStageLabel),
-		Actors: buildFacetOptions(actorCounts, ActorLabel),
-	}
-	if len(facets.Kinds) == 0 && len(facets.Stages) == 0 && len(facets.Actors) == 0 {
-		return nil
-	}
-	return facets
 }
 
 func buildFacetOptions(counts map[string]int, labelFn func(string) string) []TimelineFacetOption {

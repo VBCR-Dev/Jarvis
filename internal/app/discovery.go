@@ -484,11 +484,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			failure = err
 			return
 		}
-		if exec.splitter = newSplitDecider(a.decideRouter, nil); exec.splitter == nil {
-			if exec.splitter, err = a.openSplitDecider(ctx, models, ledger, clean); err != nil {
-				failure = err
-				return
-			}
+		if exec.splitter, err = a.openSplitDecider(ctx, models, ledger, clean); err != nil {
+			failure = err
+			return
 		}
 		lines := newLinePlanner(opened.Provider, exec, clean)
 		if err = registerDiscoveryTools(registry, exec, lines); err != nil {

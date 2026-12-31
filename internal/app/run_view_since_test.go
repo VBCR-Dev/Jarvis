@@ -697,3 +697,31 @@ func TestConcurrentAppendGetSinceQueryRunAndListRuns(t *testing.T) {
 		t.Fatal("final Facets mismatch")
 	}
 }
+
+// computeTimelineFacets counts from scratch what the host keeps incrementally.
+func computeTimelineFacets(records []computer.Record) *TimelineFacets {
+	if len(records) == 0 {
+		return nil
+	}
+	kindCounts := map[string]int{}
+	stageCounts := map[string]int{}
+	actorCounts := map[string]int{}
+	for _, r := range records {
+		if r.Kind != "" {
+			kindCounts[r.Kind]++
+		}
+		if stage := canonicalStageValue(r.Stage); stage != "" {
+			stageCounts[stage]++
+		}
+		actorCounts[canonicalActorValue(r.Actor)]++
+	}
+	facets := &TimelineFacets{
+		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
+		Stages: buildFacetOptions(stageCounts, RecordStageLabel),
+		Actors: buildFacetOptions(actorCounts, ActorLabel),
+	}
+	if len(facets.Kinds) == 0 && len(facets.Stages) == 0 && len(facets.Actors) == 0 {
+		return nil
+	}
+	return facets
+}
