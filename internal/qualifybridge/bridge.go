@@ -77,7 +77,6 @@ type ControlRequest struct {
 	ActionID      string `json:"action_id,omitempty"`
 	ObservationID string `json:"observation_id,omitempty"`
 	Digest        string `json:"digest,omitempty"`
-	Spec          string `json:"spec,omitempty"`
 	TargetID      string `json:"target_id,omitempty"`
 	ActionKind    string `json:"action_kind,omitempty"`
 	Text          string `json:"text,omitempty"`
@@ -100,11 +99,15 @@ type Server struct {
 	listener net.Listener
 	httpSrv  *http.Server
 
-	mu        sync.Mutex
-	runID     string
-	expected  ExpectedForm
-	decisions map[string]*trialDecision
-	events    chan struct{}
+	mu       sync.Mutex
+	runID    string
+	expected ExpectedForm
+	events   chan struct{}
+
+	// decisionMu is held while a decision is being delivered, which can take the
+	// run seconds. mu is not, so the page can still show the run meanwhile.
+	decisionMu sync.Mutex
+	decisions  map[string]*trialDecision
 }
 
 // New starts a loopback-only qualification operator bridge bound strictly to 127.0.0.1.
@@ -170,16 +173,13 @@ func (s *Server) SetTrial(runID string, expected ExpectedForm) {
 	s.mu.Lock()
 	s.runID = runID
 	s.expected = expected
-	if runID != "" && s.decisions[runID] == nil {
-		s.decisions[runID] = &trialDecision{}
-	}
 	s.mu.Unlock()
 }
 
 // TrialDecisions returns a snapshot of approvals granted and denial status for runID.
 func (s *Server) TrialDecisions(runID string) (granted []string, denied bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
 	d := s.decisions[runID]
 	if d == nil {
 		return nil, false
@@ -199,11 +199,11 @@ func (s *Server) Close(ctx context.Context) error {
 	return nil
 }
 
-// decide sends one approve or deny and records it under s.mu, so TrialDecisions
+// decide sends one approve or deny and records it under decisionMu, so TrialDecisions
 // cannot return between the two and miss a decision the run already acted on.
 func (s *Server) decide(runID string, send func() error, record func(*trialDecision)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
 	if err := send(); err != nil {
 		return err
 	}
@@ -593,14 +593,12 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "human_act requires a paused run")
 			return
 		}
-		spec := strings.TrimSpace(req.Spec)
-		if spec == "" {
-			var specErr error
-			spec, specErr = buildSpecFromTarget(view.Observation, req.TargetID, req.ActionKind, req.Text)
-			if specErr != nil {
-				writeJSONError(w, http.StatusBadRequest, specErr.Error())
-				return
-			}
+		// No request may carry an act spec of its own: it would name a control
+		// without the check that only one has that name.
+		spec, specErr := buildSpecFromTarget(view.Observation, req.TargetID, req.ActionKind, req.Text)
+		if specErr != nil {
+			writeJSONError(w, http.StatusBadRequest, specErr.Error())
+			return
 		}
 		if err := s.host.ActHuman(ctx, runID, spec); err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
@@ -627,7 +625,7 @@ func buildSpecFromTarget(obs *computer.Observation, targetID, actionKind, text s
 	targetID = strings.TrimSpace(targetID)
 	actionKind = strings.ToLower(strings.TrimSpace(actionKind))
 	if targetID == "" || actionKind == "" {
-		return "", errors.New("human_act requires spec or target_id and action_kind")
+		return "", errors.New("human_act requires target_id and action_kind")
 	}
 	var found *computer.Node
 	for i := range obs.Nodes {

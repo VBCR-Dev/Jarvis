@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -410,5 +411,55 @@ func TestARepeatedApprovalIsRecordedOnce(t *testing.T) {
 	}
 	if granted, denied := srv.TrialDecisions(view.RunID); len(granted) != 1 || denied {
 		t.Fatalf("decisions = %v, %v; want one grant", granted, denied)
+	}
+}
+
+// A raw act spec names a control without the check for controls sharing a name.
+func TestHumanActRefusesARawSpec(t *testing.T) {
+	host := &fakeBridgeHost{view: app.RunView{RunID: "run-1", State: workflow.State{Epoch: 3, Phase: workflow.Paused}}}
+	srv, err := New(host, Options{Getenv: func(string) string { return "" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+	req, err := http.NewRequest(http.MethodPost, srv.URL()+"/api/control", strings.NewReader(`{"kind":"human_act","run_id":"run-1","epoch":3,"spec":"press \"OK\""}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+srv.Token())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || len(host.acts) != 0 {
+		t.Fatalf("status %d, acts %v", resp.StatusCode, host.acts)
+	}
+}
+
+// The page keeps showing the run while a decision is being delivered, and a
+// reader of the decisions waits for that delivery.
+func TestADecisionInFlightDoesNotBlockTheSession(t *testing.T) {
+	srv, err := New(&fakeBridgeHost{}, Options{Getenv: func(string) string { return "" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+	sending, deliver := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = srv.decide("run-1", func() error { close(sending); <-deliver; return nil }, func(d *trialDecision) { d.denied = true })
+	}()
+	<-sending
+	resolved := make(chan struct{})
+	go func() { _, _, _ = srv.resolveRunID("run-1"); close(resolved) }()
+	select {
+	case <-resolved:
+	case <-time.After(5 * time.Second):
+		t.Error("a decision in flight blocks the session")
+	}
+	close(deliver)
+	if _, denied := srv.TrialDecisions("run-1"); !denied {
+		t.Error("the decision in flight was missed")
 	}
 }

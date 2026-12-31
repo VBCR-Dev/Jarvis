@@ -512,7 +512,7 @@ func TestSessionExpiredBridgeTakeoverMultiWordHumanActHandbackAndApproval(t *tes
 
 	postControl(qualifybridge.ControlRequest{Kind: "takeover", RunID: "run-se-1", Epoch: 1})
 	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, TargetID: "ctrl-member", ActionKind: "set_value", Text: "M-1001"})
-	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, Spec: `set_value Passcode BRANCH-7741`})
+	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, TargetID: "ctrl-passcode", ActionKind: "set_value", Text: "BRANCH-7741"})
 	postControl(qualifybridge.ControlRequest{Kind: "human_act", RunID: "run-se-1", Epoch: 1, TargetID: "ctrl-continue", ActionKind: "press"})
 	postControl(qualifybridge.ControlRequest{Kind: "handback", RunID: "run-se-1", Epoch: 1})
 
@@ -553,7 +553,7 @@ func TestSessionExpiredBridgeTakeoverMultiWordHumanActHandbackAndApproval(t *tes
 	wantEvents := []string{
 		"takeover",
 		`human_act:set_value "Member ID" "M-1001"`,
-		`human_act:set_value Passcode BRANCH-7741`,
+		`human_act:set_value "Passcode" "BRANCH-7741"`,
 		`human_act:press "Continue"`,
 		"handback",
 		"approve",
