@@ -174,6 +174,13 @@ type replayFlags struct {
 	unattended bool
 }
 
+type browserCheckFlags struct {
+	rootFlags
+	application string
+	url         string
+	chrome      string
+}
+
 type driftFlags struct {
 	rootFlags
 	hostBinaryFlags
@@ -363,6 +370,22 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runDrift,
+	},
+	{
+		name:    "browser-check",
+		tokens:  []string{"browser-check"},
+		group:   groupWorkflow,
+		summary: "Check a policy's DOM selectors against a page in headless Chromium",
+		usage:   "jarvis browser-check --application ID --url URL [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &browserCheckFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.application, "application", "", "policy to check (policies/<id>.json)")
+			fs.StringVar(&o.url, "url", "", "page to open; the policy must allow its origin and path")
+			fs.StringVar(&o.chrome, "chrome", "", "Chromium binary (default: a system Chrome or Chromium)")
+			return o
+		},
+		run: runBrowserCheck,
 	},
 	{
 		name:    "trace replay",

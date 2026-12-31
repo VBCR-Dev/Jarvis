@@ -232,6 +232,7 @@ var (
 	ErrOriginDisallowedByPolicy      = errors.New("browser origin is outside reviewed policy allowlist")
 	ErrURLPathDisallowedByPolicy     = errors.New("browser URL path is outside reviewed policy allowlist")
 	ErrSelectorDisallowedByPolicy    = errors.New("browser DOM selector is outside reviewed policy allowlist")
+	ErrUnsupportedFrame              = errors.New("browser adapter addresses only the top frame at its expected origin")
 	ErrFlowHaltedByPolicy            = errors.New("browser flow halted by policy gate")
 )
 
@@ -321,9 +322,22 @@ func (g *PolicyGatedBrowserBridge) checkCurrentTarget(ctx context.Context, expec
 		return currentURL, fmt.Errorf("%w: expected %q, observed %q (%s)", ErrFlowHaltedByPolicy, expectedOrigin, origin, HaltOriginChanged)
 	}
 	if !g.Policy.AllowsURL(currentURL) {
-		return currentURL, fmt.Errorf("%w: %q", ErrURLPathDisallowedByPolicy, currentURL)
+		return currentURL, ErrURLPathDisallowedByPolicy
 	}
 	return currentURL, nil
+}
+
+// checkResultTarget holds a transport's answer to the same origin and path as the
+// request: the page may have navigated between the check and the dispatch.
+func (g *PolicyGatedBrowserBridge) checkResultTarget(expectedOrigin, origin, url string) error {
+	urlOrigin, err := CanonicalOrigin(url)
+	if err != nil || origin != expectedOrigin || urlOrigin != expectedOrigin {
+		return fmt.Errorf("%w: expected %q, result came from %q (%s)", ErrFlowHaltedByPolicy, expectedOrigin, origin, HaltOriginChanged)
+	}
+	if !g.Policy.AllowsURL(url) {
+		return ErrURLPathDisallowedByPolicy
+	}
+	return nil
 }
 
 // QueryDOM enforces origin, URL path, read-selector allowlist, and DOM budget
@@ -342,6 +356,9 @@ func (g *PolicyGatedBrowserBridge) QueryDOM(ctx context.Context, req DOMQueryReq
 	}
 	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
 		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
+	}
+	if err := g.checkResultTarget(req.ExpectedOrigin, res.Origin, res.URL); err != nil {
+		return DOMQueryResult{HaltReason: HaltOriginChanged}, err
 	}
 	return res, nil
 }
@@ -366,6 +383,12 @@ func (g *PolicyGatedBrowserBridge) WriteDOM(ctx context.Context, req DOMWriteReq
 	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
 		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
 	}
+	if err := g.checkResultTarget(req.ExpectedOrigin, res.Origin, res.URL); err != nil {
+		return res, err
+	}
+	if !res.Written {
+		return res, fmt.Errorf("%w: nothing was written (%s)", ErrFlowHaltedByPolicy, HaltFillError)
+	}
 	if req.VerifyReadback && !res.ReadbackHeld {
 		return res, fmt.Errorf("%w: controlled-input readback failed", ErrFlowHaltedByPolicy)
 	}
@@ -383,6 +406,9 @@ func (g *PolicyGatedBrowserBridge) VerifyReadback(ctx context.Context, expectedO
 	}
 	if res.HaltReason != "" && g.Policy.ShouldHaltReason(res.HaltReason) {
 		return res, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, res.HaltReason)
+	}
+	if err := g.checkResultTarget(expectedOrigin, res.Origin, res.URL); err != nil {
+		return res, err
 	}
 	if g.Policy.RequiresReadback() && !res.AllHeld {
 		return res, fmt.Errorf("%w: readback verification failed", ErrFlowHaltedByPolicy)
@@ -405,6 +431,25 @@ func (g *PolicyGatedBrowserBridge) EvaluateFlowState(ctx context.Context, expect
 	}
 	if snap.HaltReason != "" && g.Policy.ShouldHaltReason(snap.HaltReason) {
 		return snap, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, snap.HaltReason)
+	}
+	if err := g.checkResultTarget(expectedOrigin, snap.Origin, snap.URL); err != nil {
+		return snap, err
+	}
+	// The transport reports one reason. A frame can still hold a gate that a
+	// lesser reason, such as a validation message, hid.
+	if len(snap.Frames) == 0 {
+		return snap, fmt.Errorf("%w: transport evaluated no frame", ErrFlowHaltedByPolicy)
+	}
+	for _, frame := range snap.Frames {
+		for reason, present := range map[FlowHaltReason]bool{
+			HaltMFAOrCaptcha: frame.AuthGate != "",
+			HaltFinalSubmit:  frame.HasFinalSubmit,
+		} {
+			if present && g.Policy.ShouldHaltReason(reason) {
+				snap.HaltReason = reason
+				return snap, fmt.Errorf("%w: %s", ErrFlowHaltedByPolicy, reason)
+			}
+		}
 	}
 	return snap, nil
 }

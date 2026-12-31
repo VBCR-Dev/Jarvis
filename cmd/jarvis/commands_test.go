@@ -12,7 +12,7 @@ import (
 
 func TestTopLevelHelpListsAllCommandsAndExitsZero(t *testing.T) {
 	allCommands := []string{
-		"doctor", "discover", "budget", "compile", "replay", "drift",
+		"doctor", "discover", "budget", "compile", "replay", "drift", "browser-check",
 		"trace replay", "verify", "catalog", "catalog sign", "catalog promote", "catalog history", "codegen",
 		"serve", "gusset-check", "ops", "call", "logs",
 	}
@@ -48,6 +48,7 @@ func TestEveryCommandHelpIsScopedAndExitsZero(t *testing.T) {
 		"compile":         {"root", "capability", "register"},
 		"replay":          {"root", "broker", "verifier", "bank", "capability", "contract", "inputs", "tenant", "pid", "fault", "variant", "assisted", "unattended", "events", "yolo", "timeout", "gate-timeout", "export"},
 		"drift":           {"root", "broker", "verifier", "bank", "capability", "tenant", "pid"},
+		"browser-check":   {"root", "application", "url", "chrome"},
 		"trace replay":    {"root", "capability", "inputs", "trace"},
 		"verify":          {"root", "verifier", "contract", "bundle", "run-id", "session-id", "epoch", "contract-sha256", "capability-sha256", "verifier-sha256", "policy-sha256", "artifacts-root"},
 		"catalog":         {"root"},

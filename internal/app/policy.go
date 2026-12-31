@@ -222,10 +222,14 @@ func (a *App) loadPolicy(application string) (PolicyDocument, []byte, string, er
 	return p, raw, PolicySHA256(raw), nil
 }
 
+// maxBrowserURLBytes bounds a page URL. Real ones carry long queries, so this is
+// far above the bound on a reviewed origin.
+const maxBrowserURLBytes = 16 << 10
+
 // CanonicalOrigin parses and validates an http(s) origin or URL and returns its
 // canonical scheme://host[:port] origin without path, query, or fragment.
 func CanonicalOrigin(raw string) (string, error) {
-	if raw == "" || len(raw) > 256 || strings.ContainsAny(raw, " \t\r\n") {
+	if raw == "" || len(raw) > maxBrowserURLBytes || strings.ContainsAny(raw, " \t\r\n") {
 		return "", errors.New("origin must be non-empty and bounded")
 	}
 	u, err := url.Parse(raw)
@@ -254,6 +258,9 @@ func CanonicalOrigin(raw string) (string, error) {
 }
 
 func validateStrictOrigin(raw string) error {
+	if len(raw) > 256 {
+		return errors.New("origin must be non-empty and bounded")
+	}
 	canon, err := CanonicalOrigin(raw)
 	if err != nil {
 		return err
@@ -629,6 +636,13 @@ func (p PolicyDocument) AllowsURL(rawURL string) bool {
 	path := u.Path
 	if path == "" {
 		path = "/"
+	}
+	// A server may resolve dot segments, encoded ones included, and end up
+	// outside the prefix that was matched.
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == "." || seg == ".." {
+			return false
+		}
 	}
 	for _, allowed := range p.AllowedURLPaths {
 		if allowed == "/" {

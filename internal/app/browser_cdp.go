@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 const maxCDPFrameBytes = 16 << 20
@@ -66,6 +68,20 @@ type loopbackWSConn struct {
 	rmu  sync.Mutex
 }
 
+// dialLoopback connects and then checks who answered: "localhost" is only a name.
+func dialLoopback(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || !tcp.IP.IsLoopback() {
+		_ = conn.Close()
+		return nil, fmt.Errorf("browser debug endpoint %q resolved to a non-loopback address", addr)
+	}
+	return conn, nil
+}
+
 func dialLoopbackWS(ctx context.Context, rawURL string) (*loopbackWSConn, error) {
 	if err := ValidateLoopbackEndpoint(rawURL); err != nil {
 		return nil, err
@@ -81,11 +97,12 @@ func dialLoopbackWS(ctx context.Context, rawURL string) (*loopbackWSConn, error)
 	if u.Port() == "" {
 		addr = net.JoinHostPort(u.Hostname(), "80")
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	conn, err := dialLoopback(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
 		_ = conn.Close()
@@ -100,9 +117,6 @@ func dialLoopbackWS(ctx context.Context, rawURL string) (*loopbackWSConn, error)
 		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
 		reqPath, u.Host, key,
 	)
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
 	if _, err := io.WriteString(conn, handshake); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -124,7 +138,10 @@ func dialLoopbackWS(ctx context.Context, rawURL string) (*loopbackWSConn, error)
 		_ = conn.Close()
 		return nil, errors.New("websocket accept header mismatch")
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if !stop() {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	return &loopbackWSConn{conn: conn, br: br}, nil
 }
 
@@ -271,6 +288,22 @@ const shadowHookScript = `(() => {
   });
 })();`
 
+// selectorFilterScript is the one reading of role, name and identifier, shared
+// by query and write so both mean the same element.
+const selectorFilterScript = `  const elName = (el) => el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("placeholder") || el.getAttribute("id") || (el.textContent || "").trim().slice(0, 80);
+  const matchesFilters = (el, sel) => {
+    if (sel.role) {
+      const r = el.getAttribute("role") || el.localName;
+      if (r !== sel.role) return false;
+    }
+    if (sel.identifier) {
+      const id = el.getAttribute("id") || el.getAttribute("data-automation-id") || "";
+      if (id !== sel.identifier) return false;
+    }
+    if (sel.name && elName(el) !== sel.name) return false;
+    return true;
+  };`
+
 // CDPBrowserAdapter implements BrowserDOMAdapter over loopback-only Chrome
 // DevTools Protocol (CDP) or WebDriver BiDi for managed/headless Chromium.
 type CDPBrowserAdapter struct {
@@ -281,6 +314,8 @@ type CDPBrowserAdapter struct {
 	cmd       *exec.Cmd
 	userData  string
 	bidiCtx   string
+	// broken is set once a call failed mid-frame; guarded by callMu.
+	broken bool
 }
 
 // NewCDPBrowserAdapter connects to an existing loopback CDP WebSocket endpoint
@@ -316,7 +351,9 @@ func NewCDPBrowserAdapter(ctx context.Context, wsURL string) (*CDPBrowserAdapter
 }
 
 // NewBiDiBrowserAdapter connects to a loopback WebDriver BiDi WebSocket endpoint
-// and maps DOM piercing, frame enumeration, and readback onto BrowserDOMAdapter.
+// and maps DOM piercing and readback onto BrowserDOMAdapter. The endpoint must
+// belong to a session that already exists, as the webSocketUrl of a WebDriver
+// session does; Jarvis itself launches Chromium only over CDP.
 func NewBiDiBrowserAdapter(ctx context.Context, wsURL, browsingContext string) (*CDPBrowserAdapter, error) {
 	if err := ValidateLoopbackEndpoint(wsURL); err != nil {
 		return nil, err
@@ -325,11 +362,18 @@ func NewBiDiBrowserAdapter(ctx context.Context, wsURL, browsingContext string) (
 	if err != nil {
 		return nil, err
 	}
-	return &CDPBrowserAdapter{
+	a := &CDPBrowserAdapter{
 		transport: TransportBiDi,
 		ws:        ws,
 		bidiCtx:   browsingContext,
-	}, nil
+	}
+	if _, err := a.cdpCall(ctx, "script.addPreloadScript", map[string]any{
+		"functionDeclaration": "() => { " + shadowHookScript + " }",
+	}); err != nil {
+		_ = ws.close()
+		return nil, err
+	}
+	return a, nil
 }
 
 // LaunchHeadlessChromiumCDP starts a managed headless Chromium process with
@@ -342,6 +386,7 @@ func LaunchHeadlessChromiumCDP(ctx context.Context, chromeBinary string) (*CDPBr
 			"/usr/bin/google-chrome-stable",
 			"/usr/bin/chromium",
 			"/usr/bin/chromium-browser",
+			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 		} {
 			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
 				chromeBinary = candidate
@@ -356,10 +401,12 @@ func LaunchHeadlessChromiumCDP(ctx context.Context, chromeBinary string) (*CDPBr
 	if err != nil {
 		return nil, err
 	}
+	// Chromium's own sandbox stays on. It refuses to run as root without
+	// --no-sandbox, and that refusal is the answer: this browser loads pages
+	// Jarvis does not control.
 	cmd := exec.Command(
 		chromeBinary,
 		"--headless=new",
-		"--no-sandbox",
 		"--disable-gpu",
 		"--disable-extensions",
 		"--disable-default-apps",
@@ -370,83 +417,84 @@ func LaunchHeadlessChromiumCDP(ctx context.Context, chromeBinary string) (*CDPBr
 		"--user-data-dir="+userData,
 		"about:blank",
 	)
+	cmd.Env = childenv.Inherit()
+	a := &CDPBrowserAdapter{transport: TransportCDP, cmd: cmd, userData: userData}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		_ = os.RemoveAll(userData)
-		return nil, err
+		return nil, errors.Join(err, os.RemoveAll(userData))
 	}
 	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(userData)
+		return nil, errors.Join(err, os.RemoveAll(userData))
+	}
+	if err := a.connectLaunched(ctx, stderr); err != nil {
+		_ = a.Close()
 		return nil, err
 	}
+	return a, nil
+}
 
-	wsCh := make(chan string, 1)
+// connectLaunched waits for the launched browser to name its endpoint and
+// attaches to its first page.
+func (a *CDPBrowserAdapter) connectLaunched(ctx context.Context, stderr io.Reader) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	endpoint := make(chan string, 1)
 	go func() {
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			line := sc.Text()
-			if idx := strings.Index(line, "DevTools listening on "); idx >= 0 {
-				wsURL := strings.TrimSpace(line[idx+len("DevTools listening on "):])
-				select {
-				case wsCh <- wsURL:
-				default:
-				}
+		defer close(endpoint)
+		// Drained to the end, so a talkative browser never blocks on the pipe.
+		br, found := bufio.NewReader(stderr), false
+		for {
+			line, err := br.ReadString('\n')
+			if _, wsURL, ok := strings.Cut(line, "DevTools listening on "); ok && !found {
+				found = true
+				endpoint <- strings.TrimSpace(wsURL)
+			}
+			if err != nil {
+				return
 			}
 		}
 	}()
-
 	var browserWS string
 	select {
-	case browserWS = <-wsCh:
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, errors.New("timed out waiting for headless Chromium DevTools endpoint")
+	case wsURL, ok := <-endpoint:
+		if !ok {
+			return errors.New("headless Chromium exited before opening its DevTools endpoint (it refuses to run as root)")
+		}
+		browserWS = wsURL
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, ctx.Err()
+		return fmt.Errorf("waiting for the headless Chromium DevTools endpoint: %w", ctx.Err())
 	}
-
 	if err := ValidateLoopbackEndpoint(browserWS); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, err
+		return err
 	}
 	u, err := url.Parse(browserWS)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, err
+		return err
 	}
 	pageWS, err := discoverPageWS(ctx, "http://"+u.Host+"/json")
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, err
+		return err
 	}
-	adapter, err := NewCDPBrowserAdapter(ctx, pageWS)
+	attached, err := NewCDPBrowserAdapter(ctx, pageWS)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(userData)
-		return nil, err
+		return err
 	}
-	adapter.cmd = cmd
-	adapter.userData = userData
-	return adapter, nil
+	a.ws = attached.ws
+	a.nextID.Store(attached.nextID.Load())
+	return nil
 }
 
 func discoverPageWS(ctx context.Context, listURL string) (string, error) {
 	if err := ValidateLoopbackEndpoint(listURL); err != nil {
 		return "", err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	transport := &http.Transport{Proxy: nil, DialContext: dialLoopback}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	for range 20 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
 		if err != nil {
@@ -458,7 +506,7 @@ func discoverPageWS(ctx context.Context, listURL string) (string, error) {
 				Type                 string `json:"type"`
 				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 			}
-			decErr := json.NewDecoder(resp.Body).Decode(&targets)
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&targets)
 			_ = resp.Body.Close()
 			if decErr == nil {
 				for _, t := range targets {
@@ -468,7 +516,11 @@ func discoverPageWS(ctx context.Context, listURL string) (string, error) {
 				}
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return "", errors.New("no page target found on headless Chromium")
 }
@@ -490,35 +542,51 @@ func (a *CDPBrowserAdapter) cdpCall(ctx context.Context, method string, params m
 	if err != nil {
 		return nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = a.ws.conn.SetDeadline(deadline)
-		defer func() { _ = a.ws.conn.SetDeadline(time.Time{}) }()
-	}
-	if err := a.ws.writeFrame(0x1, raw); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if a.broken {
+		return nil, fmt.Errorf("%s connection is closed after an earlier failure", a.transport)
+	}
+	// Cancellation interrupts the socket. The stream may then be cut inside a
+	// frame, so the connection is not used again.
+	stop := context.AfterFunc(ctx, func() { _ = a.ws.conn.SetDeadline(time.Unix(1, 0)) })
+	fail := func(err error) (json.RawMessage, error) {
+		stop()
+		a.broken = true
+		_ = a.ws.conn.Close()
+		return nil, errors.Join(ctx.Err(), err)
+	}
+	defer func() {
+		if !stop() && !a.broken {
+			a.broken = true
+			_ = a.ws.conn.Close()
+		}
+	}()
+	if err := a.ws.writeFrame(0x1, raw); err != nil {
+		return fail(err)
 	}
 	for {
 		frame, err := a.ws.readText()
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		var env struct {
 			ID     int64           `json:"id"`
 			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+			// CDP sends an object; BiDi sends a code string beside a message.
+			Error   json.RawMessage `json:"error"`
+			Message string          `json:"message"`
 		}
 		if err := json.Unmarshal(frame, &env); err != nil {
-			continue
+			return fail(fmt.Errorf("unreadable %s message: %w", a.transport, err))
 		}
 		if env.ID != id {
 			// Skip asynchronous CDP/BiDi events.
 			continue
 		}
-		if env.Error != nil {
-			return nil, fmt.Errorf("%s error %d: %s", a.transport, env.Error.Code, env.Error.Message)
+		if len(env.Error) > 0 && string(env.Error) != "null" {
+			return nil, fmt.Errorf("%s %s failed: %s %s", a.transport, method, env.Error, env.Message)
 		}
 		return env.Result, nil
 	}
@@ -527,7 +595,7 @@ func (a *CDPBrowserAdapter) cdpCall(ctx context.Context, method string, params m
 func (a *CDPBrowserAdapter) evalJSON(ctx context.Context, expr string) (json.RawMessage, error) {
 	if a.transport == TransportBiDi {
 		res, err := a.cdpCall(ctx, "script.evaluate", map[string]any{
-			"expression":      expr,
+			"expression":      "JSON.stringify(" + expr + ")",
 			"target":          map[string]any{"context": a.bidiCtx},
 			"awaitPromise":    true,
 			"resultOwnership": "none",
@@ -536,12 +604,17 @@ func (a *CDPBrowserAdapter) evalJSON(ctx context.Context, expr string) (json.Raw
 			return nil, err
 		}
 		var bidiResp struct {
+			Type   string `json:"type"`
 			Result struct {
+				Type  string `json:"type"`
 				Value string `json:"value"`
 			} `json:"result"`
 		}
 		if err := json.Unmarshal(res, &bidiResp); err != nil {
 			return nil, err
+		}
+		if bidiResp.Type != "success" || bidiResp.Result.Type != "string" {
+			return nil, errors.New("bidi evaluation did not return a value")
 		}
 		return json.RawMessage(bidiResp.Result.Value), nil
 	}
@@ -581,34 +654,46 @@ func (a *CDPBrowserAdapter) Navigate(ctx context.Context, targetURL string) erro
 		})
 		return err
 	}
-	if _, err := a.cdpCall(ctx, "Page.navigate", map[string]any{"url": targetURL}); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	res, err := a.cdpCall(ctx, "Page.navigate", map[string]any{"url": targetURL})
+	if err != nil {
 		return err
 	}
-	for range 50 {
-		raw, err := a.evalJSON(ctx, `({ ready: document.readyState, href: location.href })`)
+	// The reply arrives once the new document is committed, or with the reason
+	// it was not. A redirect may have changed the URL; the bridge checks that.
+	var committed struct {
+		ErrorText string `json:"errorText"`
+	}
+	if err := json.Unmarshal(res, &committed); err != nil {
+		return err
+	}
+	if committed.ErrorText != "" {
+		return fmt.Errorf("page did not load: %s", committed.ErrorText)
+	}
+	for {
+		raw, err := a.evalJSON(ctx, `document.readyState`)
 		if err == nil {
-			var state struct {
-				Ready string `json:"ready"`
-				Href  string `json:"href"`
-			}
-			if json.Unmarshal(raw, &state) == nil &&
-				(state.Ready == "interactive" || state.Ready == "complete") &&
-				state.Href == targetURL {
+			var ready string
+			if json.Unmarshal(raw, &ready) == nil && (ready == "interactive" || ready == "complete") {
 				return nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("page did not finish loading: %w", ctx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return nil
 }
 
 // CaptureScreenshot returns PNG bytes of the current page for qualification evidence.
 func (a *CDPBrowserAdapter) CaptureScreenshot(ctx context.Context) ([]byte, error) {
-	res, err := a.cdpCall(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
+	method, params := "Page.captureScreenshot", map[string]any{"format": "png"}
+	if a.transport == TransportBiDi {
+		method, params = "browsingContext.captureScreenshot", map[string]any{"context": a.bidiCtx}
+	}
+	res, err := a.cdpCall(ctx, method, params)
 	if err != nil {
 		return nil, err
 	}
@@ -621,16 +706,53 @@ func (a *CDPBrowserAdapter) CaptureScreenshot(ctx context.Context) ([]byte, erro
 	return base64.StdEncoding.DecodeString(out.Data)
 }
 
+// CurrentURL asks the browser, not the page, which document the top frame holds.
 func (a *CDPBrowserAdapter) CurrentURL(ctx context.Context) (string, error) {
-	raw, err := a.evalJSON(ctx, `location.href`)
+	if a.transport == TransportBiDi {
+		res, err := a.cdpCall(ctx, "browsingContext.getTree", map[string]any{"root": a.bidiCtx, "maxDepth": 0})
+		if err != nil {
+			return "", err
+		}
+		var tree struct {
+			Contexts []struct {
+				URL string `json:"url"`
+			} `json:"contexts"`
+		}
+		if err := json.Unmarshal(res, &tree); err != nil {
+			return "", err
+		}
+		if len(tree.Contexts) != 1 || tree.Contexts[0].URL == "" {
+			return "", errors.New("bidi browsing context has no URL")
+		}
+		return tree.Contexts[0].URL, nil
+	}
+	res, err := a.cdpCall(ctx, "Page.getFrameTree", nil)
 	if err != nil {
 		return "", err
 	}
-	var href string
-	if err := json.Unmarshal(raw, &href); err != nil {
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				URL string `json:"url"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if err := json.Unmarshal(res, &tree); err != nil {
 		return "", err
 	}
-	return href, nil
+	if tree.FrameTree.Frame.URL == "" {
+		return "", errors.New("cdp page has no URL")
+	}
+	return tree.FrameTree.Frame.URL, nil
+}
+
+// checkFrame refuses a selector for a frame this adapter cannot reach. Without
+// it the selector would silently be looked up in the top frame instead.
+func checkFrame(sel DOMSelector, expectedOrigin string) error {
+	if (sel.FrameID != nil && *sel.FrameID != 0) || (sel.FrameOrigin != "" && sel.FrameOrigin != expectedOrigin) {
+		return ErrUnsupportedFrame
+	}
+	return nil
 }
 
 func (a *CDPBrowserAdapter) CurrentOrigin(ctx context.Context) (string, error) {
@@ -642,6 +764,9 @@ func (a *CDPBrowserAdapter) CurrentOrigin(ctx context.Context) (string, error) {
 }
 
 func (a *CDPBrowserAdapter) QueryDOM(ctx context.Context, req DOMQueryRequest) (DOMQueryResult, error) {
+	if err := checkFrame(req.Selector, req.ExpectedOrigin); err != nil {
+		return DOMQueryResult{}, err
+	}
 	req.Budget = req.Budget.Clamped()
 	payload, err := json.Marshal(req)
 	if err != nil {
@@ -662,20 +787,7 @@ func (a *CDPBrowserAdapter) QueryDOM(ctx context.Context, req DOMQueryRequest) (
   let truncated = false;
   const found = [];
 
-  const elName = (el) => el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("placeholder") || el.getAttribute("id") || (el.textContent || "").trim().slice(0, 80);
-  const matchesFilters = (el, sel) => {
-    if (sel.role) {
-      const r = el.getAttribute("role") || el.localName;
-      if (r !== sel.role) return false;
-    }
-    if (sel.identifier) {
-      const id = el.getAttribute("id") || el.getAttribute("data-automation-id") || "";
-      if (id !== sel.identifier) return false;
-    }
-    if (sel.name && elName(el) !== sel.name) return false;
-    return true;
-  };
-
+%s
   const sel = req.selector || {};
   const css = sel.css_selector || "*";
   if (Array.isArray(sel.shadow_path) && sel.shadow_path.length > 0) {
@@ -740,7 +852,7 @@ func (a *CDPBrowserAdapter) QueryDOM(ctx context.Context, req DOMQueryRequest) (
     return node;
   });
   return { origin, url, nodes, scanned_nodes: scanned, truncated };
-})(%s)`, string(payload))
+})(%s)`, selectorFilterScript, string(payload))
 
 	raw, err := a.evalJSON(ctx, expr)
 	if err != nil {
@@ -754,6 +866,9 @@ func (a *CDPBrowserAdapter) QueryDOM(ctx context.Context, req DOMQueryRequest) (
 }
 
 func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (DOMWriteResult, error) {
+	if err := checkFrame(req.Selector, req.ExpectedOrigin); err != nil {
+		return DOMWriteResult{}, err
+	}
 	req.Budget = req.Budget.Clamped()
 	payload, err := json.Marshal(req)
 	if err != nil {
@@ -768,10 +883,25 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
   const shadowOf = globalThis.__jarvisShadowRootOf || ((el) => el && el.shadowRoot || null);
   const maxDepth = Math.min(4, Math.max(1, req.budget.max_depth || 4));
   const maxNodes = Math.min(15000, Math.max(1, req.budget.max_nodes || 15000));
+  const maxMs = Math.min(200, Math.max(1, req.budget.max_ms || 200));
+  const t0 = performance.now();
+%s
   const sel = req.selector || {};
   const css = sel.css_selector || "*";
   const found = [];
   let scanned = 0;
+  // An incomplete scan cannot show that the one match found is the only one.
+  let truncated = false;
+  const spend = () => {
+    if (++scanned > maxNodes || performance.now() - t0 > maxMs) truncated = true;
+    return !truncated;
+  };
+  const collect = (root) => {
+    for (const el of root.querySelectorAll(css)) {
+      if (!spend()) return;
+      if (matchesFilters(el, sel)) found.push(el);
+    }
+  };
 
   if (Array.isArray(sel.shadow_path) && sel.shadow_path.length > 0) {
     let roots = [document];
@@ -779,24 +909,23 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
       const next = [];
       for (const r of roots) {
         for (const host of r.querySelectorAll(hostSel)) {
+          if (!spend()) break;
           const sr = shadowOf(host);
           if (sr) next.push(sr);
         }
       }
       roots = next;
     }
-    for (const r of roots) {
-      for (const el of r.querySelectorAll(css)) found.push(el);
-    }
+    for (const r of roots) collect(r);
   } else {
     const seen = new Set();
     const visit = (root, depth) => {
-      if (seen.has(root) || depth > maxDepth || scanned > maxNodes) return;
+      if (seen.has(root) || depth > maxDepth || truncated) return;
       seen.add(root);
-      for (const el of root.querySelectorAll(css)) found.push(el);
+      collect(root);
       if (depth >= maxDepth) return;
       for (const el of root.querySelectorAll("*")) {
-        if (++scanned > maxNodes) return;
+        if (!spend()) return;
         const sr = shadowOf(el);
         if (sr) visit(sr, depth + 1);
       }
@@ -804,7 +933,7 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
     visit(document, 0);
   }
 
-  if (found.length !== 1) {
+  if (truncated || found.length !== 1) {
     return { origin, url, written: false, readback_held: false, halt_reason: "fill_error" };
   }
   const el = found[0];
@@ -813,7 +942,7 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
   if (!editable) {
     return { origin, url, written: false, readback_held: false, halt_reason: "fill_error" };
   }
-  const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : tag === "select" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
   const desc = Object.getOwnPropertyDescriptor(proto, "value");
   if (desc && typeof desc.set === "function" && !el.isContentEditable) {
     desc.set.call(el, req.value);
@@ -840,7 +969,7 @@ func (a *CDPBrowserAdapter) WriteDOM(ctx context.Context, req DOMWriteRequest) (
   };
   if (!held) out.halt_reason = "fill_error";
   return out;
-})(%s)`, string(payload))
+})(%s)`, selectorFilterScript, string(payload))
 
 	raw, err := a.evalJSON(ctx, expr)
 	if err != nil {
@@ -907,12 +1036,12 @@ func (a *CDPBrowserAdapter) EvaluateFlowState(ctx context.Context, expectedOrigi
   const seen = new Set();
   let scanned = 0;
   const visit = (root, depth) => {
-    if (seen.has(root) || depth > 4 || scanned > 15000) return;
+    if (seen.has(root) || depth > 4) return;
     seen.add(root);
     roots.push(root);
     if (depth >= 4) return;
     for (const el of root.querySelectorAll("*")) {
-      if (++scanned > 15000) return;
+      if (++scanned > 15000) throw new Error("flow scan exceeded its node budget");
       const sr = shadowOf(el);
       if (sr) visit(sr, depth + 1);
     }
@@ -1010,7 +1139,15 @@ func (a *CDPBrowserAdapter) Close() error {
 		_ = a.cmd.Wait()
 	}
 	if a.userData != "" {
-		_ = os.RemoveAll(a.userData)
+		// Chromium's helper processes may still be writing for a moment.
+		var rmErr error
+		for range 20 {
+			if rmErr = os.RemoveAll(a.userData); rmErr == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		err = errors.Join(err, rmErr)
 	}
 	return err
 }

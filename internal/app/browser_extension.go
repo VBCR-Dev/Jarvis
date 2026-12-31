@@ -31,6 +31,8 @@ type NativeMessagingPipe struct {
 	r  io.Reader
 	w  io.Writer
 	c  io.Closer
+	// broken is set once a request failed; guarded by mu.
+	broken bool
 }
 
 // NewNativeMessagingPipe wraps a native-messaging stdio stream pair.
@@ -75,6 +77,23 @@ func (p *NativeMessagingPipe) Send(ctx context.Context, payload []byte) ([]byte,
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.broken {
+		return nil, errors.New("native messaging pipe is closed after an earlier failure")
+	}
+	// Replies carry no identity, so a reply that arrives after its request was
+	// abandoned would answer the next one. Closing is the only safe way to stop.
+	stop := context.AfterFunc(ctx, func() { _ = p.Close() })
+	defer stop()
+	reply, err := p.exchange(payload)
+	if err != nil {
+		p.broken = true
+		_ = p.Close()
+		return nil, errors.Join(ctx.Err(), err)
+	}
+	return reply, nil
+}
+
+func (p *NativeMessagingPipe) exchange(payload []byte) ([]byte, error) {
 	if err := WriteNativeMessage(p.w, payload); err != nil {
 		return nil, err
 	}
@@ -90,6 +109,11 @@ func (p *NativeMessagingPipe) Close() error {
 
 // ExtensionBrowserAdapter bridges Jarvis's BrowserDOMAdapter contract to Vani's
 // Chrome/Safari extension runtime over native messaging.
+//
+// It is the client half only. No Vani release Jarvis pins ships the
+// dev.vbcr.jarvis_bridge host, and Jarvis registers none, so nothing constructs
+// this outside tests and an interactive session is refused with
+// ErrExtensionTransportUnavailable.
 type ExtensionBrowserAdapter struct {
 	messenger ExtensionMessenger
 	hostID    string

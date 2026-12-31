@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -401,7 +404,7 @@ func TestSharedBrowserConformanceExtensionAndCDP(t *testing.T) {
 		Application:       "jarvis-browser-conformance",
 		AllowedOrigins:    []string{primaryOrigin},
 		AllowedURLPaths:   []string{"/apply"},
-		AllowedTransports: []string{string(TransportExtension), string(TransportCDP)},
+		AllowedTransports: []string{string(TransportExtension), string(TransportCDP), string(TransportBiDi)},
 		SubmitGates: &SubmitGatePolicy{
 			RequireReadback:    true,
 			HaltOnFinalSubmit:  true,
@@ -502,6 +505,17 @@ func TestSharedBrowserConformanceExtensionAndCDP(t *testing.T) {
 		})
 	})
 
+	t.Run("bidi_chromedriver", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		adapter := chromedriverBiDi(ctx, t)
+		defer adapter.Close()
+		if err := adapter.Navigate(ctx, primaryURL); err != nil {
+			t.Fatal(err)
+		}
+		runConformance(t, adapter, func() error { return adapter.Navigate(ctx, otherURL) })
+	})
+
 	t.Run("cdp_headless_chromium_zero_extensions", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -529,4 +543,307 @@ func TestSharedBrowserConformanceExtensionAndCDP(t *testing.T) {
 			return adapter.Navigate(ctx, otherURL)
 		})
 	})
+}
+
+// chromedriverBiDi starts a real WebDriver BiDi session and returns an adapter
+// for its first tab, or skips when chromedriver is not installed.
+func chromedriverBiDi(ctx context.Context, t *testing.T) *CDPBrowserAdapter {
+	t.Helper()
+	driver, err := exec.LookPath("chromedriver")
+	if err != nil {
+		t.Skip("chromedriver not available in environment")
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	_ = l.Close()
+	cmd := exec.Command(driver, fmt.Sprintf("--port=%d", port))
+	if err = cmd.Start(); err != nil {
+		t.Skipf("chromedriver did not start: %v", err)
+	}
+	t.Cleanup(func() {
+		// chromedriver may be a wrapper script, whose child a kill would leave.
+		local := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+		if resp, err := local.Get(fmt.Sprintf("http://127.0.0.1:%d/shutdown", port)); err == nil {
+			_ = resp.Body.Close()
+		} else {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	})
+	base := fmt.Sprintf("http://127.0.0.1:%d/session", port)
+	args := []string{"--headless=new", "--disable-gpu"}
+	if os.Geteuid() == 0 {
+		// Test only: these pages are the test's own, and Chromium's sandbox
+		// cannot run as root.
+		args = append(args, "--no-sandbox")
+	}
+	body, err := json.Marshal(map[string]any{"capabilities": map[string]any{"alwaysMatch": map[string]any{"webSocketUrl": true, "goog:chromeOptions": map[string]any{"args": args}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct {
+		Value struct {
+			SessionID    string `json:"sessionId"`
+			Message      string `json:"message"`
+			Capabilities struct {
+				WebSocketURL string `json:"webSocketUrl"`
+			} `json:"capabilities"`
+		} `json:"value"`
+	}
+	client := &http.Client{Transport: &http.Transport{}}
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			err = json.NewDecoder(resp.Body).Decode(&session)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if session.Value.Capabilities.WebSocketURL == "" {
+		t.Skipf("chromedriver opened no BiDi session: %.200s", session.Value.Message)
+	}
+	t.Cleanup(func() {
+		if req, err := http.NewRequest(http.MethodDelete, base+"/"+session.Value.SessionID, nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	})
+	probe := &CDPBrowserAdapter{transport: TransportBiDi}
+	if probe.ws, err = dialLoopbackWS(ctx, session.Value.Capabilities.WebSocketURL); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := probe.cdpCall(ctx, "browsingContext.getTree", map[string]any{})
+	_ = probe.ws.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree struct {
+		Contexts []struct {
+			Context string `json:"context"`
+		} `json:"contexts"`
+	}
+	if err = json.Unmarshal(raw, &tree); err != nil || len(tree.Contexts) == 0 {
+		t.Fatalf("no browsing context: %s (%v)", raw, err)
+	}
+	adapter, err := NewBiDiBrowserAdapter(ctx, session.Value.Capabilities.WebSocketURL, tree.Contexts[0].Context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return adapter
+}
+
+// scriptedAdapter returns fixed answers, so the bridge's own checks are what is
+// under test.
+type scriptedAdapter struct {
+	url   string
+	query DOMQueryResult
+	write DOMWriteResult
+	flow  FlowStateSnapshot
+}
+
+func (s *scriptedAdapter) Transport() BrowserTransportKind            { return TransportCDP }
+func (s *scriptedAdapter) CurrentURL(context.Context) (string, error) { return s.url, nil }
+func (s *scriptedAdapter) CurrentOrigin(context.Context) (string, error) {
+	return CanonicalOrigin(s.url)
+}
+func (s *scriptedAdapter) QueryDOM(context.Context, DOMQueryRequest) (DOMQueryResult, error) {
+	return s.query, nil
+}
+func (s *scriptedAdapter) WriteDOM(context.Context, DOMWriteRequest) (DOMWriteResult, error) {
+	return s.write, nil
+}
+func (s *scriptedAdapter) VerifyReadback(context.Context, string) (ReadbackResult, error) {
+	return ReadbackResult{}, nil
+}
+func (s *scriptedAdapter) EvaluateFlowState(context.Context, string) (FlowStateSnapshot, error) {
+	return s.flow, nil
+}
+func (s *scriptedAdapter) Close() error { return nil }
+
+func bridgePolicy(origin string) PolicyDocument {
+	return PolicyDocument{
+		SchemaVersion:      1,
+		Application:        "portal-web",
+		AllowedOrigins:     []string{origin},
+		AllowedURLPaths:    []string{"/apply"},
+		AllowedTransports:  []string{"cdp"},
+		EditableFields:     []PolicySelector{{CSSSelector: "input", Name: "member_id"}, {CSSSelector: "input", Name: "missing"}, {CSSSelector: "#pick"}},
+		ReadOnlyTargets:    []PolicySelector{{CSSSelector: "h1"}},
+		PermittedStepKinds: []string{"set_value"},
+		PermittedEffects:   []string{"read"},
+	}
+}
+
+func TestBrowserBridgeRefusesResultsItCannotTrust(t *testing.T) {
+	const origin, page = "https://portal.example.com", "https://portal.example.com/apply"
+	field := DOMSelector{CSSSelector: "input", Name: "member_id"}
+	ctx := context.Background()
+	fake := &scriptedAdapter{url: page}
+	bridge, err := NewPolicyGatedBrowserBridge(bridgePolicy(origin), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.query = DOMQueryResult{Origin: "https://evil.example.net", URL: "https://evil.example.net/apply", Nodes: []DOMNode{{ID: "x"}}}
+	if res, err := bridge.QueryDOM(ctx, DOMQueryRequest{ExpectedOrigin: origin, Selector: field}); !errors.Is(err, ErrFlowHaltedByPolicy) || len(res.Nodes) != 0 {
+		t.Fatalf("query answered from another origin = %+v, %v", res, err)
+	}
+	fake.write = DOMWriteResult{Origin: origin, URL: page, HaltReason: HaltFillError}
+	if _, err := bridge.WriteDOM(ctx, DOMWriteRequest{ExpectedOrigin: origin, Selector: field}); !errors.Is(err, ErrFlowHaltedByPolicy) {
+		t.Fatalf("write that wrote nothing = %v", err)
+	}
+	fake.flow = FlowStateSnapshot{Origin: origin, URL: page, HaltReason: HaltValidationError, Frames: []FrameStepEvaluation{{HasFinalSubmit: true}}}
+	if snap, err := bridge.EvaluateFlowState(ctx, origin); !errors.Is(err, ErrFlowHaltedByPolicy) || snap.HaltReason != HaltFinalSubmit {
+		t.Fatalf("submit gate behind a validation error = %+v, %v", snap, err)
+	}
+	fake.flow = FlowStateSnapshot{Origin: origin, URL: page}
+	if _, err := bridge.EvaluateFlowState(ctx, origin); !errors.Is(err, ErrFlowHaltedByPolicy) {
+		t.Fatalf("flow with no evaluated frame = %v", err)
+	}
+
+	policy := bridgePolicy(origin)
+	for _, bad := range []string{origin + "/apply/../admin", origin + "/apply/%2e%2e/admin", origin + "/apply/%2E%2E%2Fadmin"} {
+		if policy.AllowsURL(bad) {
+			t.Fatalf("AllowsURL admitted %q", bad)
+		}
+	}
+	if !policy.AllowsURL(origin + "/apply?q=" + strings.Repeat("a", 4000)) {
+		t.Fatal("AllowsURL refused a long query on an allowed path")
+	}
+}
+
+func TestNativeMessagingPipeStopsOnCancellation(t *testing.T) {
+	hostRead, w := io.Pipe()
+	r, hostWrite := io.Pipe()
+	defer hostWrite.Close()
+	go func() { _, _ = io.Copy(io.Discard, hostRead) }()
+	pipe := NewNativeMessagingPipe(r, w, r)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := pipe.Send(ctx, []byte(`{}`)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send to a silent host = %v", err)
+	}
+	if _, err := pipe.Send(context.Background(), []byte(`{}`)); err == nil {
+		t.Fatal("pipe was reused after an abandoned request")
+	}
+	_ = w.Close()
+}
+
+func TestBrowserCheckAndLiveWrites(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apply/away" {
+			http.Redirect(w, r, "/admin", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, `<!doctype html><h1>private heading</h1><input name="member_id" value="secret-value"><input name="other"><select id="pick"><option>a</option><option>b</option></select><button>Submit</button>`)
+	}))
+	defer srv.Close()
+	origin, err := CanonicalOrigin(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err = os.MkdirAll(filepath.Join(root, "policies"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy := bridgePolicy(origin)
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, "policies", "portal-web.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a, err := New(ctx, Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	// Refused before any browser starts: the binary named here does not exist.
+	for _, url := range []string{"http://127.0.0.1:1/apply", origin + "/admin"} {
+		if _, err := a.BrowserCheck(ctx, "portal-web", url, "/nonexistent"); !errors.Is(err, ErrOriginDisallowedByPolicy) && !errors.Is(err, ErrURLPathDisallowedByPolicy) {
+			t.Fatalf("BrowserCheck(%s) = %v", url, err)
+		}
+	}
+
+	adapter, err := LaunchHeadlessChromiumCDP(ctx, "")
+	if err != nil {
+		t.Skipf("headless Chromium not available: %v", err)
+	}
+	defer adapter.Close()
+
+	report, err := a.BrowserCheck(ctx, "portal-web", origin+"/apply?token=t0k", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []int{}
+	for _, target := range report.Targets {
+		got = append(got, target.Matches)
+	}
+	if fmt.Sprint(got) != "[1 0 1 1]" || report.OK || report.HaltReason != HaltFinalSubmit || report.Path != "/apply" {
+		t.Fatalf("report = %+v", report)
+	}
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"secret-value", "private heading", "t0k"} {
+		if strings.Contains(string(encoded), leak) {
+			t.Fatalf("report carries page text %q: %s", leak, encoded)
+		}
+	}
+	if _, err = a.BrowserCheck(ctx, "portal-web", origin+"/apply/away", ""); !errors.Is(err, ErrURLPathDisallowedByPolicy) {
+		t.Fatalf("redirect out of the allowed path = %v", err)
+	}
+
+	bridge, err := NewPolicyGatedBrowserBridge(policy, adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = adapter.Navigate(ctx, "http://127.0.0.1:1/"); err == nil {
+		t.Fatal("Navigate succeeded for a page that did not load")
+	}
+	if err = adapter.Navigate(ctx, origin+"/apply"); err != nil {
+		t.Fatal(err)
+	}
+	// The name filter picks one of two inputs; a select takes its own setter.
+	for _, w := range []DOMWriteRequest{
+		{ExpectedOrigin: origin, Selector: DOMSelector{CSSSelector: "input", Name: "member_id"}, Value: "M-1"},
+		{ExpectedOrigin: origin, Selector: DOMSelector{CSSSelector: "#pick"}, Value: "b"},
+	} {
+		if res, err := bridge.WriteDOM(ctx, w); err != nil || !res.ReadbackHeld {
+			t.Fatalf("write %+v = %+v, %v", w.Selector, res, err)
+		}
+	}
+	if _, err = adapter.WriteDOM(ctx, DOMWriteRequest{ExpectedOrigin: origin, Selector: DOMSelector{CSSSelector: "#pick", FrameOrigin: "https://frame.example"}}); !errors.Is(err, ErrUnsupportedFrame) {
+		t.Fatalf("write aimed at another frame = %v", err)
+	}
+	stopped, stop := context.WithCancel(ctx)
+	timer := time.AfterFunc(50*time.Millisecond, stop)
+	defer timer.Stop()
+	if _, err = adapter.evalJSON(stopped, `new Promise(() => {})`); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled call = %v", err)
+	}
+	if _, err = adapter.CurrentURL(ctx); err == nil {
+		t.Fatal("connection was reused after an interrupted call")
+	}
 }

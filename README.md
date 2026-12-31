@@ -73,6 +73,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis replay --events --capability examples/balance.json --tenant north
 ./build/jarvis discover --events --provider fixture --tenant north --task '...'
 ./build/jarvis verify --contract CONTRACT --bundle BUNDLE ...
+./build/jarvis browser-check --application ID --url URL # check a policy's DOM selectors against a page, read-only
 ./build/jarvis logs --tail 50                        # the durable log of `jarvis serve` (docs/logs.md)
 ```
 
@@ -81,6 +82,18 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 - **Approvals:** by default an agent is refused approval, takeover, credential and sensitive-input operations, and the interactive CLI accepts `approve` only from a terminal. `replay --events` and `discover --events` stream NDJSON and cancel at the first human gate (exit 4).
 - **Memory** is a local SQLite store at `.local/memory/jarvis-memory.sqlite`, owner-only and separate from the evidence. Finished runs add redacted control names, selector hits, recoveries and run summaries, never screenshots or watched values. Discovery and assisted recovery receive a short, fenced excerpt as untrusted reference; it grants nothing. Writing a quirk, purging and exporting are human-only. Recording is best effort: a failure to record never changes a run.
 - **Yolo mode** (`--yolo` or `JARVIS_AGENT_MODE=yolo`) lets an agent operate Jarvis end to end: it answers gates with NDJSON controls on `--events` stdin, acts, takes over, promotes, and stores inputs. Each agent-operated run is marked (an `operator.json` sidecar, journal actor `agent`, `"operator":"agent"` in the run view), never counts as a human approval, and is refused by `cmd/qualify`.
+
+### Desktop applications beyond the bank
+
+A desktop target is a `profiles/<tenant>.json` that names a reviewed `policies/<id>.json`. The profile may only narrow its policy: window matching is an exact `window_title` or a `window_matcher` (`title`, `title_prefix`, `process_name`), and every program is checked against the policy's targets, step kinds and effects. Jarvis launches only the synthetic bank; any other application is attached with `--pid`. Fault and variant switches exist only for the bank. No profile for another application ships.
+
+A policy may declare a `sandbox`. The pinned native broker does not support sandbox manifests, so Jarvis refuses to attach under such a policy rather than run without the sandbox. No script action is reachable from a workflow.
+
+### Browser pages
+
+`jarvis browser-check --application ID --url URL` opens one page in a fresh headless Chromium and reports how many elements each DOM selector of `policies/ID.json` matches, and which gate (final submit, MFA or CAPTCHA) the page would stop at. It types and clicks nothing, and prints no text or value from the page. The policy must list the page in `allowed_origins`, its path in `allowed_url_paths` when that is set, and `cdp` in `allowed_transports`; origin and path are checked again on each answer. Only the top frame is read. Chromium keeps its own sandbox on and therefore refuses to run as root.
+
+Workflows do not drive browser pages. The code also has a client for an extension bridge and for WebDriver BiDi, but no released extension host exists and nothing in Jarvis starts either, so an interactive browser session is refused.
 
 ## Consumers
 

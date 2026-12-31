@@ -240,6 +240,35 @@ func runCompile(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdou
 	}{p.Digest(), p.Capability()})
 }
 
+func runBrowserCheck(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+	opts := rawOpts.(*browserCheckFlags)
+	if opts.application == "" || opts.url == "" {
+		return &exitError{code: exitUsage, err: errors.New("--application and --url are required")}
+	}
+	absRoot, _, err := resolveRoot(opts.root)
+	if err != nil {
+		return err
+	}
+	a, err := app.New(ctx, app.Config{Root: absRoot})
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	report, err := a.BrowserCheck(ctx, opts.application, opts.url, opts.chrome)
+	if err != nil {
+		return err
+	}
+	if err = writeJSON(stdout, report); err != nil {
+		return err
+	}
+	if !report.OK {
+		return errors.New("a reviewed selector did not resolve to exactly one element")
+	}
+	return nil
+}
+
 func runDrift(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout, _ io.Writer) error {
 	opts := rawOpts.(*driftFlags)
 	if err := validatePID(opts.pid); err != nil {
