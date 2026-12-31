@@ -706,6 +706,7 @@ mod tests {
             complete: true,
             truncated_reason: String::new(),
             window: Window {
+                surface_id: String::new(),
                 pid: 1,
                 window_id: 2,
                 title: "Bank".into(),

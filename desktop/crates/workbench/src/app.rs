@@ -3967,7 +3967,7 @@ impl Workbench {
                     });
                     let observation = run.observation.as_ref().filter(|o| o.complete && o.epoch == run.state.epoch);
                     if let Some(observation) = observation {
-                        ui.label(format!("{} · PID {} · window {}", observation.window.title, observation.window.pid, observation.window.window_id));
+                        ui.label(format!("{} · {}", observation.window.title, observation.window.identity()));
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.human_kind, "press".into(), "Press control");
                             ui.selectable_value(&mut self.human_kind, "set_value".into(), "Set value");
@@ -12465,6 +12465,7 @@ mod tests {
                 complete: true,
                 truncated_reason: String::new(),
                 window: crate::model::Window {
+                    surface_id: String::new(),
                     pid: 42,
                     window_id: 7,
                     title: "Bench App".into(),
@@ -12715,6 +12716,7 @@ mod tests {
             complete: true,
             truncated_reason: String::new(),
             window: crate::model::Window {
+                surface_id: String::new(),
                 pid: 1,
                 window_id: 2,
                 title: "Bank".into(),
