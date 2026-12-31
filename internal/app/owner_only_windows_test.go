@@ -10,11 +10,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// requireOwnerOnly checks what Jarvis does on Windows, which has no mode bits:
-// the file takes the access list of its folder, so nobody but its owner and the
-// accounts the folder admits can open it. Jarvis sets no access list of its
-// own, so a product root that other accounts can read has private files that
-// they can read too.
+// requireOwnerOnly cannot hold on Windows, which has no mode bits: Jarvis sets no
+// access list of its own, so the file takes the one of its folder, and a product
+// root that other accounts can read has private files that they can read too
+// (README.md, "Private files on Windows"). It checks that the file is no wider
+// than its folder and then skips, so that a pass does not claim more. Call it
+// in a subtest.
 func requireOwnerOnly(t *testing.T, path string) {
 	t.Helper()
 	owner, file := accessList(t, path)
@@ -24,6 +25,7 @@ func requireOwnerOnly(t *testing.T, path string) {
 			t.Fatalf("%s admits %s, which its folder does not", path, sid)
 		}
 	}
+	t.Skip("Jarvis sets no access list on Windows: a private file is only as private as the product folder")
 }
 
 // accessList is the owner of path and the accounts its access list admits.
