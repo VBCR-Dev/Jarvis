@@ -238,7 +238,6 @@ func runQualifyLinux(ctx context.Context, root string, qualifyArgs []string) err
 		"-displayfd", "3",
 		"-screen", "0", "1440x900x24",
 		"-nolisten", "tcp",
-		"-ac",
 	)
 	if err != nil {
 		return fmt.Errorf("start Xvfb: %w", err)
@@ -301,11 +300,23 @@ func runQualifyLinux(ctx context.Context, root string, qualifyArgs []string) err
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "go", append([]string{"run", "./cmd/qualify"}, args...)...)
+	// Built and run directly rather than through `go run`: cancelling `go run`
+	// kills the go command and leaves the campaign running with no display.
+	// An interrupt is what cmd/qualify handles, and it needs its bounded
+	// cleanup to finish before the session it runs in is torn down.
+	qualify := filepath.Join(runtimeDir, "qualify")
+	build := newCommand(ctx, nil, root, "go", "build", "-o", qualify, "./cmd/qualify")
+	build.Stdout, build.Stderr = os.Stderr, os.Stderr
+	if err := build.Run(); err != nil {
+		return fmt.Errorf("build cmd/qualify: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, qualify, args...)
 	cmd.Dir = root
-	cmd.Env = append(sessionEnv, "CGO_ENABLED=0")
+	cmd.Env = sessionEnv
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 20 * time.Second
 	return cmd.Run()
 }

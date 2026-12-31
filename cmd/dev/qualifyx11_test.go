@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -50,7 +51,7 @@ func TestBuildLinuxSessionEnv(t *testing.T) {
 }
 
 func TestResolveBrokerArg(t *testing.T) {
-	if got := resolveBrokerArg("/repo", nil); got != "/repo/build/manvi-desktop" {
+	if got := resolveBrokerArg("/repo", nil); got != filepath.Join("/repo", "build", "manvi-desktop") {
 		t.Fatalf("default broker = %q", got)
 	}
 	if got := resolveBrokerArg("/repo", []string{"--broker", "/custom/broker"}); got != "/custom/broker" {
