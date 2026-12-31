@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -23,7 +24,13 @@ import (
 
 func shortSocketPath(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "jvs-")
+	// The system's own folder can be too long for a socket address on macOS;
+	// Windows has no /tmp.
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	dir, err := os.MkdirTemp(base, "jvs-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +89,9 @@ func requestOnce(t *testing.T, sock string, reqs ...serve.Request) []serve.Respo
 }
 
 func TestServeListenUnixSocketStatusTakeoverAndIdleExit(t *testing.T) {
+	if !mcpserver.SocketsSupported() {
+		t.Skip("needs authenticated unix sockets")
+	}
 	origShutdown := shutdownGusset
 	shutdownGusset = func(time.Duration) error { return nil }
 	t.Cleanup(func() { shutdownGusset = origShutdown })
@@ -220,6 +230,9 @@ func TestServeIdleExitWithoutListenIsUsageError(t *testing.T) {
 }
 
 func TestMCPStdioBridgeOverUnixSocket(t *testing.T) {
+	if !mcpserver.SocketsSupported() {
+		t.Skip("needs authenticated unix sockets")
+	}
 	origShutdown := shutdownGusset
 	shutdownGusset = func(time.Duration) error { return nil }
 	t.Cleanup(func() { shutdownGusset = origShutdown })

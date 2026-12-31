@@ -221,57 +221,7 @@ func TestRecordScriptExecutionAndDCVerifyBundle(t *testing.T) {
 
 	// Verify the bundle passes evidence.Verify (dcverify contract) with a verifier
 	// that validates bundle.json schema, artifact digests, and script.* facts.
-	verifierPath := filepath.Join(t.TempDir(), "dcverify")
-	verifierScript := `#!/bin/sh
-set -eu
-BUNDLE=""
-CONTRACT=""
-ROOT=""
-RUN_ID=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --bundle) BUNDLE="$2"; shift 2 ;;
-    --contract) CONTRACT="$2"; shift 2 ;;
-    --artifacts-root) ROOT="$2"; shift 2 ;;
-    --expected-run-id) RUN_ID="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-python3 - "$BUNDLE" "$CONTRACT" "$ROOT" "$RUN_ID" <<'PY'
-import hashlib, json, os, sys
-bundle_path, contract_path, root, run_id = sys.argv[1:5]
-with open(bundle_path, "rb") as f:
-    raw = f.read()
-bundle = json.loads(raw)
-assert bundle["schema_version"] == 1
-assert bundle["run_id"] == run_id
-assert len(bundle["artifacts"]) == 2
-for art in bundle["artifacts"]:
-    p = os.path.join(root, art["path"])
-    with open(p, "rb") as af:
-        data = af.read()
-    assert hashlib.sha256(data).hexdigest() == art["sha256"]
-    assert len(data) == art["size_bytes"]
-obs = bundle["observations"][0]
-assert obs["facts"]["script.exit_code"] == 0
-assert obs["facts"]["script.sandbox_backend"] == "linux-ns-seccomp"
-assert len(obs["facts"]["script.stdout_sha256"]) == 64
-report = {
-    "ok": True,
-    "evidence_schema_version": 1,
-    "verdict": "passed",
-    "contract_sha256": bundle["contract_sha256"],
-    "bundle_sha256": hashlib.sha256(raw).hexdigest(),
-    "run_id": run_id,
-    "criteria": [],
-    "issues": [],
-}
-print(json.dumps(report))
-PY
-`
-	if err := os.WriteFile(verifierPath, []byte(verifierScript), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	verifierPath := useStandIn(t, "dcverify")
 	report, err := evidence.Verify(context.Background(), evidence.Request{
 		Binary:           verifierPath,
 		ContractPath:     filepath.Join(r.dir, "contract.json"),

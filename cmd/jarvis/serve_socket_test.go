@@ -18,6 +18,14 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/mcpserver"
 )
 
+// hostAbs is path as an absolute path of this platform: Windows needs a drive.
+func hostAbs(path string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + path
+	}
+	return path
+}
+
 func TestServeListenFlagValidation(t *testing.T) {
 	cases := []struct {
 		name string
@@ -26,9 +34,9 @@ func TestServeListenFlagValidation(t *testing.T) {
 		{"relative listen", []string{"serve", "--listen", "relative.sock"}},
 		{"idle-exit without listen", []string{"serve", "--idle-exit", "1m"}},
 		{"mcp-token-file without mcp-listen", []string{"serve", "--mcp-token-file", "/tmp/tok"}},
-		{"qualification bridge on an agent host", []string{"serve", "--listen", "/tmp/j/j.sock", "--qualify-bridge"}},
-		{"zero idle-exit", []string{"serve", "--listen", "/tmp/j/j.sock", "--idle-exit", "0s"}},
-		{"unbounded idle-exit", []string{"serve", "--listen", "/tmp/j/j.sock", "--idle-exit", "48h"}},
+		{"qualification bridge on an agent host", []string{"serve", "--listen", hostAbs("/tmp/j/j.sock"), "--qualify-bridge"}},
+		{"zero idle-exit", []string{"serve", "--listen", hostAbs("/tmp/j/j.sock"), "--idle-exit", "0s"}},
+		{"unbounded idle-exit", []string{"serve", "--listen", hostAbs("/tmp/j/j.sock"), "--idle-exit", "48h"}},
 		{"mcp-listen beyond loopback", []string{"serve", "--mcp-listen", "0.0.0.0:0"}},
 		{"relative mcp-token-file", []string{"serve", "--mcp-listen", "127.0.0.1:0", "--mcp-token-file", "tok"}},
 		{"mcp non-loopback", []string{"mcp", "--http", "0.0.0.0:8766"}},
@@ -57,6 +65,24 @@ func TestServeListenRefusesAnUnknownAgentMode(t *testing.T) {
 	err := runArgs([]string{"serve", "--listen", shortSocketPath(t)}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
 	if exitCode(err) != exitUsage {
 		t.Fatalf("exit %d (%v), want %d", exitCode(err), err, exitUsage)
+	}
+}
+
+// Where the host cannot check who connects, it must not listen at all.
+func TestServeListenIsRefusedWithoutAuthenticatedSockets(t *testing.T) {
+	if mcpserver.SocketsSupported() {
+		t.Skip("this platform authenticates unix sockets")
+	}
+	sock := shortSocketPath(t)
+	err := runArgs([]string{"serve", "--root", t.TempDir(), "--listen", sock}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "not available on this platform") {
+		t.Fatalf("serve --listen = %v, want a refusal that names the platform", err)
+	}
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Fatalf("a refused listener left %s behind (%v)", sock, err)
+	}
+	if err := runArgs([]string{"mcp", "--root", t.TempDir(), "--socket", sock}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); exitCode(err) != exitUsage {
+		t.Fatalf("mcp --socket: exit %d (%v), want %d", exitCode(err), err, exitUsage)
 	}
 }
 

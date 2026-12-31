@@ -500,13 +500,7 @@ func TestTaskMemoryScrubsUndeclaredInputsAndTraceLiterals(t *testing.T) {
 	if labels[0] != "text:"+secret {
 		t.Fatal("the caller's slice was changed")
 	}
-	info, err := os.Stat(a.TaskMemoryPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		t.Fatalf("task memory is readable by others: %v", info.Mode())
-	}
+	requireOwnerOnly(t, a.TaskMemoryPath())
 	if err := os.WriteFile(a.TaskMemoryPath(), []byte(`{"schema_version":2}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

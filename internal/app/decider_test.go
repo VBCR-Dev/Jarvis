@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,8 +137,13 @@ func TestJevDeciderSystemOneAndGeminiWire(t *testing.T) {
 }
 
 func TestLappiDeciderUnixSocket(t *testing.T) {
-	// Keep socket path short to stay well within Unix sun_path limit.
-	sockDir, err := os.MkdirTemp("/tmp", "lappi-*")
+	// Keep socket path short to stay well within Unix sun_path limit. The
+	// system's own folder can be long on macOS; Windows has no /tmp.
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	sockDir, err := os.MkdirTemp(base, "lappi-*")
 	if err != nil {
 		t.Fatal(err)
 	}

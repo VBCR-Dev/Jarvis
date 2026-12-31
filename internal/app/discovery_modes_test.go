@@ -104,13 +104,7 @@ func TestDiscoverDefaultsToDryRunWithV2SixClockJournal(t *testing.T) {
 	// Verify events.jsonl has 0600 permissions, passes v2 journal verification,
 	// replays into an aligned six-clock table, and leaks zero watched inputs.
 	eventsPath := filepath.Join(v.EvidenceDir, "events.jsonl")
-	info, err := os.Stat(eventsPath)
-	if err != nil {
-		t.Fatalf("stat events.jsonl: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("events.jsonl permissions = %o, want 0600", perm)
-	}
+	requireOwnerOnly(t, eventsPath)
 	ver, err := evidence.VerifyJournalFile(eventsPath)
 	if err != nil {
 		t.Fatalf("VerifyJournalFile failed: %v", err)

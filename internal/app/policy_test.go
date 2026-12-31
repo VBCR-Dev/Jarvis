@@ -394,6 +394,16 @@ func TestWindowMatcherMatchesAndPolicySubsumption(t *testing.T) {
 	}
 }
 
+// hostAbs is path as an absolute path of this platform. On Windows a path
+// without a drive is relative to whichever drive the process is on, so a policy
+// that names one is refused.
+func hostAbs(path string) string {
+	if runtime.GOOS == "windows" {
+		return "C:" + path
+	}
+	return path
+}
+
 func TestPolicySandboxValidationAndManifestCompilation(t *testing.T) {
 	base := PolicyDocument{
 		SchemaVersion:      1,
@@ -402,8 +412,8 @@ func TestPolicySandboxValidationAndManifestCompilation(t *testing.T) {
 		PermittedStepKinds: []string{"click"},
 		PermittedEffects:   []string{"read", "change"},
 		Sandbox: &SandboxPolicy{
-			ReadPaths:       []string{"/tmp/allowed-read"},
-			WritePaths:      []string{"/tmp/allowed-write"},
+			ReadPaths:       []string{hostAbs("/tmp/allowed-read")},
+			WritePaths:      []string{hostAbs("/tmp/allowed-write")},
 			AllowedBinaries: []string{"/bin/sh", "cat"},
 			NetworkMode:     "deny_all",
 			MaxTimeoutMS:    5000,
@@ -421,15 +431,23 @@ func TestPolicySandboxValidationAndManifestCompilation(t *testing.T) {
 		t.Fatalf("unexpected manifest: %+v", manifest)
 	}
 
+	if runtime.GOOS == "windows" {
+		doc, sp := base, *base.Sandbox
+		sp.ReadPaths, doc.Sandbox = []string{"/tmp/allowed-read"}, &sp
+		if err := doc.validate(); err == nil {
+			t.Fatal("a path without a drive was taken for an absolute one")
+		}
+	}
+
 	// Default-denied paths and path traversal must be rejected.
 	badCases := []struct {
 		name string
 		edit func(*SandboxPolicy)
 	}{
-		{"read .local", func(s *SandboxPolicy) { s.ReadPaths = []string{"/home/user/.local/share"} }},
-		{"read .devcouncil", func(s *SandboxPolicy) { s.ReadPaths = []string{"/repo/.devcouncil/state"} }},
-		{"write .ssh", func(s *SandboxPolicy) { s.WritePaths = []string{"/home/user/.ssh"} }},
-		{"traversal", func(s *SandboxPolicy) { s.ReadPaths = []string{"/tmp/../etc"} }},
+		{"read .local", func(s *SandboxPolicy) { s.ReadPaths = []string{hostAbs("/home/user/.local/share")} }},
+		{"read .devcouncil", func(s *SandboxPolicy) { s.ReadPaths = []string{hostAbs("/repo/.devcouncil/state")} }},
+		{"write .ssh", func(s *SandboxPolicy) { s.WritePaths = []string{hostAbs("/home/user/.ssh")} }},
+		{"traversal", func(s *SandboxPolicy) { s.ReadPaths = []string{hostAbs("/tmp/../etc")} }},
 		{"relative path", func(s *SandboxPolicy) { s.ReadPaths = []string{"relative/path"} }},
 		{"invalid egress mode", func(s *SandboxPolicy) { s.NetworkMode = "open" }},
 		{"allowlist without rules", func(s *SandboxPolicy) { s.NetworkMode = "allowlist" }},

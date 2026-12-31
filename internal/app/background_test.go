@@ -3,8 +3,8 @@ package app
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -168,12 +168,12 @@ func TestProfileKeyIsScrubbedAndWithheldEverywhere(t *testing.T) {
 func TestCompatVerifierDoesNotSeeCredentials(t *testing.T) {
 	const key = "opaque-openrouter-value-0123456789"
 	t.Setenv("OPENROUTER_API_KEY", key)
-	bin := filepath.Join(t.TempDir(), "dc-compat")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nenv\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	out, err := runCompatCommand(context.Background(), 10*time.Second, bin, nil)
-	if err != nil || strings.Contains(string(out), key) || !strings.Contains(string(out), "PATH=") {
+	out, err := runCompatCommand(context.Background(), 10*time.Second, useStandIn(t, "env"), nil)
+	// Windows spells the variable "Path".
+	hasPath := slices.ContainsFunc(strings.Split(string(out), "\n"), func(line string) bool {
+		return len(line) > 5 && strings.EqualFold(line[:5], "PATH=")
+	})
+	if err != nil || strings.Contains(string(out), key) || !hasPath {
 		t.Fatalf("leaked = %v, err = %v", strings.Contains(string(out), key), err)
 	}
 }

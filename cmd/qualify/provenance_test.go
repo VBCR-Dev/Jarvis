@@ -67,7 +67,11 @@ func TestScenarioArtifactsAndProvenanceBindingForNewScenarios(t *testing.T) {
 	}
 	root := filepath.Join("..", "..")
 	binDir := t.TempDir()
-	fakeBin := filepath.Join(binDir, "fake-bin")
+	name := "fake-bin"
+	if runtime.GOOS == "windows" {
+		name += ".exe" // Windows looks up only names with a program's extension
+	}
+	fakeBin := filepath.Join(binDir, name)
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}

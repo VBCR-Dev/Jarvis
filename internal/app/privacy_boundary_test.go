@@ -21,6 +21,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if name := os.Getenv(standInEnv); name != "" {
+		os.Exit(standIn(name, os.Args[1:]))
+	}
 	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 && (os.Args[1] == "bank-fixture" || os.Args[1] == "--tenant") {
 		if path := os.Getenv("JARVIS_OWNED_BANK_ARGS_LOG"); path != "" {
 			_ = os.WriteFile(path, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0600)
