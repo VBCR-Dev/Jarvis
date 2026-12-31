@@ -184,7 +184,8 @@ func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, l
 		for _, cfg := range configs {
 			b := opened[cfg]
 			if b == nil {
-				if a.rejectedKeys.has(authKey(cfg.Name, cfg.Provider, cfg.Model)) {
+				key := authKey(cfg.Name, cfg.Provider, cfg.Model)
+				if a.rejectedKeys.has(key) {
 					continue
 				}
 				if _, err := llmrouter.Credential(a.credentials, cfg.target()); err != nil {
@@ -198,7 +199,7 @@ func (a *App) openSplitDecider(ctx context.Context, models splitDeciderModels, l
 				if err != nil {
 					return nil, fmt.Errorf("discovery decider %q: %w", cfg.Name, err)
 				}
-				b = &llmDecideBackend{name: cfg.Name, provider: target.Provider, model: target.Target.Model, clean: clean}
+				b = &llmDecideBackend{name: cfg.Name, provider: target.Provider, model: target.Target.Model, clean: clean, rejected: func() { a.rejectedKeys.set(key) }}
 				opened[cfg] = b
 				used = append(used, b)
 			}

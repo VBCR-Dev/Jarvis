@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -44,9 +45,15 @@ type linePlanner struct {
 	inner llm.Provider
 	exec  *discoveryExecutor
 	clean func(string) string
+	// idPrefix keeps call IDs apart from those of the run whose session this one
+	// resumes: its history is replayed to the same model.
+	idPrefix string
 
 	mu       sync.Mutex
 	sequence int
+	// shown is the capture the model had been given when it was last asked. Its
+	// pixel coordinates mean nothing on any other.
+	shown    *computer.Observation
 	results  map[llm.CallID]tools.Result
 	finished bool
 }
@@ -60,7 +67,8 @@ var (
 )
 
 func newLinePlanner(inner llm.Provider, exec *discoveryExecutor, clean func(string) string) *linePlanner {
-	return &linePlanner{inner: inner, exec: exec, clean: clean, results: map[llm.CallID]tools.Result{}}
+	run := sha256.Sum256([]byte(exec.session.RunID))
+	return &linePlanner{inner: inner, exec: exec, clean: clean, idPrefix: fmt.Sprintf("line-%x-", run[:4]), results: map[llm.CallID]tools.Result{}}
 }
 
 func (p *linePlanner) Name() string { return p.inner.Name() }
@@ -117,14 +125,16 @@ func (p *linePlanner) handleLine(ctx context.Context, call tools.Call) tools.Res
 
 func (p *linePlanner) newParser() *LineParser {
 	parser := NewLineParser(LineParserConfig{CoordMode: CoordModePixels})
-	p.setViewport(parser)
+	if o := p.shownObservation(); o != nil {
+		parser.SetViewport(int(o.Screenshot.Width), int(o.Screenshot.Height))
+	}
 	return parser
 }
 
-func (p *linePlanner) setViewport(parser *LineParser) {
-	if o := p.exec.lastObservation(); o != nil {
-		parser.SetViewport(int(o.Screenshot.Width), int(o.Screenshot.Height))
-	}
+func (p *linePlanner) shownObservation() *computer.Observation {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.shown
 }
 
 // runLine maps one line onto a discovery tool.
@@ -149,7 +159,9 @@ func (p *linePlanner) runLine(ctx context.Context, line parsedLine) discoveryToo
 		_, payload := splitVerb(cmd.Raw)
 		return run("capability_publish", json.RawMessage(payload))
 	case "click":
-		name, role, err := controlAt(p.exec.lastObservation(), cmd.X, cmd.Y)
+		// The point names a control on the screen the model saw. The step then
+		// has to find that control, by name, on the screen as it is now.
+		name, role, err := controlAt(p.shownObservation(), cmd.X, cmd.Y)
 		if err != nil {
 			return toolError("%s", p.clean(err.Error()))
 		}
@@ -178,7 +190,7 @@ func (p *linePlanner) runLine(ctx context.Context, line parsedLine) discoveryToo
 // name must be unique on the screen, because the step resolves it again.
 func controlAt(o *computer.Observation, x, y float64) (name, role string, err error) {
 	if o == nil {
-		return "", "", errors.New("observe before clicking a point")
+		return "", "", errors.New("no screen has been shown to you yet: observe, read the result, then click a point on it")
 	}
 	w := o.Window.Bounds
 	if o.Screenshot.Width == 0 || o.Screenshot.Height == 0 || w.Width <= 0 || w.Height <= 0 {
@@ -212,8 +224,10 @@ func controlAt(o *computer.Observation, x, y float64) (name, role string, err er
 }
 
 func (p *linePlanner) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	shown := p.exec.shownObservation()
 	p.mu.Lock()
 	finished := p.finished
+	p.shown = shown
 	p.mu.Unlock()
 	if finished {
 		// The model already ended the task with "done" after publishing.
@@ -267,8 +281,11 @@ type linePlannerStream struct {
 	done    bool
 	err     error
 	eof     bool
-	closed  sync.Once
-	closeEr error
+	// answer and answerErr are the inner stream's settled response.
+	answer    llm.Response
+	answerErr error
+	closed    sync.Once
+	closeEr   error
 }
 
 func (s *linePlannerStream) pump(ctx context.Context) {
@@ -306,7 +323,9 @@ func (s *linePlannerStream) Next() (llm.Chunk, error) {
 	switch {
 	case errors.Is(next.err, io.EOF):
 		s.eof = true
-		s.pending = append(s.pending, s.parser.flushLines()...)
+		<-s.pumped
+		s.answer, s.answerErr = s.inner.Response()
+		s.flushLast()
 		return s.Next()
 	case next.err != nil:
 		return llm.Chunk{}, s.fail(next.err)
@@ -315,6 +334,22 @@ func (s *linePlannerStream) Next() (llm.Chunk, error) {
 		s.pending = append(s.pending, s.parser.feedLines(next.chunk.Text)...)
 	}
 	return next.chunk, nil
+}
+
+// flushLast queues a last line that has no newline. Only the model's own end of
+// the answer completes one: an answer cut off at the token limit, refused or
+// failed may stop inside a command that still parses, such as "click 41 2".
+func (s *linePlannerStream) flushLast() {
+	lines := s.parser.flushLines()
+	stop := s.answer.StopReason
+	ended := s.answerErr == nil && (stop == llm.StopEndTurn || stop == llm.StopToolUse) &&
+		!llm.HitOutputCap(stop, s.answer.Usage.OutputTokens, s.answer.MaxTokensApplied)
+	if !ended {
+		for i := range lines {
+			lines[i].Err = errors.New("not run: the answer ended before this line did; send it again as a whole line")
+		}
+	}
+	s.pending = append(s.pending, lines...)
 }
 
 func (s *linePlannerStream) runPending() error {
@@ -342,7 +377,6 @@ func (s *linePlannerStream) runPending() error {
 			case result.Replan:
 				s.skip = "the screen changed unexpectedly after an earlier command; plan again"
 			}
-			s.planner.setViewport(s.parser)
 		}
 		if err := s.store(line, result); err != nil {
 			return err
@@ -360,7 +394,7 @@ func (s *linePlannerStream) store(line parsedLine, result discoveryToolResult) e
 	if err != nil {
 		return err
 	}
-	id := llm.CallID(fmt.Sprintf("line-%04d", p.sequence))
+	id := llm.CallID(fmt.Sprintf("%s%04d", p.idPrefix, p.sequence))
 	p.results[id] = result.Result
 	s.calls = append(s.calls, llm.ToolCallBlock{ID: id, Name: lineCommandTool, Arguments: arguments})
 	return nil
@@ -394,7 +428,8 @@ func (s *linePlannerStream) fail(err error) error {
 	return s.err
 }
 
-// forget drops the stored results of an answer the loop will never dispatch.
+// forget drops the stored results of an answer the loop will never dispatch. The
+// model never gets the frames in them either.
 func (s *linePlannerStream) forget() {
 	p := s.planner
 	p.mu.Lock()
@@ -403,16 +438,17 @@ func (s *linePlannerStream) forget() {
 			delete(p.results, call.ID)
 		}
 	}
+	shown := p.shown
 	p.mu.Unlock()
 	s.calls = nil
+	p.exec.undeliver(shown)
 }
 
 func (s *linePlannerStream) Response() (llm.Response, error) {
 	if s.err != nil || !s.eof {
 		return llm.Response{}, errors.Join(errors.New("model stream has not ended"), s.err)
 	}
-	<-s.pumped
-	response, err := s.inner.Response()
+	response, err := s.answer, s.answerErr
 	if err != nil {
 		return llm.Response{Usage: response.Usage}, s.fail(err)
 	}
@@ -434,7 +470,9 @@ func (s *linePlannerStream) Response() (llm.Response, error) {
 		}
 	}
 	response.Message.Content = append(append(content, s.calls...), native...)
-	response.StopReason = llm.StopToolUse
+	if response.StopReason != llm.StopMaxTokens {
+		response.StopReason = llm.StopToolUse
+	}
 	return response, nil
 }
 

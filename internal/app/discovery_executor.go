@@ -70,6 +70,7 @@ type discoveryExecutor struct {
 	committed int
 	published bool
 	last      *computer.Observation
+	shown     *computer.Observation // the latest capture given to the model
 	result    computer.RunResult
 	stopErr   error
 }
@@ -105,7 +106,7 @@ func (x *discoveryExecutor) execute(ctx context.Context, name string, arguments 
 		if err != nil {
 			return toolError("%s", x.clean(err.Error()))
 		}
-		res, _ := formatDiscoveryObservationResult(o, x.frameGate)
+		res := x.show(o)
 		return discoveryToolResult{Result: res}
 	case "desktop_step":
 		var args discoveryStepArgs
@@ -189,10 +190,30 @@ func (x *discoveryExecutor) stopped() error {
 	return x.stopErr
 }
 
-func (x *discoveryExecutor) lastObservation() *computer.Observation {
+// show makes the tool result that gives a capture to the model.
+func (x *discoveryExecutor) show(o computer.Observation) tools.Result {
+	res, _ := formatDiscoveryObservationResult(o, x.frameGate)
+	if !res.IsError {
+		x.shown = &o
+	}
+	return res
+}
+
+func (x *discoveryExecutor) shownObservation() *computer.Observation {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.last
+	return x.shown
+}
+
+// undeliver takes back the captures shown since the given one: their results
+// never reached the model, so the next one has to carry its image again.
+func (x *discoveryExecutor) undeliver(shown *computer.Observation) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.shown != shown {
+		x.shown = shown
+		x.frameGate.reset()
+	}
 }
 
 func (x *discoveryExecutor) observe(ctx context.Context) (computer.Observation, error) {
@@ -331,7 +352,7 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		o = &fresh
 	}
 	x.last = o
-	res, _ := formatDiscoveryObservationResult(*o, x.frameGate)
+	res := x.show(*o)
 	out := discoveryToolResult{Result: res}
 	x.verifySteps(ctx, compiled, o, &out)
 	return out

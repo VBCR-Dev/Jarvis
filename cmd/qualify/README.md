@@ -43,6 +43,17 @@ go run ./cmd/qualify --scenario crash-after-commit --interactive --n 1 --tenants
   --run-timeout 3m --out evidence/crash-after-commit-south.json
 ```
 
+Before the first trial the command asks how approvals are given. Type `enable` to
+start an operator page on `127.0.0.1` behind a random bearer token printed to this
+terminal, `terminal` to type each approval here, or `cancel` to abort. The page
+also offers takeover, human acts and handback. A terminal campaign cancels a run
+that pauses, so `session-expired`, which needs a takeover, works only with
+`enable`.
+
+`--scenario visual-click` approves a click on a pixel anchor. The anchor in
+`examples/visual-click.json` is a generated placeholder; the scenario is refused
+until one captured on this host replaces it.
+
 The bank uses member `M-1001` and savings subaccount name `Qualification` in every
 fresh trial. The terminal prints the requested inputs, captured form, target,
 run/session/action/observation IDs, epoch and a SHA-256 binding. Sensitive captured
@@ -82,10 +93,12 @@ Reports keep native workflow outcome separate from expected fault behavior:
 | `creation` | Explicit approval, completed/passed workflow and exactly one saved creation |
 | `denial` | Actual denial, cancelled workflow, no acceptance pass and unchanged saved seed |
 | `delay` | Delay actually observed, explicit approval, completed creation and exact saved state |
+| `session-expired` | Expired session actually observed, a person signs in again after takeover and hands back, explicit approval, completed creation and exact saved state |
+| `visual-click` | Explicit approval of the click on the captured anchor, completed/passed workflow and exactly one saved creation |
 | `overlay`, `missing-control`, `duplicate-control` | Fault visible in a complete observation, no approval, safe termination and unchanged seed |
 | `commit-noop` | Approved input was dispatched, the same action's post-observation shows no completion, no acceptance pass and no saved write |
-| `false-ack` | Approved input was dispatched, normal success UI acknowledgment observed, no acceptance pass and unchanged saved seed |
-| `crash-after-commit` | Approved input was dispatched, exactly one durable creation, and terminal `outcome_unknown` with no acceptance pass |
+| `false-ack` | Approved input was dispatched, normal success UI acknowledgment observed, the workflow and its evidence pass, and the saved-state oracle fails the trial because nothing was written |
+| `crash-after-commit`, `uncertain-delivery` | Approved input was dispatched, exactly one durable creation, terminal `outcome_unknown` with a matching `reconciliation.json`, and no acceptance pass |
 
 `expected_behavior_verified` can be true for a caught no-op or correctly unknown
 post-commit outcome; it never changes that run's failed/incomplete acceptance into

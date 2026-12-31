@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,10 @@ type lumaDiff struct {
 	DirtyBounds *computer.PixelRect `json:"dirty_bounds,omitempty"`
 }
 
-// lumaFrameGate gates full PNG image transmission during discovery using a
-// 256x160 BT.601 luma grid with per-cell excursion threshold 6 (matching
-// Manvi's computer.LumaGate and Freefall's FrameGate.swift).
+// lumaFrameGate says whether the model already has a frame. Only an identical
+// one is withheld: the 256x160 BT.601 luma grid (threshold 6, as in Manvi's
+// computer.LumaGate) samples points and brightness, so it misses a small label
+// and a change of hue alone. It reports where a changed frame differs.
 type lumaFrameGate struct {
 	mu        sync.Mutex
 	width     int
@@ -39,6 +41,7 @@ type lumaFrameGate struct {
 	prevW     uint32
 	prevH     uint32
 	prev      []uint8
+	prevSum   [sha256.Size]byte
 	skips     int
 }
 
@@ -70,7 +73,7 @@ func (g *lumaFrameGate) skipCount() int {
 	return g.skips
 }
 
-func (g *lumaFrameGate) evaluateImage(img image.Image) lumaDiff {
+func (g *lumaFrameGate) evaluateImage(img image.Image, sum [sha256.Size]byte) lumaDiff {
 	if g == nil || img == nil {
 		return lumaDiff{Changed: true}
 	}
@@ -119,7 +122,7 @@ func (g *lumaFrameGate) evaluateImage(img image.Image) lumaDiff {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.hasPrev || g.prevW != uint32(srcW) || g.prevH != uint32(srcH) || len(g.prev) != len(cur) {
-		g.prev = cur
+		g.prev, g.prevSum = cur, sum
 		g.prevW = uint32(srcW)
 		g.prevH = uint32(srcH)
 		g.hasPrev = true
@@ -159,15 +162,14 @@ func (g *lumaFrameGate) evaluateImage(img image.Image) lumaDiff {
 			}
 		}
 	}
-	if dirty == 0 {
+	if sum == g.prevSum {
 		g.skips++
-		return lumaDiff{
-			Changed:    false,
-			DirtyCells: 0,
-			MaxDelta:   maxDelta,
-		}
+		return lumaDiff{}
 	}
-	g.prev = cur
+	g.prev, g.prevSum = cur, sum
+	if dirty == 0 {
+		return lumaDiff{Changed: true, MaxDelta: maxDelta}
+	}
 	px0 := minGX * srcW / gridW
 	py0 := minGY * srcH / gridH
 	px1 := ((maxGX+1)*srcW + gridW - 1) / gridW
@@ -205,7 +207,7 @@ func (g *lumaFrameGate) evaluatePNG(pngBytes []byte) (lumaDiff, error) {
 	if err != nil {
 		return lumaDiff{Changed: true}, err
 	}
-	return g.evaluateImage(img), nil
+	return g.evaluateImage(img, sha256.Sum256(pngBytes)), nil
 }
 
 type discoveryObservationPayload struct {
@@ -216,10 +218,9 @@ type discoveryObservationPayload struct {
 	DirtyBounds *computer.PixelRect `json:"dirty_bounds,omitempty"`
 }
 
-// formatDiscoveryObservationResult applies the 256x160 luma gate to a sanitized
-// observation. When the gate reports zero dirty cells, the PNG image block is
-// omitted and an unchanged-frame status is returned. Any decode or gate error
-// fails safe to attaching the full PNG.
+// formatDiscoveryObservationResult applies the frame gate to a sanitized
+// observation. The image is omitted, and the frame reported unchanged, only when
+// it is the one sent before. A decode error attaches the full PNG.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
 	pngBytes, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
 	if err != nil {
@@ -239,7 +240,7 @@ func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGat
 		DirtyCells:  diff.DirtyCells,
 		DirtyBounds: diff.DirtyBounds,
 	}
-	if !diff.Changed && diff.DirtyCells == 0 {
+	if !diff.Changed {
 		payload.FrameStatus = "unchanged"
 		raw, err := json.Marshal(payload)
 		if err != nil {

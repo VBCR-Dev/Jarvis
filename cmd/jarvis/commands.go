@@ -151,6 +151,7 @@ type discoverFlags struct {
 	model         string
 	baseURL       string
 	fixture       string
+	contract      string
 	resumeSession string
 }
 
@@ -363,6 +364,7 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
 			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http (e.g. http://127.0.0.1:11434/v1)")
 			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
+			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract the published capability must pass (default: only a declared success)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved discovery journal for continuation (same-provider required when replay/reasoning blocks exist)")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

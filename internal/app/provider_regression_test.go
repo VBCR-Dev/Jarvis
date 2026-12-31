@@ -79,6 +79,10 @@ func TestCatalogTaskMatchNeedsAPlainOrder(t *testing.T) {
 		"run bank.balance and then open an account":  false,
 		"run bank.balance, but not for this member":  false,
 		"run bank.balance_v2":                        false,
+		"run bank.balance now, please.":              true,
+		"run bank.balance in the south branch":       false,
+		"run bank.balance for member M-1002":         false,
+		"use bank.balance to transfer the funds":     false,
 		"explain why bank.balance failed":            false,
 		"look up member balance then transfer funds": false,
 		"": false,
@@ -135,10 +139,13 @@ func TestPlanSeesTheChangeControlBehindAStrategy(t *testing.T) {
 
 func TestRoutedDiscoveryIsNeverLiveEvidence(t *testing.T) {
 	planner := DefaultModelProfile().Planner
-	if got := discoveryIdentity(planner, plannerProvider{}, true); got.Live || got.Provider != "catalog" || got.Model != "" || got.EvidenceClass != DiscoveryEvidenceNotLive {
+	if got := discoveryIdentity(planner, plannerProvider{}, true, false); got.Live || got.Provider != "catalog" || got.Model != "" || got.EvidenceClass != DiscoveryEvidenceNotLive {
 		t.Fatalf("routed identity = %+v", got)
 	}
-	if got := discoveryIdentity(planner, plannerProvider{}, false); !got.Live || got.Provider != "gemini" || got.Model != DiscoveryModel {
+	if got := discoveryIdentity(planner, plannerProvider{PriceRevision: "r"}, false, true); got.Live || got.Provider != "fast-path" || got.Model != "" || got.PriceRevision != "" || got.EvidenceClass != DiscoveryEvidenceNotLive {
+		t.Fatalf("a plain command run without a model was recorded as %+v", got)
+	}
+	if got := discoveryIdentity(planner, plannerProvider{}, false, false); !got.Live || got.Provider != "gemini" || got.Model != DiscoveryModel {
 		t.Fatalf("live identity = %+v", got)
 	}
 }

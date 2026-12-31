@@ -457,7 +457,15 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 		catalogCapabilityID = exact.Entry.ID
 		exec.binding = exact.Binding
+		readOnly := isReadOnlyCapability(exact.Program.Capability())
+		if readOnly {
+			// Nobody has to be watching: a control that is gone ends the run.
+			defer stopOnDrift(e)()
+		}
 		result, err := exec.runApproved(ctx, exact.Program)
+		if err != nil && readOnly && a.rememberDrift(req, binding.Profile, e, exact.Entry) {
+			err = fmt.Errorf("replay of %s revision %s could not find one of its controls; the next discovery of this task asks the planner: %w", exact.Entry.ID, exact.Entry.Revision, err)
+		}
 		if err == nil {
 			err = verify(ctx, exact.Program, exec.session, result)
 		}
@@ -490,11 +498,12 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			return
 		}
 		outcome, fast, err = runDiscoveryTask(ctx, discoveryTask{
-			text:    req.Task,
-			model:   planner.Model,
-			exec:    exec,
-			planner: lines,
-			memory:  a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean),
+			text:     req.Task,
+			model:    planner.Model,
+			exec:     exec,
+			planner:  lines,
+			contract: req.ContractPath != "",
+			memory:   a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean),
 		}, b, log, registry)
 		if stopErr := exec.stopped(); stopErr != nil {
 			// The step's own failure names the cause; the loop only saw the
@@ -532,7 +541,19 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		}
 	}
 	e.mu.Unlock()
-	identity := discoveryIdentity(planner, opened, route.Exact != nil)
+	identity := discoveryIdentity(planner, opened, route.Exact != nil, fast.completed)
+	// A published capability was never run as a whole, so its bundle carries the
+	// success the model declared. The default contract asks for nothing more.
+	outcomeBasis, acceptance := "", "caller"
+	if published {
+		outcomeBasis = "declared"
+		if route.Exact != nil {
+			outcomeBasis = "observed"
+		}
+	}
+	if req.ContractPath == "" {
+		acceptance = "default"
+	}
 	metadata := struct {
 		Role                ModelRole       `json:"role"`
 		Model               string          `json:"model"`
@@ -544,6 +565,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Published           bool            `json:"published"`
 		CatalogRouted       bool            `json:"catalog_routed,omitempty"`
 		CatalogCapabilityID string          `json:"catalog_capability_id,omitempty"`
+		OutcomeBasis        string          `json:"outcome_basis,omitempty"`
+		AcceptanceContract  string          `json:"acceptance_contract"`
 		Steps               int             `json:"model_steps"`
 		ToolCalls           int             `json:"tool_calls"`
 		Usage               llm.Usage       `json:"usage"`
@@ -569,6 +592,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Published:           published,
 		CatalogRouted:       route.Exact != nil,
 		CatalogCapabilityID: catalogCapabilityID,
+		OutcomeBasis:        outcomeBasis,
+		AcceptanceContract:  acceptance,
 		Steps:               outcome.Steps,
 		ToolCalls:           outcome.ToolCalls,
 		Usage:               outcome.Usage,
@@ -651,11 +676,14 @@ func registerDiscoveryTools(registry *tools.Registry, exec *discoveryExecutor, p
 }
 
 type discoveryTask struct {
-	text    string
-	memory  string // what is remembered about this application, if anything
-	model   string
-	exec    *discoveryExecutor
-	planner *linePlanner
+	text   string
+	memory string // what is remembered about this application, if anything
+	// contract is set when the caller named an acceptance contract. The task then
+	// has to end in a verified capability, which one plain command cannot.
+	contract bool
+	model    string
+	exec     *discoveryExecutor
+	planner  *linePlanner
 }
 
 type fastPathOutcome struct {
@@ -671,7 +699,7 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 	profile, policy := exec.binding.Profile, exec.binding.Policy
 	var fast fastPathOutcome
 	hint := ""
-	if _, ok := parseInstantGrammar(strings.TrimSpace(task.text), nil, policy); ok {
+	if _, ok := parseInstantGrammar(strings.TrimSpace(task.text), nil, policy); ok && !task.contract {
 		if o, err := exec.observe(ctx); err == nil {
 			match, audit, ok := matchInstantCommand(task.text, &o, profile, policy, exec.inputs)
 			if ok {
@@ -743,11 +771,14 @@ type discoveryRunIdentity struct {
 	Live                                          bool
 }
 
-// discoveryIdentity says who did the work. A catalog-routed run asked no model,
-// so it is never live-model evidence.
-func discoveryIdentity(planner PlannerConfig, opened plannerProvider, catalogRouted bool) discoveryRunIdentity {
-	if catalogRouted {
+// discoveryIdentity says who did the work. A catalog-routed run and one that was
+// a single plain command asked no planner, so neither is live-model evidence.
+func discoveryIdentity(planner PlannerConfig, opened plannerProvider, catalogRouted, fastPath bool) discoveryRunIdentity {
+	switch {
+	case catalogRouted:
 		return discoveryRunIdentity{Provider: discoveryProviderCatalog, EvidenceClass: DiscoveryEvidenceNotLive}
+	case fastPath:
+		return discoveryRunIdentity{Provider: discoveryProviderFastPath, EvidenceClass: DiscoveryEvidenceNotLive}
 	}
 	return discoveryRunIdentity{
 		Provider: planner.Provider, Model: planner.Model, PriceRevision: opened.PriceRevision,

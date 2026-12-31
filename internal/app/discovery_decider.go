@@ -24,6 +24,8 @@ type llmDecideBackend struct {
 	provider llm.Provider
 	model    string
 	clean    func(string) string
+	// rejected is called when the provider refuses the key.
+	rejected func()
 
 	mu    sync.Mutex
 	usage llm.Usage
@@ -46,7 +48,20 @@ func (b *llmDecideBackend) addUsage(u llm.Usage) {
 	b.mu.Unlock()
 }
 
+// Decide asks the model. A refused key is reported as decide.ErrAuth, which stops
+// the router from asking this backend again.
 func (b *llmDecideBackend) Decide(ctx context.Context, q decide.Question) (decide.Answer, error) {
+	answer, err := b.ask(ctx, q)
+	if authRejected(err) {
+		if b.rejected != nil {
+			b.rejected()
+		}
+		err = fmt.Errorf("%w: %w", decide.ErrAuth, err)
+	}
+	return answer, err
+}
+
+func (b *llmDecideBackend) ask(ctx context.Context, q decide.Question) (decide.Answer, error) {
 	slots, err := json.Marshal(q.Slots)
 	if err != nil {
 		return decide.Answer{}, err

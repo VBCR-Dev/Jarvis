@@ -126,6 +126,16 @@ func TestMain(m *testing.M) {
 			}
 			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Window: window, Nodes: nodes, Complete: true, Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
 		case "resolve":
+			if os.Getenv("JARVIS_DIAGNOSTIC_NO_TARGET") == "1" {
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "target_missing", Delivery: "not_sent", Message: "fixture has no such control"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
 			result, encodeErr = json.Marshal(struct {
 				TargetID string        `json:"target_id"`
 				Node     computer.Node `json:"node"`

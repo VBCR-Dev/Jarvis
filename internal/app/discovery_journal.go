@@ -121,6 +121,10 @@ func newDiscoveryRecorder(dir string, binding tenantBinding, contract []byte, se
 	return recorder, nil
 }
 
+// discoveryPublishResult is the end state a published capability declares. The
+// steps in it ran one by one, but its conclusion was never reached by a run, so
+// a verifier can hold this result to the contract's outputs and not to its
+// outcome. discovery.json says so with outcome_basis "declared".
 func discoveryPublishResult(published *workflow.Program, session computer.Session, lastResult computer.RunResult) computer.RunResult {
 	res := lastResult
 	res.Error = ""

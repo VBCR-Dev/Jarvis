@@ -314,8 +314,10 @@ func catalogTaskMatchesStrict(task string, cap workflow.Capability) bool {
 	if strings.TrimRight(words[0], ".,:;") != strings.ToLower(cap.ID) {
 		return false
 	}
+	// Any other word may ask for something the capability does not do ("in the
+	// south branch", "twice"), and the planner can still read it.
 	for _, w := range words[1:] {
-		if slices.Contains([]string{"and", "then", "but", "not", "or", "except", "without", "instead", "unless", "if", "after", "before", "also", "only"}, strings.Trim(w, ".,:;")) {
+		if !slices.Contains([]string{"", "please", "now", "for", "the", "this", "member"}, strings.Trim(w, ".,:;")) {
 			return false
 		}
 	}

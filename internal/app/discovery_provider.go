@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -28,8 +29,11 @@ const (
 	// discoveryProviderCatalog marks a run answered by an approved catalog
 	// capability, without a model.
 	discoveryProviderCatalog = "catalog"
-	DiscoveryEvidenceLive    = "live"
-	DiscoveryEvidenceNotLive = "not live"
+	// discoveryProviderFastPath marks a run whose task was one plain command,
+	// carried out without a planner.
+	discoveryProviderFastPath = "fast-path"
+	DiscoveryEvidenceLive     = "live"
+	DiscoveryEvidenceNotLive  = "not live"
 )
 
 // defaultDiscoveryFixture is the recorded tool transcript used by --provider
@@ -169,6 +173,8 @@ type StreamLineTurn struct {
 	Usage        llm.Usage `json:"usage,omitempty"`
 	DropAfterIdx int       `json:"drop_after_idx,omitempty"`
 	DropErr      string    `json:"drop_err,omitempty"`
+	// StopReason is how the answer ended; empty means the model ended it.
+	StopReason llm.StopReason `json:"stop_reason,omitempty"`
 }
 
 // StreamLineFixture is a recorded streaming-line discovery fixture.
@@ -337,7 +343,7 @@ func (s *streamLineReplayStream) Response() (llm.Response, error) {
 			Content:    []llm.ContentBlock{llm.TextBlock{Text: s.accumulated.String()}},
 			Provenance: &llm.AssistantProvenance{Provider: s.provider, Model: s.model},
 		},
-		StopReason: llm.StopEndTurn,
+		StopReason: cmp.Or(s.turn.StopReason, llm.StopEndTurn),
 		Usage:      s.turn.Usage,
 	}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -335,4 +336,60 @@ func putNextRevision(store catalog.Store, p *workflow.Program) (catalog.Entry, b
 	}
 	entry, err := store.Put(publishProg)
 	return entry, false, err
+}
+
+// stopOnDrift cancels a run that nobody asked to supervise once it pauses
+// because a control is missing or ambiguous. The returned func ends the watch.
+func stopOnDrift(e *runEntry) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(taskRunPoll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-e.done:
+				return
+			case <-ticker.C:
+			}
+			e.mu.Lock()
+			run := e.run
+			e.mu.Unlock()
+			if run == nil {
+				continue
+			}
+			if state := run.Snapshot(); state.Phase == workflow.Paused && state.Cause == workflow.FailureAmbiguousTarget {
+				e.cancel()
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// rememberDrift marks an approved revision whose replay lost one of its
+// controls, so the same task is not routed to it again, and reports whether the
+// run ended that way.
+func (a *App) rememberDrift(req DiscoveryRequest, profile Profile, e *runEntry, entry catalog.Entry) bool {
+	e.mu.Lock()
+	drifted := replayDrifted(e.view)
+	capability := e.view.Capability
+	e.mu.Unlock()
+	if !drifted {
+		return false
+	}
+	// Without the mark the next task is routed here again and fails the same way.
+	_ = a.taskMemory.SetDrifted(TaskMemoryEntry{
+		Tenant:           req.Tenant,
+		Application:      profile.Application,
+		TaskDescriptions: []string{capability.Description},
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+		CapabilityPath:   entry.Path,
+		Parameters:       capability.Parameters,
+		ReadOnly:         true,
+	}, true)
+	return true
 }

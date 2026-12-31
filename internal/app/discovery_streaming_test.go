@@ -192,11 +192,12 @@ func testBankSession() computer.Session {
 // lineRun drives the real agent loop, planner wrapper and executor over a fake
 // desktop. Steps go through computer.StartRun exactly as in a live discovery.
 type lineRun struct {
-	exec    *discoveryExecutor
-	entry   *runEntry
-	log     *session.Log
-	records []computer.Record
-	run     func(ctx context.Context, task string) (agent.Outcome, fastPathOutcome, error)
+	contract bool
+	exec     *discoveryExecutor
+	entry    *runEntry
+	log      *session.Log
+	records  []computer.Record
+	run      func(ctx context.Context, task string) (agent.Outcome, fastPathOutcome, error)
 }
 
 func newLineRun(t *testing.T, desktop *fakeStreamingDesktop, provider llm.Provider, splitter *splitDecider) *lineRun {
@@ -270,7 +271,7 @@ func newLineRun(t *testing.T, desktop *fakeStreamingDesktop, provider llm.Provid
 		if err := registerDiscoveryTools(registry, r.exec, planner); err != nil {
 			t.Fatal(err)
 		}
-		return runDiscoveryTask(ctx, discoveryTask{text: task, model: DiscoveryModel, exec: r.exec, planner: planner}, b, r.log, registry)
+		return runDiscoveryTask(ctx, discoveryTask{text: task, model: DiscoveryModel, exec: r.exec, planner: planner, contract: r.contract}, b, r.log, registry)
 	}
 	return r
 }
@@ -366,7 +367,7 @@ func TestStreamingDiscoveryChangeEffectRequiresHumanApproval(t *testing.T) {
 			if name == "by strategy" {
 				desktop.nodes[3].Name = "confirm creation"
 			}
-			r := newLineRun(t, desktop, lineTurns(StreamLineTurn{Chunks: []string{"observe\n", line + "\n"}}), nil)
+			r := newLineRun(t, desktop, lineTurns(StreamLineTurn{Chunks: []string{"observe\n"}}, StreamLineTurn{Chunks: []string{line + "\n"}}), nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			finished := make(chan error, 1)
@@ -502,12 +503,13 @@ func TestStreamedLinesStopAfterAFailureOrReplan(t *testing.T) {
 
 func TestStreamedClickResolvesToTheNamedControl(t *testing.T) {
 	desktop := newFakeStreamingDesktop(t, false)
-	provider := lineTurns(StreamLineTurn{Chunks: []string{"click 5 5\n"}}, StreamLineTurn{Chunks: []string{"observe\nclick 5 25\n"}}, StreamLineTurn{Chunks: []string{"ok\n"}})
+	provider := lineTurns(StreamLineTurn{Chunks: []string{"click 5 5\n"}}, StreamLineTurn{Chunks: []string{"observe\nclick 5 5\n"}}, StreamLineTurn{Chunks: []string{"click 5 25\n"}}, StreamLineTurn{Chunks: []string{"ok\n"}})
 	r := newLineRun(t, desktop, provider, nil)
 	if _, _, err := r.run(context.Background(), "search the member"); err != nil {
 		t.Fatal(err)
 	}
-	// The first click has no observation to resolve against.
+	// The first two clicks point at a screen the model has not been shown: the
+	// second one's capture was taken while its answer was being written.
 	if got := desktop.acted(); len(got) != 1 || got[0].TargetID != "n-search" || got[0].Kind != "press" || got[0].X != nil {
 		t.Fatalf("actions = %+v", got)
 	}

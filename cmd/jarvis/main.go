@@ -668,6 +668,7 @@ func runDiscover(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, 
 		Model:         opts.model,
 		BaseURL:       opts.baseURL,
 		Fixture:       opts.fixture,
+		ContractPath:  opts.contract,
 		TimeoutMS:     durationToTimeoutMS(opts.timeout),
 	})
 	if err != nil {
