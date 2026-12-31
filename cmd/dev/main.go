@@ -111,8 +111,19 @@ func run() (runErr error) {
 		if _, err := os.Stat(filepath.Join(*manvi, "manvi", "go.mod")); err != nil {
 			return fmt.Errorf("Manvi checkout missing: %w", err)
 		}
-		text := fmt.Sprintf("go 1.27.5\nuse (\n .\n %q\n)\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => %q\n", filepath.Join(*manvi, "manvi"), filepath.Join(*manvi, "manvi"))
-		return os.WriteFile(filepath.Join(root, "go.work"), []byte(text), 0600)
+		var b strings.Builder
+		b.WriteString("go 1.27.5\nuse (\n .\n")
+		fmt.Fprintf(&b, " %q\n", filepath.Join(*manvi, "manvi"))
+		dcMod := filepath.Join(*dc, "backend", "go_orchestrator")
+		if _, err := os.Stat(filepath.Join(dcMod, "go.mod")); err == nil {
+			fmt.Fprintf(&b, " %q\n", dcMod)
+		}
+		if _, err := os.Stat(filepath.Join(*gusset, "go.mod")); err == nil {
+			fmt.Fprintf(&b, " %q\n", *gusset)
+		}
+		b.WriteString(")\n")
+		fmt.Fprintf(&b, "replace github.com/bharathvbcr/Manvi/manvi v0.0.0 => %q\n", filepath.Join(*manvi, "manvi"))
+		return os.WriteFile(filepath.Join(root, "go.work"), []byte(b.String()), 0600)
 	}
 	switch action {
 	case "bootstrap":

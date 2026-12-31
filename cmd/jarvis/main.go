@@ -511,9 +511,14 @@ func runMemoryExportOverlay(ctx context.Context, rawOpts any, _ []string, _ io.R
 }
 
 func validateWatchFlags(w runWatchFlags, maxTimeout time.Duration) (app.AgentMode, error) {
-	mode, err := resolveAgentMode(w.yolo)
+	mode, err := resolveWatchAgentMode(w.yolo, w.floor)
 	if err != nil {
 		return "", &exitError{code: exitUsage, err: err}
+	}
+	if mode == app.AgentModeFloor {
+		if err := app.CheckFloorEngineLinked(); err != nil {
+			return "", &exitError{code: exitRefused, err: err}
+		}
 	}
 	if w.timeout < 0 || (w.timeoutSet && w.timeout == 0) {
 		return "", &exitError{code: exitUsage, err: errors.New("--timeout must be positive")}
@@ -807,7 +812,12 @@ func watchAndExport(ctx context.Context, a *app.App, id string, mode app.AgentMo
 // newWatchOptions starts reading stdin for a watch: answer lines in yolo events
 // mode, operator commands otherwise. It may be used for several runs in turn.
 func newWatchOptions(ctx context.Context, mode app.AgentMode, w runWatchFlags, poll, cancelGrace time.Duration, stdin io.Reader, stdout, stderr io.Writer) watchOptions {
-	o := watchOptions{events: w.events, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace}
+	o := watchOptions{events: w.events, mode: mode, stdout: stdout, stderr: stderr, poll: poll, gateTimeout: w.gateTimeout, cancelGrace: cancelGrace}
+	if mode == app.AgentModeFloor {
+		o.floorEvaluator = app.NewFloorClient(app.PolicyDocument{
+			GateProfile: app.GateProfileFloor,
+		}, app.DefaultFloorTimeout)
+	}
 	switch {
 	case w.events:
 		if mode == app.AgentModeYolo {
