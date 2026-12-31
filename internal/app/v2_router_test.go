@@ -28,7 +28,7 @@ import (
 func setupV2TestRoot(t *testing.T, allowedHosts, allowedBinaries, allowedDigests []string) (string, string) {
 	t.Helper()
 	root := t.TempDir()
-	for _, dir := range []string{"policies", "profiles", "scenarios", "capabilities"} {
+	for _, dir := range []string{"policies", "profiles", "scenarios", "capabilities", "work"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +62,7 @@ func setupV2TestRoot(t *testing.T, allowedHosts, allowedBinaries, allowedDigests
 		policy.SchemaVersion = 2
 		policy.ScriptPolicy = &ScriptPolicy{AllowedHosts: allowedHosts, AllowedBinaries: allowedBinaries, AllowedScriptDigests: allowedDigests}
 		if len(allowedBinaries) > 0 {
-			policy.ScriptPolicy.AllowedRoots = []string{root}
+			policy.ScriptPolicy.AllowedRoots = []string{filepath.Join(root, "work")}
 		}
 	}
 	rawPolicy, err := json.MarshalIndent(policy, "", "  ")

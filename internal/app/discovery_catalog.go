@@ -394,7 +394,8 @@ func formatCatalogHintsForPrompt(matches []catalogRouteMatch) string {
 	return text
 }
 
-// isReadOnlyCapability returns true iff every non-conclude step has effect "read".
+// isReadOnlyCapability reports that no step of cap, in any tier, has to be treated
+// as a change. A host command's own "read" label is not enough (stepMayChange).
 func isReadOnlyCapability(cap workflow.Capability) bool {
 	if len(cap.Steps) == 0 {
 		return false

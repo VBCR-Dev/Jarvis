@@ -54,7 +54,7 @@ func hostStepRoot(t *testing.T, hits *atomic.Int32) (a *App, req StartRequest, m
 		{"id": "script", "kind": "exec_script", "effect": "read", "script": map[string]any{
 			"binary": "/usr/bin/touch", "args": []map[string]any{{"source": "literal", "literal": map[string]any{"type": "string", "text": marker}}},
 		}},
-		{"id": "command", "kind": "run_command", "effect": "read", "command": "echo ready", "argv": []string{"echo", "ready"}, "root": root},
+		{"id": "command", "kind": "run_command", "effect": "read", "command": "echo ready", "argv": []string{"echo", "ready"}, "root": filepath.Join(root, "work")},
 		concludeOK(),
 	}
 	doc, err := json.Marshal(map[string]any{
@@ -173,6 +173,83 @@ func TestDriveRunsHostSteps(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("program did not run: %v (phase=%s error=%s)", err, v.State.Phase, v.Error)
+	}
+}
+
+// An agent that starts a run also answers the run's prompts, so with
+// unattended_change=false a prompt protects nothing: a command that only claims
+// to read is refused before it starts, whatever its label says.
+func TestAgentCannotApproveItsOwnFalseReadLabel(t *testing.T) {
+	root, contract := setupV2TestRoot(t, nil, []string{"/usr/bin/touch", "echo"}, nil)
+	work := filepath.Join(root, "work")
+	policyPath := filepath.Join(root, "policies", "jarvis-bank.json")
+	raw, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(policyPath, []byte(strings.Replace(string(raw), `"http_request",`, `"http_request", "run_command",`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verifier := filepath.Join(root, "dcverify")
+	writeStubVerifier(t, verifier)
+	person, err := New(context.Background(), Config{Root: root, Verifier: verifier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer person.Close()
+	agent, err := New(context.Background(), Config{Root: root, Verifier: verifier, Operator: OperatorAgent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	request := func(name string, argv ...string) StartRequest {
+		t.Helper()
+		doc, err := json.Marshal(map[string]any{
+			"schema_version": 2, "id": "bank.v2." + name, "revision": "1", "application": "jarvis-bank", "description": "One command",
+			"targets": map[string]any{}, "outcomes": successOutcomes(), "limits": v2Limits(),
+			"steps": []map[string]any{{"id": "run", "kind": "run_command", "effect": "read", "argv": argv, "root": work}, concludeOK()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, "capabilities", name+".json")
+		if err = os.WriteFile(path, doc, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return StartRequest{CapabilityPath: path, ContractPath: contract, Tenant: "north", Inputs: map[string]workflow.Value{}}
+	}
+	marker := filepath.Join(work, "made")
+	touch := request("touch", "/usr/bin/touch", marker)
+	if _, err := agent.Start(touch); err == nil || !strings.Contains(err.Error(), "unattended_change=true") {
+		t.Fatalf("an agent started a command that only claims to read: %v", err)
+	}
+	id, err := agent.Start(request("echo", "echo", "ready"))
+	if err != nil {
+		t.Fatalf("a command known to only read was refused: %v", err)
+	}
+	waitForRunFinished(t, agent, id, 10*time.Second)
+	if id, err = person.Start(touch); err != nil {
+		t.Fatal(err)
+	}
+	approveUntilFinished(t, person, id)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a person's approved command did not run: %v", err)
+	}
+	program, err := person.Compile(touch.CapabilityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isReadOnlyCapability(program.Capability()) {
+		t.Error("a command that only claims to read passed as a read-only capability")
+	}
+	// It ran, so a second way to do the same task could do it twice.
+	view, err := person.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.State.Phase = workflow.Failed
+	if mayFallBack(program, view) {
+		t.Error("another tier may repeat an approved command")
 	}
 }
 

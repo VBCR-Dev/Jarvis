@@ -351,6 +351,19 @@ func TestFormatGatePromptFallbackWhenMetadataMissing(t *testing.T) {
 	})
 }
 
+// The effect label is the artifact's own claim, so the prompt has to show what
+// would run.
+func TestFormatGatePromptShowsWhatWillRun(t *testing.T) {
+	v := view(workflow.AwaitingApproval, 1, "act-1", "obs-1")
+	v.State.StepIndex = 0
+	v.Capability.Steps = []workflow.Step{{ID: "s1", Kind: "exec_script", Effect: "read", Script: &workflow.ExecScriptSpec{
+		Binary: "/usr/bin/git", Args: []workflow.Ref{{Source: "literal", Literal: workflow.Value{Type: "string", Text: "push"}}},
+	}}}
+	if got := formatGatePrompt(v); !strings.Contains(got, "\n  command: [\"/usr/bin/git\" \"push\"]\n") {
+		t.Fatalf("the prompt hides the command:\n%s", got)
+	}
+}
+
 func TestOperatorLineIgnoresBlankLines(t *testing.T) {
 	h, stderr := operatorRun(t, true, "", "   ", "\t", "cancel")
 	if got := strings.Join(h.kinds(), ","); got != "cancel" {

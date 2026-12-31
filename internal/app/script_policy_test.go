@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -98,14 +99,71 @@ func TestScriptPolicyNarrowingIsCumulative(t *testing.T) {
 // step too: both ask the same gate.
 func TestHostPlaneCommandsMeetJarvisDenyRules(t *testing.T) {
 	root := t.TempDir()
-	runner := hostPolicy(root).newScriptRunner()
+	runner := hostPolicy(root).newScriptRunner(t.TempDir())
 	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root, Argv: []string{"cat", filepath.Join(root, ".local", "state.json")}}
 	decision, rec := runner.Check(context.Background(), step, computer.PrivacyPolicy{})
 	if decision != computer.SafetyDeny || rec.PolicyRule != "script.injection.sensitive_state" {
 		t.Fatalf("decision = %s, rule = %s", decision, rec.PolicyRule)
 	}
-	if (PolicyDocument{}).newScriptRunner() != nil || (PolicyDocument{}).offDesktopPolicy() != nil {
+	if (PolicyDocument{}).newScriptRunner(root) != nil || (PolicyDocument{}).offDesktopPolicy() != nil {
 		t.Fatal("a policy without script_policy got a host-plane runner")
+	}
+}
+
+// A program that reads a folder reads what is in it, so a folder that holds
+// private state is as private as the state.
+func TestHostStepsStayOutOfPrivateState(t *testing.T) {
+	product, work := t.TempDir(), t.TempDir()
+	for _, dir := range []string{".local/inputs", "docs", "evidence"} {
+		if err := os.MkdirAll(filepath.Join(product, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(work, "link")
+	if err := os.Symlink(filepath.Join(product, ".local"), link); err != nil {
+		t.Skip(err)
+	}
+	for root, ok := range map[string]bool{
+		product: false, filepath.Dir(product): false, filepath.Join(product, "evidence"): false, link: false,
+		filepath.Join(product, "docs"): true, work: true,
+	} {
+		if err := (&ScriptPolicy{AllowedRoots: []string{root}}).keepsOutOfPrivateState(product); (err == nil) != ok {
+			t.Errorf("allowed_roots %s: %v, want admitted=%v", root, err, ok)
+		}
+	}
+	doc := hostPolicy(work)
+	doc.ScriptPolicy.AllowedBinaries = []string{"grep", "cat"}
+	runner := doc.newScriptRunner(product)
+	up, err := filepath.Rel(work, product)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		argv []string
+		want computer.SafetyDecision
+	}{
+		{[]string{"grep", "-rh", "hunter", "."}, computer.SafetyAllow},
+		{[]string{"grep", "-rh", "hunter", filepath.Join(product, "docs")}, computer.SafetyAllow},
+		{[]string{"grep", "-rh", "hunter", product}, computer.SafetyDeny},
+		{[]string{"grep", "-rh", "hunter", up}, computer.SafetyDeny},
+		{[]string{"grep", "-rh", "hunter", "/"}, computer.SafetyDeny},
+		{[]string{"grep", "-rh", "hunter", strings.ToUpper(product)}, computer.SafetyDeny},
+		{[]string{"grep", "--file=" + product, "x"}, computer.SafetyDeny},
+		{[]string{"grep", "-f" + product, "x"}, computer.SafetyDeny},
+		{[]string{"cat", "link/inputs/vani.json"}, computer.SafetyDeny},
+	} {
+		step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: work, Argv: tc.argv}
+		got, rec := runner.Check(context.Background(), step, computer.PrivacyPolicy{})
+		if got != tc.want || strings.Contains(rec.Reason, product) {
+			t.Errorf("%q: %s %s (%s), want %s", tc.argv, got, rec.PolicyRule, rec.Reason, tc.want)
+		}
+	}
+	// State that turned up in the folder after the policy was loaded.
+	if err := os.Mkdir(filepath.Join(work, ".local"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := runner.Check(context.Background(), workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: work, Argv: []string{"grep", "-rh", "hunter"}}, computer.PrivacyPolicy{}); got != computer.SafetyDeny {
+		t.Errorf("a recursive read of a folder with private state: %s", got)
 	}
 }
 
@@ -145,6 +203,9 @@ func TestGateExecScriptsJudgesTheRealArguments(t *testing.T) {
 	err := doc.gateExecScripts(context.Background(), fromInput, inputs(secretPath), root)
 	if err == nil || strings.Contains(err.Error(), "id_secret_name") {
 		t.Fatalf("err = %v, want a refusal that does not repeat the input", err)
+	}
+	if err := doc.gateExecScripts(context.Background(), fromInput, inputs(root), root); err == nil || strings.Contains(err.Error(), root) {
+		t.Fatalf("err = %v, want a refusal of the folder that holds private state", err)
 	}
 	doc.ScriptPolicy.AllowedArgvPatterns = []string{"cat notes.txt"}
 	if err := doc.gateExecScripts(context.Background(), fromInput, inputs("other.txt"), root); err == nil {
@@ -195,7 +256,7 @@ func TestScriptDispositionsFollowTheDispatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			run, err := computer.StartRun(context.Background(), computer.RunOptions{Program: program, Desktop: stubDesktop{}, Session: session, ScriptRunner: doc.newScriptRunner(), OnRecord: recorder.Record})
+			run, err := computer.StartRun(context.Background(), computer.RunOptions{Program: program, Desktop: stubDesktop{}, Session: session, ScriptRunner: doc.newScriptRunner(t.TempDir()), OnRecord: recorder.Record})
 			if err != nil {
 				t.Fatal(err)
 			}

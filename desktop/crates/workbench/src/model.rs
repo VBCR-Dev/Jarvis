@@ -366,6 +366,9 @@ pub struct RunSnapshot {
     pub offset: Option<usize>,
     #[serde(default)]
     pub pending_action_id: String,
+    /// What the step that waits for approval will do, one line each.
+    #[serde(default, deserialize_with = "null_vec")]
+    pub pending_detail: Vec<String>,
     pub capability: Option<Capability>,
     pub matching: Option<MatchDiagnostics>,
     #[serde(default)]
@@ -475,16 +478,41 @@ impl RunSnapshot {
             && self.state.epoch > 0
     }
 
+    /// Whether the pending step runs on the host: a command, a script or a
+    /// request. Its gate is bound to the step itself, because no control on the
+    /// screen stands for it.
+    fn pending_host_step(&self) -> bool {
+        self.capability
+            .as_ref()
+            .and_then(|capability| capability.steps.get(self.state.step_index))
+            .is_some_and(|step| {
+                matches!(
+                    step.kind.as_str(),
+                    "run_command"
+                        | "run_applescript"
+                        | "run_browser_script"
+                        | "exec_script"
+                        | "http_request"
+                )
+            })
+    }
+
     pub fn approval(&self, kind: &str) -> Result<Control, String> {
         let o = &self.state.observation;
+        let targeted = if self.pending_host_step() {
+            // Approving is for a person who was shown what would run.
+            o.matches == 0
+                && o.target_id.is_empty()
+                && (kind != "approve" || !self.pending_detail.is_empty())
+        } else {
+            o.actionable && o.matches == 1 && !o.target_id.is_empty()
+        };
         if !self.bound()
             || self.state.phase != "awaiting_approval"
             || self.pending_action_id.is_empty()
             || !o.complete
-            || !o.actionable
-            || o.matches != 1
+            || !targeted
             || o.id.is_empty()
-            || o.target_id.is_empty()
             || !matches!(kind, "approve" | "deny")
         {
             return Err("The current snapshot does not contain a bound approval request.".into());

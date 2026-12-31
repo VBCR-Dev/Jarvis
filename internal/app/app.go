@@ -164,10 +164,12 @@ type RunTimings struct {
 }
 
 type RunView struct {
-	Admission           computer.AttachmentReadiness   `json:"admission"`
-	RunID               string                         `json:"run_id"`
-	State               workflow.State                 `json:"state"`
-	PendingActionID     string                         `json:"pending_action_id"`
+	Admission       computer.AttachmentReadiness `json:"admission"`
+	RunID           string                       `json:"run_id"`
+	State           workflow.State               `json:"state"`
+	PendingActionID string                       `json:"pending_action_id"`
+	// PendingDetail is StepDetail of the step that waits for approval.
+	PendingDetail       []string                       `json:"pending_detail,omitempty"`
 	ProgramGeneration   uint64                         `json:"program_generation"`
 	Capability          workflow.Capability            `json:"capability"`
 	EvidenceDir         string                         `json:"evidence_dir"`
@@ -1072,7 +1074,7 @@ func (a *App) executeTier(ctx context.Context, e *runEntry, p *workflow.Program,
 		Desktop:           desktop,
 		Session:           session,
 		Privacy:           privacy,
-		ScriptRunner:      binding.Policy.newScriptRunner(),
+		ScriptRunner:      binding.Policy.newScriptRunner(a.cfg.Root),
 		OffDesktop:        binding.Policy.offDesktopPolicy(),
 		OnRecord:          onRecord,
 		Assisted:          req.Assisted,
@@ -1479,6 +1481,9 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
 		if program != nil {
 			v.PendingActionID = v.State.ActionID(program)
+		}
+		if v.State.Phase == workflow.AwaitingApproval {
+			v.PendingDetail = StepDetail(v.Capability.Steps[v.State.StepIndex])
 		}
 		if v.Observation != nil {
 			diagnostic := computer.Diagnose(v.Capability.Targets[v.Capability.Steps[v.State.StepIndex].Target], *v.Observation)

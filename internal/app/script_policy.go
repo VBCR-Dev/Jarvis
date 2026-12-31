@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -359,9 +360,179 @@ func validateHostStep(step workflow.Step, sp *ScriptPolicy) error {
 	return nil
 }
 
+// stepMayChange reports whether running step has to be treated as a change: refused
+// unattended unless the policy allows unattended changes, never called read-only,
+// and never repeated by another tier. The effect label of a command, an
+// AppleScript or a browser script is the artifact's own claim, so such a step
+// counts as a read only when the safety gate would run it unasked. A prompt the
+// gate raises would be answered by the agent that started the run. sp adds the
+// policy's always_confirm_binaries; it may be nil.
+func stepMayChange(step workflow.Step, sp *ScriptPolicy) bool {
+	if step.MayChange() || !step.IsScript() {
+		return step.MayChange()
+	}
+	argv := step.Argv
+	if len(argv) == 0 {
+		argv = strings.Fields(step.Command)
+	}
+	if step.Kind == "run_command" && len(argv) == 0 {
+		return true
+	}
+	binary := ""
+	if len(argv) > 0 {
+		binary = argv[0]
+	}
+	var cfg computer.SafetyGateConfig
+	if sp != nil {
+		cfg.AlwaysConfirmBinaries = sp.AlwaysConfirmBinaries
+	}
+	return computer.NewSafetyGate(cfg).Evaluate(step, binary, shellLine(argv)).Decision != computer.SafetyAllow
+}
+
+// privateLocations are the places no host-plane step may read: this
+// installation's private state and the credential stores of the account.
+func privateLocations(productRoot string) []string {
+	out := []string{
+		filepath.Join(productRoot, ".local"),
+		filepath.Join(productRoot, ".devcouncil"),
+		filepath.Join(productRoot, "evidence", "private"),
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		for _, name := range defaultDeniedSandboxSegments {
+			out = append(out, filepath.Join(home, name))
+		}
+	}
+	return out
+}
+
+// followed is path with links resolved, as far as it exists.
+func followed(path string) string {
+	path = filepath.Clean(path)
+	rest := ""
+	for dir := path; ; {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(real, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return path
+		}
+		dir, rest = parent, filepath.Join(filepath.Base(dir), rest)
+	}
+}
+
+// pathWithin compares without case, so that a file system which ignores it
+// cannot be asked for a private place by another spelling.
+func pathWithin(path, dir string) bool {
+	rel, err := filepath.Rel(strings.ToLower(dir), strings.ToLower(path))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// reachesPrivateState reports a path that is, is inside, or holds private state. A
+// program told to read a folder reads what is under it, without naming it.
+func reachesPrivateState(path string, private []string) bool {
+	path = followed(path)
+	if pathHitsDefaultDenied(path) {
+		return true
+	}
+	for _, place := range private {
+		if place = followed(place); pathWithin(path, place) || pathWithin(place, path) {
+			return true
+		}
+	}
+	for _, name := range defaultDeniedSandboxSegments {
+		if _, err := os.Lstat(filepath.Join(path, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// keepsOutOfPrivateState refuses a working folder that holds private state. It
+// looks at the disk, so it is asked whenever a binding is loaded.
+func (sp *ScriptPolicy) keepsOutOfPrivateState(productRoot string) error {
+	if sp == nil {
+		return nil
+	}
+	private := privateLocations(productRoot)
+	for _, root := range sp.AllowedRoots {
+		if reachesPrivateState(root, private) {
+			return fmt.Errorf("script_policy allowed_roots entry %q holds or reaches private state or credentials; name a folder without them", root)
+		}
+	}
+	return nil
+}
+
+// argumentPaths is what a program may read arg as a path: the argument, the value
+// of an option written with "=" or right after its letter, and a file named
+// after "@".
+func argumentPaths(arg string) []string {
+	out := []string{arg}
+	if _, value, ok := strings.Cut(arg, "="); ok {
+		out = append(out, value)
+	}
+	if strings.HasPrefix(arg, "-") {
+		if i := strings.IndexAny(arg, "./~"); i > 0 {
+			out = append(out, arg[i:])
+		}
+		if len(arg) > 2 {
+			out = append(out, arg[2:])
+		}
+	}
+	for _, path := range slices.Clone(out) {
+		if rest, ok := strings.CutPrefix(path, "@"); ok {
+			out = append(out, rest)
+		}
+	}
+	return out
+}
+
+var errPrivateArgument = errors.New("the command names a path that holds or reaches private state or credentials")
+
+// refusePrivateArguments holds the arguments of a program started in dir to what
+// it may read.
+func refusePrivateArguments(dir string, args, private []string) error {
+	for _, arg := range args {
+		for _, path := range argumentPaths(arg) {
+			if path == "" || strings.ContainsRune(path, 0) {
+				continue
+			}
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(dir, path)
+			}
+			if reachesPrivateState(path, private) {
+				return errPrivateArgument
+			}
+		}
+	}
+	return nil
+}
+
+// runnerGate is the command gate of the run_* steps, which also keeps their
+// folder and their arguments out of private state.
+type runnerGate struct {
+	computer.CommandPolicyGate
+	private []string
+}
+
+func (g runnerGate) CheckCommand(ctx context.Context, req computer.CommandPolicyRequest) (computer.CommandPolicyDecision, error) {
+	decision, err := g.CommandPolicyGate.CheckCommand(ctx, req)
+	if err != nil || decision.Blocked() {
+		return decision, err
+	}
+	words := shellWords(req.Command)
+	if len(words) > 0 {
+		words[0] = "." // the program itself is held to allowed_binaries
+	}
+	if err := refusePrivateArguments(req.Root, words, g.private); err != nil {
+		return computer.CommandPolicyDecision{Action: "deny", Rule: "script.private_state", Severity: "hard", Reason: err.Error()}, nil
+	}
+	return decision, nil
+}
+
 // newScriptRunner runs the run_* steps of a policy. It is nil without a script
 // policy, and the runner then refuses all of them.
-func (p PolicyDocument) newScriptRunner() *computer.ScriptRunner {
+func (p PolicyDocument) newScriptRunner(productRoot string) *computer.ScriptRunner {
 	sp := p.ScriptPolicy
 	if sp == nil {
 		return nil
@@ -376,7 +547,7 @@ func (p PolicyDocument) newScriptRunner() *computer.ScriptRunner {
 		UnattendedChange:      p.UnattendedChange,
 		MaxOutputBytes:        sp.MaxOutputBytes,
 		TimeoutSeconds:        sp.TimeoutSeconds,
-	}, newCommandGate())
+	}, runnerGate{newCommandGate(), privateLocations(productRoot)})
 }
 
 // offDesktopPolicy bounds http_request and exec_script. It is nil without a
@@ -415,6 +586,14 @@ func (p PolicyDocument) gateExecScripts(ctx context.Context, program *workflow.P
 			}
 			argv = append(argv, value.Display())
 		}
+		// exec_script starts its program in this process's own folder.
+		dir, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		if err := refusePrivateArguments(dir, argv[1:], privateLocations(root)); err != nil {
+			return fmt.Errorf("step %s: %w", step.ID, err)
+		}
 		allowed := slices.Clone(p.ScriptPolicy.AllowedArgvPatterns)
 		if len(allowed) == 0 {
 			allowed = []string{step.Script.Binary, step.Script.Binary + " *"}
@@ -448,4 +627,38 @@ func shellLine(argv []string) string {
 		words[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 	}
 	return strings.Join(words, " ")
+}
+
+// shellWords is the argv that shellLine spelled, or the words of a plain line.
+func shellWords(line string) []string {
+	var words []string
+	var word strings.Builder
+	started, quoted := false, false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case quoted && c == '\'':
+			quoted = false
+		case quoted:
+			word.WriteByte(c)
+		case c == '\'':
+			quoted, started = true, true
+		case c == '\\' && i+1 < len(line):
+			i++
+			word.WriteByte(line[i])
+			started = true
+		case c == ' ' || c == '\t':
+			if started {
+				words = append(words, word.String())
+				word.Reset()
+				started = false
+			}
+		default:
+			word.WriteByte(c)
+			started = true
+		}
+	}
+	if started {
+		words = append(words, word.String())
+	}
+	return words
 }

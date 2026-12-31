@@ -132,7 +132,6 @@ type SandboxPolicy struct {
 	ReadPaths       []string            `json:"read_paths,omitempty"`
 	WritePaths      []string            `json:"write_paths,omitempty"`
 	AllowedBinaries []string            `json:"allowed_binaries,omitempty"`
-	AllowedCommands []string            `json:"allowed_commands,omitempty"`
 	NetworkMode     string              `json:"network_mode,omitempty"`
 	NetworkEgress   []NetworkEgressRule `json:"network_egress,omitempty"`
 	DeniedPaths     []string            `json:"denied_paths,omitempty"`
@@ -416,7 +415,6 @@ func (s SandboxPolicy) validate() error {
 	if len(s.ReadPaths) > maxSandboxEntries ||
 		len(s.WritePaths) > maxSandboxEntries ||
 		len(s.AllowedBinaries) > maxSandboxEntries ||
-		len(s.AllowedCommands) > maxSandboxEntries ||
 		len(s.NetworkEgress) > maxSandboxEntries ||
 		len(s.DeniedPaths) > maxSandboxEntries ||
 		len(s.AllowedOrigins) > maxSandboxEntries {

@@ -283,12 +283,9 @@ func mayFallBack(p *workflow.Program, view RunView) bool {
 	default:
 		return false
 	}
-	if !mayChange(p.Capability().Steps) {
-		return true
-	}
 	reads := map[string]bool{}
 	for _, step := range p.Capability().Steps {
-		reads[step.ID] = !step.MayChange()
+		reads[step.ID] = !stepMayChange(step, nil)
 	}
 	for _, record := range view.Records {
 		event := record.Event
@@ -311,7 +308,7 @@ func mayFallBack(p *workflow.Program, view RunView) bool {
 }
 
 func mayChange(steps []workflow.Step) bool {
-	return slices.ContainsFunc(steps, func(s workflow.Step) bool { return s.Kind != "conclude" && s.MayChange() })
+	return slices.ContainsFunc(steps, func(s workflow.Step) bool { return s.Kind != "conclude" && stepMayChange(s, nil) })
 }
 
 // acquireDesktop claims the interactive desktop for a run that was admitted

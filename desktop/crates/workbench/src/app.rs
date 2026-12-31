@@ -4445,7 +4445,11 @@ impl Workbench {
                 if let Some(capability) = &run.capability
                     && let Some(step) = capability.steps.get(run.state.step_index)
                 {
-                    ui.strong(format!("{} → {}", step.kind, step.target));
+                    if step.target.is_empty() {
+                        ui.strong(&step.kind);
+                    } else {
+                        ui.strong(format!("{} → {}", step.kind, step.target));
+                    }
                     if !step.effect.is_empty() {
                         let (fill, text) = if step.effect == "change" {
                             (
@@ -4474,6 +4478,10 @@ impl Workbench {
                     ui.strong("Pending action approval");
                 }
             });
+            // The effect label is the capability's own claim; this is what would run.
+            for line in &run.pending_detail {
+                ui.monospace(line);
+            }
             ui.small("Review the target and captured state before approving this one action.");
             if let Some(observation) = &run.observation {
                 ui.separator();
@@ -7649,6 +7657,41 @@ mod tests {
             input.try_recv().is_err(),
             "duplicate click must not submit another grant"
         );
+    }
+
+    #[test]
+    fn a_host_step_can_be_approved_or_denied_without_a_target() {
+        // The gates a Go run raises: a script decision, and the preflight of a
+        // request, which is not even marked actionable.
+        for (kind, id, actionable) in [
+            ("run_command", "script-decision:0123456789abcdef", true),
+            ("exec_script", "run-1:s1:dispatch:1:preflight", false),
+            ("http_request", "run-1:s1:dispatch:1:preflight", false),
+        ] {
+            let gate = json!({
+                "run_id":"run-1","finished":false,"pending_action_id":"run-1:s1:dispatch:1","records":[],
+                "pending_detail":["command: [\"git\" \"push\"]"],
+                "state":{"run_id":"run-1","session_id":"run-1:headless","epoch":1,"sequence":2,"phase":"awaiting_approval","step_index":0,
+                    "observation":{"id":id,"target_id":"","matches":0,"complete":true,"actionable":actionable}},
+                "capability":{"schema_version":2,"id":"x","revision":"1","description":"","parameters":null,"targets":{},
+                    "steps":[{"id":"s1","kind":kind,"effect":"read"}]}
+            });
+            let run: RunSnapshot = serde_json::from_value(gate.clone()).unwrap();
+            for answer in ["approve", "deny"] {
+                let control = run.approval(answer).unwrap();
+                assert_eq!(control.observation_id, id);
+                assert_eq!(control.action_id, "run-1:s1:dispatch:1");
+            }
+            let mut unseen: RunSnapshot = serde_json::from_value(gate.clone()).unwrap();
+            unseen.pending_detail.clear();
+            assert!(unseen.approval("approve").is_err());
+            assert!(unseen.approval("deny").is_ok());
+            // A step on the screen still needs its one control.
+            let mut pressed: RunSnapshot = serde_json::from_value(gate).unwrap();
+            pressed.capability.as_mut().unwrap().steps[0].kind = "press".into();
+            assert!(pressed.approval("approve").is_err());
+            assert!(pressed.approval("deny").is_err());
+        }
     }
 
     #[test]

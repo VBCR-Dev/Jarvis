@@ -281,7 +281,7 @@ func TestServeCommandGateAndScriptRunnerEndToEnd(t *testing.T) {
 			},
 		},
 	}
-	runner := binding.Policy.newScriptRunner()
+	runner := binding.Policy.newScriptRunner(t.TempDir())
 	if runner == nil {
 		t.Fatal("expected non-nil ScriptRunner for schema v2 policy")
 	}
@@ -455,7 +455,7 @@ func TestScriptChangeEffectApprovalAndAgentRefusal(t *testing.T) {
 				t.Fatalf("Compile failed: %v", err)
 			}
 
-			runner := policy.newScriptRunner()
+			runner := policy.newScriptRunner(t.TempDir())
 			executed := false
 			runner.AppleScriptExec = func(_ context.Context, _, _, _ string, _ []string, _ int) ([]byte, []byte, int, error) {
 				executed = true
@@ -599,7 +599,7 @@ func TestHybridGUIScriptRunEvidenceBundleAndVerify(t *testing.T) {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
 
-	runner := policyDoc.newScriptRunner()
+	runner := policyDoc.newScriptRunner(t.TempDir())
 	handle, err := computer.StartRun(context.Background(), computer.RunOptions{
 		Program:      prog,
 		Inputs:       map[string]workflow.Value{},

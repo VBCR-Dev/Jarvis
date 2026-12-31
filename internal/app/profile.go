@@ -193,6 +193,9 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 			return out, fmt.Errorf("profile script_policy: %w", err)
 		}
 	}
+	if err = policy.ScriptPolicy.keepsOutOfPrivateState(a.cfg.Root); err != nil {
+		return out, err
+	}
 	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
 	paths := p.Overlays
 	if p.Overlay != "" {
@@ -298,7 +301,7 @@ func validateSteps(steps []workflow.Step, targets map[string]workflow.Selector, 
 		if !policy.AllowsEffect(step.Effect) {
 			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
 		}
-		if step.MayChange() && !policy.UnattendedChange && unattended {
+		if unattended && !policy.UnattendedChange && stepMayChange(step, policy.ScriptPolicy) {
 			return fmt.Errorf("step %s requires unattended_change=true for unattended execution", step.ID)
 		}
 		if step.Kind == "key_chord" && step.Effect != "change" {

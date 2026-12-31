@@ -492,8 +492,9 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 }
 
 // formatGatePrompt renders the interactive prompt shown on stderr at a human
-// gate, enriching the raw gate header with pending step, target selector, and
-// selector match diagnostics whenever available on the RunView.
+// gate, enriching the raw gate header with the pending step, what it will do,
+// its target selector, and selector match diagnostics whenever available on the
+// RunView.
 func formatGatePrompt(v app.RunView) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
@@ -515,6 +516,9 @@ func formatGatePrompt(v app.RunView) string {
 		}
 		if len(stepParts) > 0 {
 			fmt.Fprintf(&b, "  step: %s\n", strings.Join(stepParts, " "))
+		}
+		for _, line := range app.StepDetail(step) {
+			fmt.Fprintf(&b, "  %s\n", line)
 		}
 
 		if step.Target != "" {
