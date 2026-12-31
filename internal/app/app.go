@@ -1299,14 +1299,15 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string            `json:"platform"`
-	Architecture     string            `json:"architecture"`
-	Broker           json.RawMessage   `json:"broker,omitempty"`
-	Error            string            `json:"error,omitempty"`
-	GeminiConfigured bool              `json:"gemini_configured"`
-	Binaries         map[string]bool   `json:"binaries"`
-	BinaryErrors     map[string]string `json:"binary_errors,omitempty"`
-	Qualification    string            `json:"qualification"`
+	Platform         string                        `json:"platform"`
+	Architecture     string                        `json:"architecture"`
+	Broker           json.RawMessage               `json:"broker,omitempty"`
+	Error            string                        `json:"error,omitempty"`
+	GeminiConfigured bool                          `json:"gemini_configured"`
+	Binaries         map[string]bool               `json:"binaries"`
+	BinaryCompat     map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
+	CompatError      string                        `json:"compat_error,omitempty"`
+	Qualification    string                        `json:"qualification"`
 	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
 	// cgo-off build, which is what `dev build` ships), or the failure. A
 	// not_linked engine is a fact about the build, not a fault.
@@ -1331,27 +1332,24 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	d := Diagnostic{
 		Platform:      runtime.GOOS,
 		Architecture:  runtime.GOARCH,
-		Binaries:      map[string]bool{},
-		BinaryErrors:  map[string]string{},
+		Binaries:      map[string]bool{"broker": false, "bank": false, "verifier": false},
 		Qualification: "not_tested",
 	}
-	for _, spec := range []struct {
-		name string
-		path string
-	}{
-		{name: "broker", path: a.cfg.Broker},
-		{name: "bank", path: a.cfg.Bank},
-		{name: "verifier", path: a.cfg.Verifier},
-	} {
-		if err := probeDoctorBinary(ctx, spec.name, spec.path); err != nil {
-			d.Binaries[spec.name] = false
-			d.BinaryErrors[spec.name] = err.Error()
-		} else {
-			d.Binaries[spec.name] = true
+	compatCtx, cancelCompat := context.WithTimeout(ctx, 10*time.Second)
+	compatResults, compatErr := verifyBinariesCompat(compatCtx, []CompatBinaryTarget{
+		{Name: "broker", Path: a.cfg.Broker},
+		{Name: "bank", Path: a.cfg.Bank},
+		{Name: "verifier", Path: a.cfg.Verifier},
+	})
+	cancelCompat()
+	if compatErr != nil {
+		d.CompatError = compatErr.Error()
+	} else {
+		d.BinaryCompat = compatResults
+		for _, name := range []string{"broker", "bank", "verifier"} {
+			res, ok := compatResults[name]
+			d.Binaries[name] = ok && res.OK
 		}
-	}
-	if len(d.BinaryErrors) == 0 {
-		d.BinaryErrors = nil
 	}
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))

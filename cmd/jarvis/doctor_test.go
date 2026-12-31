@@ -3,10 +3,13 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/bharathvbcr/Jarvis/internal/app"
 )
 
 func writeExecutableStub(t *testing.T, path, content string) {
@@ -59,6 +62,7 @@ func TestRunDoctorPassesWhenCoreChecksPassAndHonorsRequireGemini(t *testing.T) {
 	brokerPath := filepath.Join(dir, "broker-stub")
 	bankPath := filepath.Join(dir, "bank-stub")
 	verifierPath := filepath.Join(dir, "verifier-stub")
+	compatPath := filepath.Join(dir, "dc-compat-stub")
 
 	probe := passingProbeJSONForGOOS()
 	brokerScript := "#!/bin/sh\nif [ \"$1\" = \"probe\" ]; then\n  printf '{\"id\":\"probe\",\"ok\":true,\"result\":%s}\\n' '" + probe + "'\n  exit 0\nfi\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n  printf '{\"id\":\"%s\",\"ok\":true,\"result\":%s}\\n' \"$id\" '" + probe + "'\ndone\n"
@@ -67,7 +71,17 @@ func TestRunDoctorPassesWhenCoreChecksPassAndHonorsRequireGemini(t *testing.T) {
 	writeExecutableStub(t, brokerPath, brokerScript)
 	writeExecutableStub(t, bankPath, bankScript)
 	writeExecutableStub(t, verifierPath, verifierScript)
+	compatScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
+  exit 0
+fi
+cat >/dev/null
+printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"broker","path":"%s","ok":true,"status":"compatible","expected":{"protocol_version":1},"reported":{"protocol_version":1},"mismatches":[],"missing_fields":[],"detail":"ok"},{"name":"bank","path":"%s","ok":true,"status":"compatible","expected":{"schema_version":1},"reported":{"schema_version":1},"mismatches":[],"missing_fields":[],"detail":"ok"},{"name":"verifier","path":"%s","ok":true,"status":"compatible","expected":{"schema_version":2,"evidence_schema_versions":[1]},"reported":{"schema_version":2,"evidence_schema_versions":[1]},"mismatches":[],"missing_fields":[],"detail":"ok"}]}\n'
+`, app.CompatProtocolVersion, app.CompatManifestDigest, app.CompatProtocolVersion, app.CompatManifestDigest, brokerPath, bankPath, verifierPath)
+	writeExecutableStub(t, compatPath, compatScript)
 
+	t.Setenv(app.EnvCompatBinary, compatPath)
 	t.Setenv("GEMINI_API_KEY", "")
 	originalArgs := os.Args
 	t.Cleanup(func() { os.Args = originalArgs })
