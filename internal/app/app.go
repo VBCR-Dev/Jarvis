@@ -930,7 +930,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	timings.StartupMillis = time.Since(startupStart).Milliseconds()
 	startupRecorded = true
 	workflowStart := time.Now()
-	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
+	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, ScriptRunner: binding.Policy.newScriptRunner(), OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
 		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		failure = err

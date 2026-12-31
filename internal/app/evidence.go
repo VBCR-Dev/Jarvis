@@ -145,7 +145,9 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if record.Kind == "action_started" {
-		if r.actionIndex(record.ActionID) < 0 {
+		// Checking a script runs nothing, so it is no action. The dispatch that
+		// may follow has an ID of its own.
+		if r.actionIndex(record.ActionID) < 0 && record.Stage != "check_script" {
 			r.appendAction(record.ActionID, "unknown")
 		}
 		if record.RecoveryID != "" && !r.seenRecovery[record.RecoveryID] {
@@ -163,18 +165,30 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		r.bundle.EpochTransitions = append(r.bundle.EpochTransitions, evidence.EpochTransition{Sequence: r.sequence, FromEpoch: record.Event.Epoch, ToEpoch: record.Event.NextEpoch, Reason: record.Event.Kind})
 	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "receipt" {
-		disposition := "unknown"
-		switch record.Event.Delivery {
-		case "sent":
-			disposition = "succeeded"
-		case "not_sent":
-			disposition = "not_dispatched"
-		}
+		disposition := dispositionOf(record.Event.Delivery)
 		i := r.actionIndex(record.ActionID)
 		if i < 0 {
 			return "", errors.New("receipt has no durable action admission")
 		}
 		r.bundle.Actions[i].Disposition = disposition
+	}
+	if record.Kind == "event" && record.Event != nil {
+		disposition := ""
+		switch record.Event.Kind {
+		case "script_completed":
+			disposition = "succeeded"
+		case "script_denied":
+			disposition = "denied"
+		case "script_failed":
+			disposition = dispositionOf(record.Event.Delivery)
+		}
+		if disposition != "" {
+			i := r.actionIndex(record.ActionID)
+			if i < 0 {
+				return "", errors.New("script outcome has no durable action admission")
+			}
+			r.bundle.Actions[i].Disposition = disposition
+		}
 	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete && record.Event.Observation.Matches == 1 {
 		for _, step := range r.program.Capability().Steps {
@@ -233,6 +247,14 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			}
 		}
 	}
+	isScript := (record.Kind == "script_decision" || record.Kind == "script_result") && record.Script != nil
+	refused := isScript && record.Kind == "script_decision" && record.Script.Decision == string(computer.SafetyDeny)
+	if refused && r.actionIndex(record.ActionID) < 0 {
+		r.appendAction(record.ActionID, "denied")
+	}
+	if isScript {
+		r.sequence++
+	}
 	stored, artifacts, err := r.desktopJournal.append(record, r.sequence)
 	if err != nil {
 		return "", err
@@ -248,10 +270,75 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead {
 			r.sequence++
 			facts := factsFromObservation(o)
-			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
+			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: artifactIDs(artifacts)})
 		}
 	}
+	// A decision that lets a script run is an artifact only: its action has not
+	// started yet, and an observation has to name one that has.
+	if isScript && (refused || record.Kind == "script_result") {
+		r.sequence++
+		facts := factsFromScript(*stored.Script)
+		r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{
+			Sequence:      r.sequence,
+			RunID:         r.bundle.RunID,
+			SessionID:     r.bundle.SessionID,
+			Epoch:         record.Epoch,
+			AfterActionID: record.ActionID,
+			Facts:         facts,
+			ArtifactIDs:   artifactIDs(artifacts),
+		})
+	}
 	return framePrefix, nil
+}
+
+// dispositionOf maps what a runner knows of a dispatch onto the bundle's word
+// for it. Anything it does not know is "unknown".
+func dispositionOf(delivery string) string {
+	switch delivery {
+	case "sent":
+		return "succeeded"
+	case "not_sent":
+		return "not_dispatched"
+	case "failed":
+		return "failed"
+	}
+	return "unknown"
+}
+
+func artifactIDs(artifacts []evidence.Artifact) []string {
+	ids := make([]string, 0, len(artifacts))
+	for _, a := range artifacts {
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+func factsFromScript(sc computer.ScriptRecord) map[string]json.RawMessage {
+	facts := map[string]json.RawMessage{}
+	put := func(k string, v any) {
+		if b, err := json.Marshal(v); err == nil {
+			facts[k] = b
+		}
+	}
+	if sc.Decision != "" {
+		put("script.decision", sc.Decision)
+	}
+	if sc.Kind != "" {
+		put("script.kind", sc.Kind)
+	}
+	if sc.ArgvSHA256 != "" {
+		put("script.argv_sha256", sc.ArgvSHA256)
+	}
+	if sc.Executed {
+		put("script.exit_code", sc.ExitCode)
+		if sc.StdoutSHA256 != "" {
+			put("script.stdout_sha256", sc.StdoutSHA256)
+		}
+		if sc.StderrSHA256 != "" {
+			put("script.stderr_sha256", sc.StderrSHA256)
+		}
+	}
+	return facts
 }
 func stepIDFromAction(actionID, runID string) string {
 	prefix := runID + ":"

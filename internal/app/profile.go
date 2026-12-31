@@ -53,6 +53,7 @@ type Profile struct {
 	Kind              string               `json:"kind,omitempty"`
 	InputsApplication string               `json:"inputs_application,omitempty"`
 	Parameters        []workflow.Parameter `json:"parameters,omitempty"`
+	ScriptPolicy      *ScriptPolicy        `json:"script_policy,omitempty"`
 }
 
 func (p Profile) windowMatcher() WindowMatcher {
@@ -185,6 +186,12 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 			return out, fmt.Errorf("binding attempts to widen input policy for %s", target.Name)
 		}
 	}
+	if p.ScriptPolicy != nil {
+		// From here on policy.ScriptPolicy is the tenant's, never the wider base.
+		if policy.ScriptPolicy, err = narrowScriptPolicy(policy.ScriptPolicy, p.ScriptPolicy.narrowing()); err != nil {
+			return out, fmt.Errorf("profile script_policy: %w", err)
+		}
+	}
 	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
 	paths := p.Overlays
 	if p.Overlay != "" {
@@ -250,6 +257,11 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 			return fmt.Errorf("overlay target %s rung %d widens policy with %s", name, i, want.label())
 		}
 	}
+	if o.ScriptPolicy != nil {
+		if _, err := narrowScriptPolicy(policy.ScriptPolicy, overlayNarrowing(*o.ScriptPolicy)); err != nil {
+			return fmt.Errorf("overlay script_policy: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -267,8 +279,14 @@ func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument
 		if !policy.AllowsEffect(step.Effect) {
 			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
 		}
-		if step.Effect == "change" && !policy.UnattendedChange && unattended {
+		if step.MayChange() && !policy.UnattendedChange && unattended {
 			return fmt.Errorf("step %s requires unattended_change=true for unattended execution", step.ID)
+		}
+		if step.IsScript() || workflow.IsOffDesktopStepKind(step.Kind) {
+			if err := validateHostStep(step, policy.ScriptPolicy); err != nil {
+				return err
+			}
+			continue
 		}
 		selector := p.Capability().Targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {

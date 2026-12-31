@@ -5,14 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // ScriptAction is the wire contract for sandboxed script actions sent to
@@ -96,9 +96,8 @@ var scriptInjectionDenyRules = []scriptHardDenyRule{
 }
 
 // CheckScriptCommand evaluates a script action against the reviewed
-// PolicyDocument sandbox rules, hard shell-injection deny rules, and
-// policy.check.command (DevCouncil policy.CommandGate) before dispatching to
-// the native Rust broker.
+// PolicyDocument sandbox rules and the command gate before dispatching to the
+// native Rust broker.
 func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) ScriptGateVerdict {
 	if doc.Sandbox == nil {
 		return ScriptGateVerdict{Allowed: false, Rule: "sandbox.missing", Reason: "policy does not declare sandbox capabilities"}
@@ -160,34 +159,84 @@ func CheckScriptCommand(doc PolicyDocument, action ScriptAction, root string) Sc
 		return ScriptGateVerdict{Allowed: false, Rule: "script.injection.sensitive_state", Reason: "working directory targets denied state or credential path"}
 	}
 
-	for _, deny := range scriptInjectionDenyRules {
-		if deny.pattern.MatchString(commandLine) {
+	if action.Kind == "eval_browser_script" {
+		if deny, hit := scriptHardDeny(commandLine); hit {
 			return ScriptGateVerdict{Allowed: false, Rule: deny.rule, Reason: deny.reason}
 		}
-	}
-
-	if action.Kind == "eval_browser_script" {
 		return ScriptGateVerdict{Allowed: true}
 	}
 
 	// The policy must name the commands it allows: with no allowed_commands,
-	// nothing runs. Pre-check command string via DevCouncil policy.CommandGate (matching
-	// Manvi/manvi/serve/policy.go policy.check.command).
-	gate := policy.CommandGate{Root: root}
-	task := &dc.Task{
-		ID:              "jarvis-sandbox-script",
-		Title:           "Jarvis reviewed sandbox script policy",
-		AllowedCommands: doc.Sandbox.AllowedCommands,
+	// nothing runs.
+	decision, err := newCommandGate().CheckCommand(context.Background(), computer.CommandPolicyRequest{
+		Command:          commandLine,
+		AllowedCommands:  doc.Sandbox.AllowedCommands,
+		EnforceAllowlist: true,
+		Root:             root,
+	})
+	if err != nil {
+		return ScriptGateVerdict{Allowed: false, Rule: "policy.command_gate_error", Reason: err.Error()}
 	}
-	decision := gate.EvaluateCommand(commandLine, task)
 	if decision.Blocked() {
-		return ScriptGateVerdict{
-			Allowed: false,
-			Rule:    string(decision.Rule),
-			Reason:  fmt.Sprintf("policy.check.command denied: %s", decision.Reason),
-		}
+		return ScriptGateVerdict{Allowed: false, Rule: decision.Rule, Reason: "policy.check.command denied: " + decision.Reason}
 	}
 	return ScriptGateVerdict{Allowed: true}
+}
+
+// commandGate is the one judge of command lines, for the sandboxed broker
+// actions and the host-plane steps alike: Jarvis's hard deny rules first, then
+// Manvi's policy.check.command with DevCouncil's hard rules on.
+type commandGate struct {
+	server *serve.Server
+}
+
+func newCommandGate() computer.CommandPolicyGate {
+	return commandGate{server: serve.New(io.Discard, serve.Options{Posture: serve.PostureHost, HardRules: true})}
+}
+
+func (g commandGate) CheckCommand(ctx context.Context, req computer.CommandPolicyRequest) (computer.CommandPolicyDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return computer.CommandPolicyDecision{}, err
+	}
+	if deny, hit := scriptHardDeny(req.Command); hit {
+		return computer.CommandPolicyDecision{Action: "deny", Rule: deny.rule, Severity: "hard", Reason: deny.reason}, nil
+	}
+	params := serve.CommandCheckParams{
+		Command:          req.Command,
+		HostArgv:         append([]string(nil), req.HostArgv...),
+		AllowedCommands:  append([]string(nil), req.AllowedCommands...),
+		EnforceAllowlist: req.EnforceAllowlist,
+		Root:             req.Root,
+	}
+	if req.SecretGateStatus != "" {
+		params.SecretGate = &serve.SecretGateReport{
+			Status:    req.SecretGateStatus,
+			Gate:      "script",
+			Engine:    "jarvis-script-gate",
+			Reason:    req.SecretGateReason,
+			HitsTotal: req.SecretGateHits,
+		}
+	}
+	d, serveErr := g.server.CheckCommand(params)
+	if serveErr != nil {
+		return computer.CommandPolicyDecision{}, fmt.Errorf("%s: %s", serveErr.Code, serveErr.Message)
+	}
+	return computer.CommandPolicyDecision{
+		Action:   string(d.Action),
+		Rule:     string(d.Rule),
+		Severity: string(d.Severity),
+		Reason:   d.Reason,
+		Demoted:  d.Demoted,
+	}, nil
+}
+
+func scriptHardDeny(commandLine string) (scriptHardDenyRule, bool) {
+	for _, deny := range scriptInjectionDenyRules {
+		if deny.pattern.MatchString(commandLine) {
+			return deny, true
+		}
+	}
+	return scriptHardDenyRule{}, false
 }
 
 // sandboxAllowsBinary matches exactly. A bare name admits only the bare name,

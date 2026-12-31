@@ -86,6 +86,54 @@ func (j *desktopJournal) append(record computer.Record, frameSequence uint64) (c
 		artifacts = append(artifacts, evidence.Artifact{ID: prefix + "-tree", Path: prefix + ".json", SHA256: digest(treeBytes), SizeBytes: uint64(len(treeBytes))})
 		record.Observation = &o
 	}
+	if (record.Kind == "script_decision" || record.Kind == "script_result") && record.Script != nil {
+		sc := *record.Script
+		prefix := fmt.Sprintf("script-%06d", frameSequence)
+		if record.Kind == "script_result" {
+			stdoutBytes := []byte(sc.Stdout)
+			if err := writeAtomicSync(filepath.Join(j.dir, prefix+"-stdout.txt"), stdoutBytes, j.sync); err != nil {
+				return record, nil, err
+			}
+			artifacts = append(artifacts, evidence.Artifact{
+				ID:        prefix + "-stdout",
+				Path:      prefix + "-stdout.txt",
+				SHA256:    digest(stdoutBytes),
+				SizeBytes: uint64(len(stdoutBytes)),
+			})
+			stderrBytes := []byte(sc.Stderr)
+			if err := writeAtomicSync(filepath.Join(j.dir, prefix+"-stderr.txt"), stderrBytes, j.sync); err != nil {
+				return record, nil, err
+			}
+			artifacts = append(artifacts, evidence.Artifact{
+				ID:        prefix + "-stderr",
+				Path:      prefix + "-stderr.txt",
+				SHA256:    digest(stderrBytes),
+				SizeBytes: uint64(len(stderrBytes)),
+			})
+			sc.Stdout = ""
+			sc.Stderr = ""
+		}
+		metaBytes, err := jsonv2.Marshal(sc, json.DefaultOptionsV1(), jsontext.WithIndent("  "))
+		if err != nil {
+			return record, nil, err
+		}
+		metaName := prefix + "-decision.json"
+		metaID := prefix + "-decision"
+		if record.Kind == "script_result" {
+			metaName = prefix + "-result.json"
+			metaID = prefix + "-result"
+		}
+		if err := writeAtomicSync(filepath.Join(j.dir, metaName), metaBytes, j.sync); err != nil {
+			return record, nil, err
+		}
+		artifacts = append(artifacts, evidence.Artifact{
+			ID:        metaID,
+			Path:      metaName,
+			SHA256:    digest(metaBytes),
+			SizeBytes: uint64(len(metaBytes)),
+		})
+		record.Script = &sc
+	}
 	data, err := encodeLine(record)
 	if err != nil {
 		return record, nil, err

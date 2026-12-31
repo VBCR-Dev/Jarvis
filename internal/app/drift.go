@@ -55,6 +55,11 @@ func (a *App) compileForBinding(path string, binding tenantBinding, unattended b
 		if p, err = workflow.CompileWithOverlay(raw, selected.Bytes); err != nil {
 			return nil, binding, err
 		}
+		if overlay.ScriptPolicy != nil {
+			if binding.Policy.ScriptPolicy, err = narrowScriptPolicy(binding.Policy.ScriptPolicy, overlayNarrowing(*overlay.ScriptPolicy)); err != nil {
+				return nil, binding, fmt.Errorf("overlay script_policy: %w", err)
+			}
+		}
 	}
 	if p.Capability().Application != binding.Profile.Application {
 		return nil, binding, fmt.Errorf("capability application %q is not admitted by profile %q", p.Capability().Application, binding.Profile.Application)
