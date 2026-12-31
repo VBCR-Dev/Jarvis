@@ -291,6 +291,11 @@ type DiscoveryProgress struct {
 	ElapsedMS      int64                  `json:"elapsed_ms"`
 	Clocks         DiscoveryClockSummary  `json:"clocks"`
 	Budget         DiscoveryBudgetSummary `json:"budget"`
+	// LastVerifiedAtMS is when the latest screen was last known to be current,
+	// and LastChangedRect what changed in it (x, y, width, height; empty when
+	// nothing did). A broker without screen.delta reports only the first.
+	LastVerifiedAtMS uint64   `json:"last_verified_at_ms,omitempty"`
+	LastChangedRect  []uint32 `json:"last_changed_rect,omitempty"`
 }
 
 // recordSnapshot is an immutable copy-on-write snapshot of a run's append-only

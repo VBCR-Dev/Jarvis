@@ -220,7 +220,10 @@ type discoveryObservationPayload struct {
 
 // formatDiscoveryObservationResult applies the frame gate to a sanitized
 // observation. The image is omitted, and the frame reported unchanged, only when
-// it is the one sent before. A decode error attaches the full PNG.
+// it is the one sent before. The broker's changed_rect cannot decide that: it
+// compares with the broker's last capture, which the model may never have seen.
+// A heartbeat frame is attached even when nothing changed, and so is one that
+// does not decode.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
 	pngBytes, err := capture.PNG(o)
 	if err != nil {
@@ -242,6 +245,8 @@ func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGat
 	}
 	if !diff.Changed {
 		payload.FrameStatus = "unchanged"
+	}
+	if !diff.Changed && !o.Heartbeat {
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}, diff

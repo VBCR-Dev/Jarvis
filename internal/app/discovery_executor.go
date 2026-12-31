@@ -255,6 +255,7 @@ func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, 
 	clock.SetStageTimes(start, end, end, end, end, end, end, end)
 	timing := x.noteClock(clock.Build())
 	x.last = &o
+	x.noteScreen(o)
 	x.entry.mu.Lock()
 	x.entry.view.Observation = &o
 	x.entry.mu.Unlock()
@@ -262,6 +263,17 @@ func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, 
 		return computer.Observation{}, err
 	}
 	return o, nil
+}
+
+// noteScreen reports how fresh the latest screen is.
+func (x *discoveryExecutor) noteScreen(o computer.Observation) {
+	x.progress(func(p *DiscoveryProgress) {
+		p.LastVerifiedAtMS = max(o.VerifiedAtMillis, o.CapturedAtMillis)
+		p.LastChangedRect = nil
+		if o.ChangedRect != nil {
+			p.LastChangedRect = slices.Clone(*o.ChangedRect)
+		}
+	})
 }
 
 func (x *discoveryExecutor) progress(fn func(*DiscoveryProgress)) {
@@ -388,6 +400,7 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		o = &fresh
 	}
 	x.last = o
+	x.noteScreen(*o)
 	if err := x.recordStep("action_timing", "desktop_step", compiled.Steps[len(compiled.Steps)-1], compiled, dispatchStart, dispatchEnd, ""); err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
