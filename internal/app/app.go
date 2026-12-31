@@ -130,6 +130,19 @@ type RecordFrameLink struct {
 	AfterObservationID  string `json:"after_observation_id,omitempty"`
 }
 
+// RunTimings records monotonic millisecond durations for each lifecycle phase
+// of a run. Every field is an exported value type so ownedCopy copies RunView
+// with no hidden references.
+type RunTimings struct {
+	StartupMillis      int64 `json:"startup_ms"`
+	WorkflowMillis     int64 `json:"workflow_ms"`
+	ObservationMillis  int64 `json:"observation_ms"`
+	ResolutionMillis   int64 `json:"resolution_ms"`
+	DispatchMillis     int64 `json:"dispatch_ms"`
+	VerificationMillis int64 `json:"verification_ms"`
+	TeardownMillis     int64 `json:"teardown_ms"`
+}
+
 type RunView struct {
 	Admission           computer.AttachmentReadiness   `json:"admission"`
 	RunID               string                         `json:"run_id"`
@@ -160,6 +173,7 @@ type RunView struct {
 	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+	Timings           *RunTimings                `json:"timings,omitempty"`
 }
 
 type runRecordJSON struct {
@@ -741,12 +755,58 @@ func (a *App) StartWithOperator(req StartRequest, operator string) (string, erro
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
 }
+
+// workflowPhaseTimings totals the native phase durations a run's events carry.
+func workflowPhaseTimings(events []workflow.Event) (observationMS, resolutionMS, dispatchMS int64) {
+	for _, ev := range events {
+		if ev.Timings == nil {
+			continue
+		}
+		t := ev.Timings
+		switch ev.Kind {
+		case "observed", "observe_failed":
+			if t.ObserveMillis != nil {
+				observationMS += int64(*t.ObserveMillis)
+			} else {
+				for _, sub := range []*uint64{t.WorkerSpawnMillis, t.TreeWalk1Millis, t.SettlePauseMillis, t.ScreenshotCaptureMillis, t.TreeWalk2Millis} {
+					if sub != nil {
+						observationMS += int64(*sub)
+					}
+				}
+			}
+			if t.SanitizeFrameMillis != nil {
+				observationMS += int64(*t.SanitizeFrameMillis)
+			}
+			if t.ResolveMillis != nil {
+				resolutionMS += int64(*t.ResolveMillis)
+			}
+		case "receipt":
+			if t.WorkerSpawnMillis != nil {
+				dispatchMS += int64(*t.WorkerSpawnMillis)
+			}
+			if t.DispatchMillis != nil {
+				dispatchMS += int64(*t.DispatchMillis)
+			}
+		}
+	}
+	return observationMS, resolutionMS, dispatchMS
+}
+
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
 	adapter := a.adapterFor(binding.Profile.Application)
 	var failure error
+	var timings RunTimings
+	var lastResult *computer.RunResult
+	startupStart := time.Now()
+	startupRecorded := false
 	defer func() {
+		if !startupRecorded {
+			timings.StartupMillis = time.Since(startupStart).Milliseconds()
+		}
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
 		a.finishRun(e, func(e *runEntry) {
+			t := timings
+			e.view.Timings = &t
 			if timedOut {
 				e.view.TimedOut = true
 				failure = timeoutFailure(e.timeout, failure)
@@ -783,15 +843,24 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		failure = err
 		return
 	}
-	defer as.close(&failure, func() computer.Session {
-		e.mu.Lock()
-		s := e.session
-		if e.run != nil {
-			s.Epoch = e.run.Snapshot().Epoch
+	defer func() {
+		teardownStart := time.Now()
+		as.close(&failure, func() computer.Session {
+			e.mu.Lock()
+			s := e.session
+			if e.run != nil {
+				s.Epoch = e.run.Snapshot().Epoch
+			}
+			e.mu.Unlock()
+			return s
+		})
+		timings.TeardownMillis = time.Since(teardownStart).Milliseconds()
+		if lastResult != nil {
+			// The trace is a viewing aid outside the bundle; without this
+			// rewrite the recorder's copy, which lacks the harness spans, stays.
+			_ = writeJSON(filepath.Join(e.view.EvidenceDir, "perfetto.json"), traceEventsWithRunTimings(*lastResult, &timings))
 		}
-		e.mu.Unlock()
-		return s
-	})
+	}()
 	client, session := as.client, as.session
 	recorder, err = NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
@@ -854,8 +923,12 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.mu.Lock()
 	e.privacy = privacy
 	e.mu.Unlock()
+	timings.StartupMillis = time.Since(startupStart).Milliseconds()
+	startupRecorded = true
+	workflowStart := time.Now()
 	run, err := computer.StartRun(ctx, computer.RunOptions{Program: p, Inputs: req.Inputs, Desktop: client, Session: session, Privacy: privacy, OnRecord: onRecord, Assisted: req.Assisted})
 	if err != nil {
+		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
 		failure = err
 		recorder.file.Close()
 		return
@@ -864,6 +937,12 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.run = run
 	e.mu.Unlock()
 	result, runErr := run.Wait(context.Background())
+	// The workflow phase includes reconciling an unknown outcome and writing the
+	// bundle, so it is taken when those are over.
+	timeWorkflow := func() {
+		timings.WorkflowMillis = time.Since(workflowStart).Milliseconds()
+		timings.ObservationMillis, timings.ResolutionMillis, timings.DispatchMillis = workflowPhaseTimings(result.Events)
+	}
 	if result.State.Phase == workflow.Unknown {
 		fenced := session
 		fenced.Epoch = result.State.Epoch
@@ -878,21 +957,26 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			entry:    e,
 			failFast: true,
 		}); err != nil {
+			timeWorkflow()
 			failure = err
 			recorder.file.Close()
 			return
 		}
 	}
 	if err = recorder.Finish(result, run.Interventions()); err != nil {
+		timeWorkflow()
 		failure = err
 		return
 	}
+	timeWorkflow()
+	lastResult = &result
 	e.mu.Lock()
 	e.view.State = result.State
 	e.view.Observation = run.Observation()
 	expected := e.expected
 	lock := e.lock
 	e.mu.Unlock()
+	verifyStart := time.Now()
 	report, err := evidence.VerifyAgainstHeldOutLock(ctx, expected, lock)
 	if err != nil {
 		failure = err
@@ -904,6 +988,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.view.Report = &report
 		e.mu.Unlock()
 	}
+	timings.VerificationMillis = time.Since(verifyStart).Milliseconds()
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}

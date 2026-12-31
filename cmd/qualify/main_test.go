@@ -290,3 +290,116 @@ func TestApplyStabilityToCatalogWiresQualifyReport(t *testing.T) {
 		t.Fatalf("unexpected persisted qualify stability: %#v", got.Stability)
 	}
 }
+
+func TestSummarizeLatencyPercentilesDeterministic(t *testing.T) {
+	// Empty / unattempted report has nil LatencyPercentiles.
+	empty := report{Mode: "fresh_process", Scenario: "balance", RequestedPerTenant: 1, Tenants: []string{"north"}}
+	summarize(&empty)
+	if empty.LatencyPercentiles != nil {
+		t.Fatalf("expected nil percentiles for empty report, got %+v", empty.LatencyPercentiles)
+	}
+
+	// Single-trial report has identical p50/p95/p99 and >=95% phase attribution.
+	single := report{
+		Mode:               "fresh_process",
+		Scenario:           "balance",
+		RequestedPerTenant: 1,
+		Tenants:            []string{"north"},
+		Results: []result{
+			{
+				RunID:          "north-1",
+				Tenant:         "north",
+				Index:          1,
+				Attempted:      true,
+				Outcome:        "passed",
+				Phase:          workflow.Completed,
+				Verdict:        "passed",
+				OracleVerified: true,
+				LatencyMillis:  1000,
+				Timings: &trialTimings{
+					StartupMillis:                200,
+					WorkflowMillis:               620,
+					ObservationMillis:            500,
+					ResolutionMillis:             20,
+					DispatchMillis:               100,
+					DevCouncilVerificationMillis: 120,
+					OracleMillis:                 20,
+					VerificationMillis:           140,
+					TeardownMillis:               30,
+				},
+			},
+		},
+	}
+	summarize(&single)
+	if single.LatencyPercentiles == nil {
+		t.Fatal("expected percentiles for single-trial report")
+	}
+	wantSingle := latencyPercentiles{P50Millis: 1000, P95Millis: 1000, P99Millis: 1000}
+	if single.LatencyPercentiles.Total != wantSingle {
+		t.Fatalf("single total=%+v, want %+v", single.LatencyPercentiles.Total, wantSingle)
+	}
+	tm := single.Results[0].Timings
+	attributed := tm.StartupMillis + tm.ObservationMillis + tm.ResolutionMillis + tm.DispatchMillis + tm.VerificationMillis + tm.TeardownMillis
+	if float64(attributed)/float64(single.Results[0].LatencyMillis) < 0.95 {
+		t.Fatalf("phase attribution %d/%d < 95%%", attributed, single.Results[0].LatencyMillis)
+	}
+
+	// 40-trial report: nearest-rank indices for N=40 are p50=20th (idx 19), p95=38th (idx 37), p99=40th (idx 39).
+	r := completeReport()
+	for i := range r.Results {
+		v := int64(40 - i) // reverse order to verify sorting
+		r.Results[i].LatencyMillis = v * 100
+		r.Results[i].Timings = &trialTimings{
+			StartupMillis:      v * 10,
+			WorkflowMillis:     v * 65,
+			ObservationMillis:  v * 50,
+			ResolutionMillis:   v * 5,
+			DispatchMillis:     v * 10,
+			VerificationMillis: v * 15,
+			TeardownMillis:     v * 8,
+		}
+	}
+	summarize(&r)
+	lp := r.LatencyPercentiles
+	if lp == nil {
+		t.Fatal("expected percentiles for 40-trial report")
+	}
+	check := func(name string, got latencyPercentiles, mult int64) {
+		t.Helper()
+		want := latencyPercentiles{P50Millis: 20 * mult, P95Millis: 38 * mult, P99Millis: 40 * mult}
+		if got != want {
+			t.Fatalf("%s=%+v, want %+v", name, got, want)
+		}
+	}
+	check("total", lp.Total, 100)
+	check("startup", lp.Startup, 10)
+	check("observation", lp.Observation, 50)
+	check("resolution", lp.Resolution, 5)
+	check("dispatch", lp.Dispatch, 10)
+	check("verification", lp.Verification, 15)
+	check("teardown", lp.Teardown, 8)
+}
+
+func TestQualificationReportBackwardCompatibleWithSchemaV3(t *testing.T) {
+	raw, err := os.ReadFile("../../evidence/macos-guard-partition-40.json")
+	if err != nil {
+		t.Fatalf("read v3 fixture: %v", err)
+	}
+	var got report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal v3 report: %v", err)
+	}
+	if got.SchemaVersion != 3 {
+		t.Fatalf("expected v3 fixture schema_version=3, got %d", got.SchemaVersion)
+	}
+	if len(got.Results) != 40 {
+		t.Fatalf("expected 40 results in v3 fixture, got %d", len(got.Results))
+	}
+	if got.Results[0].Timings != nil {
+		t.Fatalf("expected nil timings on v3 fixture result, got %+v", got.Results[0].Timings)
+	}
+	summarize(&got)
+	if got.LatencyPercentiles == nil || got.LatencyPercentiles.Total.P50Millis <= 0 {
+		t.Fatalf("expected total latency percentiles from v3 fixture, got %+v", got.LatencyPercentiles)
+	}
+}
