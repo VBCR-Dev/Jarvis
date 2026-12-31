@@ -19,7 +19,7 @@ An agent reaches Jarvis through its CLI (`jarvis ops`, `jarvis call`, `jarvis re
 
 ### Operations by class
 
-Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`agentOps`), default-deny. `agent` ops read, compile or diagnose from disk and run from a one-shot `jarvis call`. `process-scoped` ops address a run or job held in a live process, so a one-shot call is refused with `E_PROCESS_SCOPED`. `human-only` ops approve, act, take over, promote, set a credential, touch a sensitive input or export a run, and are refused with `E_AGENT_REFUSED` unless yolo mode admits them. `TestREADMEOpsTableMatchesAgentOps` fails when this table and `agentOps` disagree.
+Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`agentOps`), default-deny. `agent` ops read, compile or diagnose from disk and run from a one-shot `jarvis call`. `process-scoped` ops address a run or job held in a live process, so a one-shot call is refused with `E_PROCESS_SCOPED`; `jarvis mcp` reaches such a process and can call them. `human-only` ops approve, act, take over, promote, set a credential, touch a sensitive input or export a run, and are refused with `E_AGENT_REFUSED` unless yolo mode admits them. `TestREADMEOpsTableMatchesAgentOps` fails when this table and `agentOps` disagree.
 
 | Op | Class | Notes |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.memory.runs` | agent | params may be inline |
 | `jarvis.memory.selectors` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
-| `jarvis.run.start` | process-scoped | - |
+| `jarvis.run.start` | process-scoped | path params confined to the product root |
 | `jarvis.run.list` | process-scoped | - |
 | `jarvis.run.get` | process-scoped | - |
 | `jarvis.run.control` | process-scoped | - |
@@ -47,13 +47,11 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.evidence.verify` | process-scoped | background job (`jarvis.job.get`) |
 | `jarvis.job.get` | process-scoped | - |
 | `jarvis.job.cancel` | process-scoped | - |
-| `jarvis.discovery.start` | process-scoped | - |
+| `jarvis.discovery.start` | process-scoped | path params confined to the product root |
 | `jarvis.discovery.get` | process-scoped | - |
-| `jarvis.task.run` | process-scoped | - |
+| `jarvis.task.run` | process-scoped | path params confined to the product root |
 | `jarvis.task.get` | process-scoped | - |
 | `jarvis.task.cancel` | process-scoped | - |
-| `jarvis.voice.stop` | process-scoped | - |
-| `jarvis.voice.status` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
@@ -68,6 +66,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.key.set` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.evidence.export` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.voice.start` | human-only | always refused over the host: it has no audio source. Use `jarvis voice --mode live` |
+| `jarvis.voice.stop` | human-only | answers with the last transcript; never admitted to `jarvis call` |
+| `jarvis.voice.status` | human-only | answers with the last transcript; never admitted to `jarvis call` |
 | `jarvis.voice.transcribe` | human-only | loopback STT only, at most 10 seconds; never admitted to `jarvis call` |
 | `jarvis.inputs.get` | human-only | refused in every mode: it would print a stored secret into the transcript |
 
@@ -81,6 +81,7 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis discover --events --provider fixture --tenant north --task '...'
 ./build/jarvis verify --contract CONTRACT --bundle BUNDLE --verifier-sha256 HASH ...
 ./build/jarvis browser-check --application ID --url URL # check a policy's DOM selectors against a page, read-only
+./build/jarvis mcp                                   # MCP server on stdio (docs/agent-cli.md)
 ./build/jarvis logs --tail 50                        # the durable log of `jarvis serve` (docs/logs.md)
 ```
 
@@ -104,9 +105,9 @@ Workflows do not drive browser pages. The code also has a client for an extensio
 
 ## Consumers
 
-- **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`), so they are served on the same host plane as Manvi's own ops.
-- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`).
-- **Open gap.** There is no documented path yet for a Manvi agent to load Jarvis at runtime. Manvi only build-checks Jarvis, through its `scripts/check-consumers.sh`; nothing in this repository shows an agent loading Jarvis as a module.
+- **Manvi.** Jarvis imports Manvi's `serve` package and registers its `jarvis.*` ops as a `serve.Module` (`App.Configure` in `internal/app/module.go`). A Manvi agent loads Jarvis at runtime as an MCP server: Manvi's `mcp.Manager` finds the plugin manifest in `plugins/jarvis/`, refuses it until the operator trusts the server's fingerprint (`mcp-trust.json` or `MANVI_MCP_TRUST`), then runs `jarvis mcp`. `TestPluginManifestIsWhatManviLoads` holds the manifest to Manvi's own loader; no test here runs a Manvi agent end to end, and Manvi's `scripts/check-consumers.sh` still only build-checks Jarvis. The pinned Manvi has no `serve --module`, so Jarvis cannot yet be mounted inside a `manvi serve` host.
+- **Other MCP clients.** `jarvis mcp` speaks MCP on stdio, or over HTTP and WebSocket on `127.0.0.1` behind a per-launch bearer token with `--http`. Every call passes the agent gate. See [docs/agent-cli.md](docs/agent-cli.md#mcp-server).
+- **Vani.** What the code shows: `profiles/vani.json` and `policies/vani.json` define an inputs catalog of contact fields (given and family name, email, phone, city, country, LinkedIn, GitHub, website), served by `jarvis.inputs.profiles`, `jarvis.inputs.put`, `jarvis.inputs.list-keys`, `jarvis.inputs.delete` and `jarvis.inputs.get`. A Vani profile has `kind: "inputs"`; the desktop loader refuses that kind, so Vani profiles never drive a desktop window (`internal/app/profile.go`). `inputs.get` is served only on the stdio host plane: the agent socket and the MCP server refuse it in every mode.
 
 ## System Architecture
 
@@ -351,7 +352,7 @@ The workflow pauses for a human approval of the exact action, revision, input bi
 
 Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. Two Jarvis processes that write it at the same moment can lose one update; the catalog itself is not affected.
 
-In the host, `jarvis.task.run` returns a `task_id` at once; poll `jarvis.task.get` for the run in progress and the result. It accepts no approval token.
+In the host, `jarvis.task.run` returns a `task_id` at once; poll `jarvis.task.get` for the run in progress and the result. It accepts no approval token. Its runs belong to whoever asked: a yolo agent's task on a person's host is marked agent-operated and held to `unattended_change`.
 
 ## Voice input
 

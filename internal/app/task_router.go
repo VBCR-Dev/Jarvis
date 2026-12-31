@@ -56,6 +56,9 @@ type TaskRunRequest struct {
 	ApproversPath     string  `json:"-"`
 	SemanticThreshold float64 `json:"semantic_threshold,omitempty"`
 	TimeoutMS         int64   `json:"timeout_ms,omitempty"`
+	// operator is who the task's runs are for: empty for the App's own, or
+	// OperatorAgent. The transport sets it, never the request.
+	operator string
 }
 
 // TaskRunResult reports how the unified router executed the task.
@@ -177,7 +180,7 @@ func (a *App) MatchTask(req TaskRunRequest, obs *computer.Observation) (*TaskMat
 		if err != nil || entry.SHA256 != cand.CapabilitySHA256 {
 			continue
 		}
-		admitted, err := a.admitCatalogEntry(entry, binding, a.cfg.Operator == OperatorAgent)
+		admitted, err := a.admitCatalogEntry(entry, binding, a.actsForAgent(req.operator))
 		if err != nil || admitted.Program.ValidateInputs(req.Inputs) != nil {
 			continue
 		}
@@ -384,7 +387,7 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 		Variant:        req.Variant,
 		Assisted:       req.Assisted,
 		TimeoutMS:      req.TimeoutMS,
-	}, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted, stopOnPause: req.Unattended && watch == nil})
+	}, req.operator, routerWait{watch: watch, stopOnDrift: match.ReadOnly && !req.Assisted, stopOnPause: req.Unattended && watch == nil})
 	res.RunID = view.RunID
 	res.Stability = a.storedStability(match.CapabilityID, match.Revision, match.CapabilitySHA)
 	succeeded := replayErr == nil && replaySucceeded(view)
@@ -476,7 +479,7 @@ func (a *App) discoverTask(ctx context.Context, req TaskRunRequest, profile Prof
 	if req.Unattended {
 		return res, errors.New("no approved capability matches this task, and an unattended task is not discovered: its steps would run without approval")
 	}
-	view, err := a.executeDiscoveryForRouter(ctx, req.discovery(), routerWait{watch: watch})
+	view, err := a.executeDiscoveryForRouter(ctx, req.discovery(), req.operator, routerWait{watch: watch})
 	res.RunID = view.RunID
 	res.LLMCalls = discoveryLLMCalls(view)
 	if err == nil && view.Error != "" {
@@ -493,6 +496,7 @@ func (a *App) discoverTask(ctx context.Context, req TaskRunRequest, profile Prof
 	res.CapabilityID, res.Revision = found.ID, found.Revision
 	clean := a.buildTaskScrubber(profile, req.Inputs)
 	a.ScheduleDistillation(DistillInput{
+		operator:          req.operator,
 		RunID:             view.RunID,
 		Tenant:            req.Tenant,
 		Application:       profile.Application,
@@ -512,24 +516,24 @@ func (a *App) discoverTask(ctx context.Context, req TaskRunRequest, profile Prof
 	return res, nil
 }
 
-func (a *App) executeReplayForRouter(ctx context.Context, p *workflow.Program, req StartRequest, wait routerWait) (RunView, error) {
+func (a *App) executeReplayForRouter(ctx context.Context, p *workflow.Program, req StartRequest, operator string, wait routerWait) (RunView, error) {
 	if a.routerReplayHook != nil {
 		view, err := a.routerReplayHook(ctx, req)
 		a.recordReplayOutcome(p, view) // execute does this for a real run
 		return view, err
 	}
-	id, err := a.Start(req)
+	id, err := a.StartWithOperator(req, operator)
 	if err != nil {
 		return RunView{}, err
 	}
 	return a.awaitTaskRun(ctx, id, wait)
 }
 
-func (a *App) executeDiscoveryForRouter(ctx context.Context, req DiscoveryRequest, wait routerWait) (RunView, error) {
+func (a *App) executeDiscoveryForRouter(ctx context.Context, req DiscoveryRequest, operator string, wait routerWait) (RunView, error) {
 	if a.routerDiscoveryHook != nil {
 		return a.routerDiscoveryHook(ctx, req)
 	}
-	id, err := a.Discover(req)
+	id, err := a.DiscoverWithOperator(req, operator)
 	if err != nil {
 		return RunView{}, err
 	}

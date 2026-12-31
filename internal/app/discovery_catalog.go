@@ -102,11 +102,11 @@ func (a *App) approvedByPerson(entry catalog.Entry) error {
 }
 
 // approvedMatch loads entry if it may run without a person choosing it.
-func (a *App) approvedMatch(entry catalog.Entry, binding tenantBinding) (catalogRouteMatch, error) {
+func (a *App) approvedMatch(entry catalog.Entry, binding tenantBinding, unattended bool) (catalogRouteMatch, error) {
 	if err := a.approvedByPerson(entry); err != nil {
 		return catalogRouteMatch{}, err
 	}
-	admitted, err := a.admitCatalogEntry(entry, binding, a.cfg.Operator == OperatorAgent)
+	admitted, err := a.admitCatalogEntry(entry, binding, unattended)
 	if err != nil {
 		return catalogRouteMatch{}, err
 	}
@@ -115,14 +115,14 @@ func (a *App) approvedMatch(entry catalog.Entry, binding tenantBinding) (catalog
 
 // approvedCatalogMatches returns every entry approvedMatch accepts whose
 // parameters inputs can fill.
-func (a *App) approvedCatalogMatches(binding tenantBinding, inputs map[string]workflow.Value) ([]catalogRouteMatch, error) {
+func (a *App) approvedCatalogMatches(binding tenantBinding, inputs map[string]workflow.Value, unattended bool) ([]catalogRouteMatch, error) {
 	entries, err := a.Catalog().List()
 	if err != nil {
 		return nil, err
 	}
 	matches := make([]catalogRouteMatch, 0)
 	for _, entry := range entries {
-		m, err := a.approvedMatch(entry, binding)
+		m, err := a.approvedMatch(entry, binding, unattended)
 		if err != nil || !catalogParametersCompatible(m.Hint.Parameters, inputs) {
 			continue
 		}
@@ -142,8 +142,8 @@ func (a *App) approvedCatalogMatches(binding tenantBinding, inputs map[string]wo
 // matching the tenant application and input parameters. It only sets Exact when
 // there is a single unambiguous strict match; ambiguous matches fall back to
 // Hints for the decision model.
-func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs map[string]workflow.Value) (catalogRouteResult, error) {
-	matches, err := a.approvedCatalogMatches(binding, inputs)
+func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs map[string]workflow.Value, unattended bool) (catalogRouteResult, error) {
+	matches, err := a.approvedCatalogMatches(binding, inputs, unattended)
 	if err != nil {
 		return catalogRouteResult{}, err
 	}
@@ -175,7 +175,7 @@ func (a *App) routeDiscoveryCatalog(binding tenantBinding, task string, inputs m
 // findApprovedCapability returns the approved revision of the capability with
 // this ID; the catalog keeps at most one approved at a time. A revision, when
 // given, must be that one.
-func (a *App) findApprovedCapability(binding tenantBinding, id, revision string) (catalogRouteMatch, error) {
+func (a *App) findApprovedCapability(binding tenantBinding, id, revision string, unattended bool) (catalogRouteMatch, error) {
 	id = strings.TrimSpace(id)
 	revision = strings.TrimSpace(revision)
 	if id == "" {
@@ -190,7 +190,7 @@ func (a *App) findApprovedCapability(binding tenantBinding, id, revision string)
 		if entry.ID != id || (revision != "" && entry.Revision != revision) {
 			continue
 		}
-		m, err := a.approvedMatch(entry, binding)
+		m, err := a.approvedMatch(entry, binding, unattended)
 		if err != nil {
 			refusal = err
 			continue

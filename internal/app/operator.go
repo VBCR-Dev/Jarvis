@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 
@@ -9,9 +10,31 @@ import (
 
 // OperatorAgent marks an App whose runs an agent drives (`jarvis --yolo`).
 // The empty operator is the default: a person at the workbench or terminal.
-// Only cmd/jarvis sets it; the stdio host the workbench spawns never does, so
-// it cannot be set over the wire.
+// It is never a request parameter: cmd/jarvis sets it for a whole App, and
+// AgentModule for the requests of a transport the host opened in yolo mode.
 const OperatorAgent = "agent"
+
+type operatorKey struct{}
+
+func withOperator(ctx context.Context, operator string) context.Context {
+	return context.WithValue(ctx, operatorKey{}, operator)
+}
+
+// requestOperator is who a host-plane request acts for: the operator its
+// transport was opened with, or else this App's.
+func (a *App) requestOperator(ctx context.Context) string {
+	if operator, ok := ctx.Value(operatorKey{}).(string); ok {
+		return operator
+	}
+	return a.cfg.Operator
+}
+
+// actsForAgent reports whether nobody attends what operator starts, so a step
+// that changes something needs the policy's unattended_change. An agent's App
+// stays an agent's: a request can add that, never take it away.
+func (a *App) actsForAgent(operator string) bool {
+	return operator == OperatorAgent || a.cfg.Operator == OperatorAgent
+}
 
 func validOperator(operator string) error {
 	if operator != "" && operator != OperatorAgent {
@@ -58,11 +81,19 @@ func attributeRecord(record computer.Record, operator string) computer.Record {
 	return record
 }
 
+func (a *App) runOperator(e *runEntry) string {
+	if e != nil && e.operator != "" {
+		return e.operator
+	}
+	return a.cfg.Operator
+}
+
 // replaySink is the record sink of a frozen replay: attribution first, so the
 // hashed journal and the run view agree.
 func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
+	operator := a.runOperator(e)
 	return func(record computer.Record) error {
-		record = attributeRecord(record, a.cfg.Operator)
+		record = attributeRecord(record, operator)
 		prefix, err := recorder.record(record)
 		if err != nil {
 			return err

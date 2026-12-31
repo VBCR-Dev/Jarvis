@@ -121,7 +121,7 @@ func TestPreLoopCatalogRouterFiltersDraftRevokedAndAgentPromoted(t *testing.T) {
 	}
 
 	// Exact match when task explicitly names the approved capability ID.
-	res, err := a.routeDiscoveryCatalog(testBankBinding(t), "Run bank.balance for the member", inputs)
+	res, err := a.routeDiscoveryCatalog(testBankBinding(t), "Run bank.balance for the member", inputs, false)
 	if err != nil {
 		t.Fatalf("routeDiscoveryCatalog: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestPreLoopCatalogRouterFiltersDraftRevokedAndAgentPromoted(t *testing.T) {
 	}
 
 	// Non-exact task falls back to hints (never auto-executes).
-	resHintOnly, err := a.routeDiscoveryCatalog(testBankBinding(t), "Inspect account screen and find something new", inputs)
+	resHintOnly, err := a.routeDiscoveryCatalog(testBankBinding(t), "Inspect account screen and find something new", inputs, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,16 +153,16 @@ func TestPreLoopCatalogRouterFiltersDraftRevokedAndAgentPromoted(t *testing.T) {
 	}
 
 	// capability_invoke lookup enforces CheckUnattended and refuseAgentPromotion.
-	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.draft", "1"); err == nil {
+	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.draft", "1", false); err == nil {
 		t.Fatal("findApprovedCapability accepted draft entry")
 	}
-	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.revoked", "1"); err == nil {
+	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.revoked", "1", false); err == nil {
 		t.Fatal("findApprovedCapability accepted revoked entry")
 	}
-	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.agent_only", "1"); err == nil {
+	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.agent_only", "1", false); err == nil {
 		t.Fatal("findApprovedCapability accepted agent-promoted entry")
 	}
-	if got, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", "1"); err != nil || got.Entry.ID != "bank.balance" {
+	if got, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", "1", false); err != nil || got.Entry.ID != "bank.balance" {
 		t.Fatalf("findApprovedCapability failed for approved human-promoted entry: %+v err=%v", got, err)
 	}
 }
@@ -187,7 +187,7 @@ func TestPreLoopCatalogRouterNeverAutoExecutesAmbiguousMatch(t *testing.T) {
 		t.Fatalf("promote e2: %+v", r.Error)
 	}
 
-	res, err := a.routeDiscoveryCatalog(testBankBinding(t), "Look up member balance", inputs)
+	res, err := a.routeDiscoveryCatalog(testBankBinding(t), "Look up member balance", inputs, false)
 	if err != nil {
 		t.Fatal(err)
 	}

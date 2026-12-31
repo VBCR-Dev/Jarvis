@@ -5,8 +5,6 @@ import (
 	"errors"
 	"slices"
 	"sync"
-
-	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // maxRetainedTasks bounds the finished tasks jarvis.task.get can still report.
@@ -120,10 +118,29 @@ type taskIDRequest struct {
 	TaskID string `json:"task_id"`
 }
 
-func (a *App) configureTaskRouter(r *serve.Router) error {
+func (r *taskRegistry) activeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, job := range r.jobs {
+		if job.view.Status == "running" {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) configureTaskRouter(register opRegistrar) error {
 	return errors.Join(
-		r.Register("jarvis.task.run", handler(func(_ context.Context, p TaskRunRequest) (TaskView, error) { return a.StartTask(p) })),
-		r.Register("jarvis.task.get", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.get(p.TaskID) })),
-		r.Register("jarvis.task.cancel", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.cancel(p.TaskID) })),
+		register("jarvis.task.run", handler(func(ctx context.Context, p TaskRunRequest) (TaskView, error) {
+			// Relative to the product root, as the agent gate checks it.
+			if p.Fixture != "" {
+				p.Fixture = a.resolve(p.Fixture)
+			}
+			p.operator = a.requestOperator(ctx)
+			return a.StartTask(p)
+		})),
+		register("jarvis.task.get", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.get(p.TaskID) })),
+		register("jarvis.task.cancel", handler(func(_ context.Context, p taskIDRequest) (TaskView, error) { return a.tasks.cancel(p.TaskID) })),
 	)
 }

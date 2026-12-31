@@ -581,7 +581,7 @@ func inputsCall(t *testing.T, a *App, op string, params any) serve.Response {
 // A yolo-mode inputs.put is attributable: the audit line names the agent.
 func TestInputsAuditLineNamesTheAgent(t *testing.T) {
 	a := &App{cfg: Config{Operator: OperatorAgent}}
-	got := inputsLogLine("put", "vani", "email", a.actor())
+	got := inputsLogLine("put", "vani", "email", a.actor(context.Background()))
 	rest := assertTimestampedLogLine(t, got)
 	if rest != "op=put actor=agent application=vani key=email value=[redacted]" {
 		t.Fatalf("audit line %q does not name the agent", got)

@@ -30,6 +30,8 @@ type DistillInput struct {
 	NonSensitiveVals  map[string]string
 	WindowFingerprint UIFingerprint
 	Scrubber          func(string) string
+
+	operator string // who ran the discovery; see TaskRunRequest.operator
 }
 
 // ScheduleDistillation runs trajectory distillation asynchronously in a
@@ -225,7 +227,7 @@ func (a *App) DistillNow(in DistillInput) (catalog.Entry, bool, error) {
 		return catalog.Entry{}, false, err
 	}
 	// Never publish a distilled capability that violates the tenant's reviewed policy.
-	if err := validateProgram(prog, binding.Profile, binding.Policy, a.cfg.Operator == OperatorAgent); err != nil {
+	if err := validateProgram(prog, binding.Profile, binding.Policy, a.actsForAgent(in.operator)); err != nil {
 		return catalog.Entry{}, false, fmt.Errorf("distilled capability violates policy: %w", err)
 	}
 

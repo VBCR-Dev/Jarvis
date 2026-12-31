@@ -181,7 +181,7 @@ func TestDriftedCapabilityIsNotRoutedAgain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := a.routeDiscovery(binding, planner, req)
+		r, err := a.routeDiscovery(binding, planner, req, false)
 		if err != nil {
 			t.Fatal(err)
 		}

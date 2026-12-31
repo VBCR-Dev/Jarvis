@@ -275,6 +275,7 @@ type runEntry struct {
 	mu          sync.Mutex
 	startedAt   time.Time
 	timeout     time.Duration
+	operator    string
 	application string
 	tenant      string
 	program     *workflow.Program
@@ -454,6 +455,31 @@ func (a *App) Close() error {
 	return err
 }
 func (a *App) Root() string { return a.cfg.Root }
+
+// ActiveCount reports the number of active (unfinished) runs, running
+// background jobs and tasks, and a live voice session, used by `jarvis serve --listen` to keep the Unix-socket
+// daemon alive while work is in flight.
+func (a *App) ActiveCount() int {
+	a.mu.Lock()
+	entries := make([]*runEntry, 0, len(a.runs))
+	for _, e := range a.runs {
+		entries = append(entries, e)
+	}
+	a.mu.Unlock()
+	active := 0
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		e.mu.Lock()
+		finished := e.view.Finished
+		e.mu.Unlock()
+		if !finished {
+			active++
+		}
+	}
+	return active + a.jobs.activeCount() + a.tasks.activeCount() + a.voice.activeCount()
+}
 func (a *App) Catalog() catalog.Store {
 	return catalog.Store{Root: filepath.Join(a.cfg.Root, ".local", "catalog")}
 }
@@ -503,6 +529,7 @@ func identifier() (string, error) {
 type runAdmission struct {
 	phase             workflow.Phase
 	timeout           time.Duration
+	operator          string
 	program           *workflow.Program
 	assisted          bool
 	assistOptions     AssistOptions
@@ -524,13 +551,17 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 	} else {
 		ctx, cancel = context.WithCancel(a.ctx)
 	}
+	op := spec.operator
+	if op == "" {
+		op = a.cfg.Operator
+	}
 	view := RunView{
 		RunID:             id,
 		State:             workflow.State{Phase: spec.phase},
 		ProgramGeneration: spec.programGeneration,
 		EvidenceDir:       filepath.Join(a.cfg.Root, "evidence", "private", id),
 		Records:           []computer.Record{},
-		Operator:          a.cfg.Operator,
+		Operator:          op,
 	}
 	if spec.program != nil {
 		view.Capability = spec.program.Capability()
@@ -538,6 +569,7 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 	entry := &runEntry{
 		startedAt:     time.Now().UTC(),
 		timeout:       spec.timeout,
+		operator:      op,
 		program:       spec.program,
 		cancel:        cancel,
 		done:          make(chan struct{}),
@@ -625,6 +657,15 @@ func timeoutFailure(timeout time.Duration, failure error) error {
 }
 
 func (a *App) Start(req StartRequest) (string, error) {
+	return a.StartWithOperator(req, a.cfg.Operator)
+}
+
+// StartWithOperator starts a replay run attributed to operator (empty or
+// OperatorAgent). A yolo agent socket uses it on a host a person also operates.
+func (a *App) StartWithOperator(req StartRequest, operator string) (string, error) {
+	if err := validOperator(operator); err != nil {
+		return "", err
+	}
 	if err := a.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -640,7 +681,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err = adapter.ValidateStartOptions(req, binding); err != nil {
 		return "", err
 	}
-	p, binding, err := a.compileForBinding(req.CapabilityPath, binding, a.cfg.Operator == OperatorAgent)
+	p, binding, err := a.compileForBinding(req.CapabilityPath, binding, a.actsForAgent(operator))
 	if err != nil {
 		return "", err
 	}
@@ -670,6 +711,7 @@ func (a *App) Start(req StartRequest) (string, error) {
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
+		operator:          operator,
 		program:           p,
 		assisted:          req.Assisted,
 		assistOptions:     assistOptions,
@@ -746,7 +788,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		return
 	}
 	// Before StartRun, so no control can reach an unmarked run.
-	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
+	if err = writeOperatorSidecar(e.view.EvidenceDir, a.runOperator(e)); err != nil {
 		recorder.file.Close()
 		failure = err
 		return

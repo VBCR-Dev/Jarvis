@@ -17,7 +17,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -64,14 +63,20 @@ type discoveryGetRequest struct {
 	OmitScreenshot     bool   `json:"omit_screenshot,omitempty"`
 }
 
-func (a *App) configureDiscovery(r *serve.Router) error {
-	if err := r.Register("jarvis.discovery.start", handler(func(_ context.Context, p DiscoveryRequest) (runID, error) {
-		id, err := a.Discover(p)
+func (a *App) configureDiscovery(register opRegistrar) error {
+	if err := register("jarvis.discovery.start", handler(func(ctx context.Context, p DiscoveryRequest) (runID, error) {
+		// Over the wire a path is relative to the product root, as every other
+		// path param is and as the agent gate checks it; Discover alone would
+		// read it relative to this process's working directory.
+		if p.Fixture != "" {
+			p.Fixture = a.resolve(p.Fixture)
+		}
+		id, err := a.DiscoverWithOperator(p, a.requestOperator(ctx))
 		return runID{id}, err
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
+	return register("jarvis.discovery.get", handler(func(_ context.Context, p discoveryGetRequest) (RunView, error) {
 		return a.runView(p.RunID, p.CursorRecords, nil, viewOptions{
 			KnownObservationID: p.KnownObservationID,
 			OmitScreenshot:     p.OmitScreenshot,
@@ -79,6 +84,15 @@ func (a *App) configureDiscovery(r *serve.Router) error {
 	}))
 }
 func (a *App) Discover(req DiscoveryRequest) (string, error) {
+	return a.DiscoverWithOperator(req, a.cfg.Operator)
+}
+
+// DiscoverWithOperator starts a discovery run attributed to operator (empty or
+// OperatorAgent). A yolo agent socket uses it on a host a person also operates.
+func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (string, error) {
+	if err := validOperator(operator); err != nil {
+		return "", err
+	}
 	if err := a.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -127,7 +141,7 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 			return "", err
 		}
 	}
-	route, err := a.routeDiscovery(binding, planner, req)
+	route, err := a.routeDiscovery(binding, planner, req, a.actsForAgent(operator))
 	if err != nil {
 		return "", err
 	}
@@ -136,9 +150,10 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 		return "", keyErr
 	}
 	ctx, e, inputs, err := a.admitRun(runAdmission{
-		phase:   "discovering",
-		timeout: timeout,
-		inputs:  req.Inputs,
+		phase:    "discovering",
+		timeout:  timeout,
+		inputs:   req.Inputs,
+		operator: operator,
 	})
 	if err != nil {
 		return "", err
@@ -161,8 +176,8 @@ func (a *App) Discover(req DiscoveryRequest) (string, error) {
 // routeDiscovery decides, before any model is asked, whether an approved catalog
 // capability already does the task. A replayed transcript and a resumed session
 // are both requests for the model loop, so neither is routed.
-func (a *App) routeDiscovery(binding tenantBinding, planner PlannerConfig, req DiscoveryRequest) (catalogRouteResult, error) {
-	route, err := a.routeDiscoveryCatalog(binding, req.Task, req.Inputs)
+func (a *App) routeDiscovery(binding tenantBinding, planner PlannerConfig, req DiscoveryRequest, unattended bool) (catalogRouteResult, error) {
+	route, err := a.routeDiscoveryCatalog(binding, req.Task, req.Inputs, unattended)
 	if llmrouter.IsFixture(planner.Provider) || req.ResumeSession != "" || req.skipCatalogRoute {
 		route.Exact = nil
 	}
@@ -214,7 +229,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	}
 	var recorder *Recorder
 	defer func() { a.ingestFinishedRun(ctx, e, binding, "discovery", recorder, failure) }()
-	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.cfg.Operator)
+	recorder, err = newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.runOperator(e))
 	if err != nil {
 		failure = err
 		return
@@ -298,7 +313,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	e.session = s
 	e.expected, e.lock = pinned.request(e.view.EvidenceDir, digest(contract), capabilitySHA, s, s.Epoch)
 	e.mu.Unlock()
-	unattended := a.cfg.Operator == OperatorAgent
+	unattended := a.actsForAgent(a.runOperator(e))
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
 	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
@@ -374,7 +389,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		record:     record,
 		hints:      route.Hints,
 		find: func(id, revision string) (catalogRouteMatch, error) {
-			return a.findApprovedCapability(binding, id, revision)
+			return a.findApprovedCapability(binding, id, revision, unattended)
 		},
 		frameGate: newLumaFrameGate(),
 		targets:   map[string]workflow.Selector{},
@@ -429,7 +444,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	opened := plannerProvider{}
 	if route.Exact != nil {
 		// Look the entry up again: it may have been revoked since admission.
-		exact, err := a.findApprovedCapability(binding, route.Exact.Entry.ID, route.Exact.Entry.Revision)
+		exact, err := a.findApprovedCapability(binding, route.Exact.Entry.ID, route.Exact.Entry.Revision, unattended)
 		if err == nil {
 			err = exact.Program.ValidateInputs(req.Inputs)
 		}

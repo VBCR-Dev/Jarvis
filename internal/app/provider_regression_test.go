@@ -103,11 +103,11 @@ func TestFindApprovedCapabilityUsesTheApprovedRevision(t *testing.T) {
 		}
 	}
 	for _, revision := range []string{"", "10"} {
-		if m, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", revision); err != nil || m.Entry.Revision != "10" {
+		if m, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", revision, false); err != nil || m.Entry.Revision != "10" {
 			t.Fatalf("revision %q = %+v, %v", revision, m.Entry, err)
 		}
 	}
-	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", "9"); err == nil {
+	if _, err := a.findApprovedCapability(testBankBinding(t), "bank.balance", "9", false); err == nil {
 		t.Fatal("a superseded revision was returned as approved")
 	}
 }

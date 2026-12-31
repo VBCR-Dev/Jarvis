@@ -271,7 +271,7 @@ func (a *App) inputsPut(ctx context.Context, application, key string, value work
 	if err = doc.matches(application, binding.Profile.Parameters); err != nil {
 		return err
 	}
-	line := inputsLogLine("put", application, key, a.actor())
+	line := inputsLogLine("put", application, key, a.actor(ctx))
 	if doc.Values == nil {
 		doc.Values = map[string]workflow.Value{}
 	}
@@ -312,7 +312,7 @@ func (a *App) inputsGet(ctx context.Context, application, key string) (workflow.
 	if !ok || value.Text == "" {
 		return workflow.Value{}, errors.New("inputs value is not stored")
 	}
-	if err = a.appendInputsLog(inputsLogLine("get", application, key, a.actor())); err != nil {
+	if err = a.appendInputsLog(inputsLogLine("get", application, key, a.actor(ctx))); err != nil {
 		return workflow.Value{}, err
 	}
 	return value, nil
@@ -346,7 +346,7 @@ func (a *App) inputsList(ctx context.Context, application string) ([]string, err
 		keys = append(keys, name)
 	}
 	slices.Sort(keys)
-	if err = a.appendInputsLog(inputsLogLine("list-keys", application, "", a.actor())); err != nil {
+	if err = a.appendInputsLog(inputsLogLine("list-keys", application, "", a.actor(ctx))); err != nil {
 		return nil, err
 	}
 	return keys, nil
@@ -370,7 +370,7 @@ func (a *App) inputsDelete(ctx context.Context, application, key string) (bool, 
 	}
 	doc, err := a.readInputsStore(application)
 	if errors.Is(err, os.ErrNotExist) {
-		if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor())); err != nil {
+		if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor(ctx))); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -388,7 +388,7 @@ func (a *App) inputsDelete(ctx context.Context, application, key string) (bool, 
 			return false, err
 		}
 	}
-	if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor())); err != nil {
+	if err = a.appendInputsLog(inputsLogLine("delete", application, key, a.actor(ctx))); err != nil {
 		return false, err
 	}
 	return existed, nil
@@ -483,9 +483,9 @@ func (a *App) writeInputsStore(application string, doc inputsDocument) error {
 // the catalog-validated application and key plus a fixed marker for the value.
 // actor names who an audit line is for: "agent" for a yolo-mode operator,
 // "person" otherwise, so an agent's inputs.put is attributable after the fact.
-func (a *App) actor() string {
-	if a.cfg.Operator != "" {
-		return a.cfg.Operator
+func (a *App) actor(ctx context.Context) string {
+	if operator := a.requestOperator(ctx); operator != "" {
+		return operator
 	}
 	return "person"
 }
@@ -553,7 +553,7 @@ func (a *App) appendInputsLog(line string) error {
 	return f.Sync()
 }
 
-func (a *App) configureInputs(r *serve.Router) error {
+func (a *App) configureInputs(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.inputs.put": handler(func(ctx context.Context, p inputsPutRequest) (struct {
 			Stored bool `json:"stored"`
@@ -599,7 +599,7 @@ func (a *App) configureInputs(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}

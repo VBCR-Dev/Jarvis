@@ -370,7 +370,7 @@ type memoryQuirkPutResponse struct {
 	ID int64 `json:"id"`
 }
 
-func (a *App) configureMemory(r *serve.Router) error {
+func (a *App) configureMemory(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.memory.query": handler(func(ctx context.Context, p memory.QueryOptions) (memory.ContextResult, error) {
 			store, err := a.MemoryStore()
@@ -443,7 +443,7 @@ func (a *App) configureMemory(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}

@@ -77,28 +77,37 @@ type voiceState struct {
 	newSession func(voice.GeminiLiveConfig) voice.LiveSession
 }
 
+func (v *voiceState) activeCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.active {
+		return 1
+	}
+	return 0
+}
+
 // voiceTranscribeRPCTimeout bounds jarvis.voice.transcribe. The host answers
 // jarvis ops one at a time, so a slow speech server would otherwise hold up
 // run controls, cancellation included. The CLI's own --timeout applies there.
 const voiceTranscribeRPCTimeout = 10 * time.Second
 
-func (a *App) configureVoice(r *serve.Router) error {
-	if err := r.Register("jarvis.voice.start", handler(func(ctx context.Context, p VoiceStartRequest) (VoiceStatus, error) {
+func (a *App) configureVoice(register opRegistrar) error {
+	if err := register("jarvis.voice.start", handler(func(ctx context.Context, p VoiceStartRequest) (VoiceStatus, error) {
 		return a.StartVoice(ctx, p)
 	})); err != nil {
 		return err
 	}
-	if err := r.Register("jarvis.voice.stop", handler(func(_ context.Context, _ empty) (VoiceStatus, error) {
+	if err := register("jarvis.voice.stop", handler(func(_ context.Context, _ empty) (VoiceStatus, error) {
 		return a.StopVoice(), nil
 	})); err != nil {
 		return err
 	}
-	if err := r.Register("jarvis.voice.status", handler(func(_ context.Context, _ empty) (VoiceStatus, error) {
+	if err := register("jarvis.voice.status", handler(func(_ context.Context, _ empty) (VoiceStatus, error) {
 		return a.VoiceStatus(), nil
 	})); err != nil {
 		return err
 	}
-	return r.Register("jarvis.voice.transcribe", handler(func(ctx context.Context, p VoiceTranscribeRequest) (VoiceTranscribeResult, error) {
+	return register("jarvis.voice.transcribe", handler(func(ctx context.Context, p VoiceTranscribeRequest) (VoiceTranscribeResult, error) {
 		ctx, cancel := context.WithTimeout(ctx, voiceTranscribeRPCTimeout)
 		defer cancel()
 		text, err := a.TranscribeLocal(ctx, p)
