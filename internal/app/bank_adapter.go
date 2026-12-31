@@ -1,29 +1,21 @@
 package app
 
-import (
-	"context"
-	"errors"
-	"fmt"
+import "errors"
 
-	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
-)
-
-// BankAdapter encapsulates all synthetic jarvis-bank logic: north and south
-// layouts, fault/variant validation, bank program allowlist checks, and owned
-// jarvis-bank process lifecycle.
+// BankAdapter holds the synthetic jarvis-bank rules: its north and south
+// layouts, and the fault and variant switches of the owned bank process.
 type BankAdapter struct{}
 
 func (b *BankAdapter) Application() string { return BankApplication }
 
-func (b *BankAdapter) ResolveBinding(a *App, tenant string, p Profile, raw []byte) (tenantBinding, error) {
-	if tenant != "north" && tenant != "south" {
+func (b *BankAdapter) NarrowBinding(_ *App, binding tenantBinding) (tenantBinding, error) {
+	if binding.Profile.Tenant != "north" && binding.Profile.Tenant != "south" {
 		return tenantBinding{}, errors.New("unknown tenant binding")
 	}
-	return resolveDesktopBinding(a, p, raw, nil)
+	return binding, nil
 }
 
-func (b *BankAdapter) ValidateStartOptions(req StartRequest, _ tenantBinding) error {
+func (b *BankAdapter) ValidateStartOptions(req StartRequest, binding tenantBinding) error {
 	switch req.Fault {
 	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "permission-denied", "session-expired":
 	default:
@@ -34,50 +26,21 @@ func (b *BankAdapter) ValidateStartOptions(req StartRequest, _ tenantBinding) er
 	default:
 		return errors.New("unsupported bank variant")
 	}
-	if req.Variant == "renamed-controls" && req.Tenant != "south" {
+	if req.Variant == "renamed-controls" && binding.Profile.Tenant != "south" {
 		return errors.New("renamed-controls variant requires south tenant")
 	}
 	return nil
 }
 
-func (b *BankAdapter) ValidateDiscoveryOptions(_ DiscoveryRequest, _ tenantBinding) error {
-	return nil
-}
+func (b *BankAdapter) ValidateDiscoveryOptions(DiscoveryRequest, tenantBinding) error { return nil }
 
-func (b *BankAdapter) PrivacyPolicy(binding tenantBinding, inputs map[string]workflow.Value) computer.PrivacyPolicy {
-	return bankPrivacy(binding.Policy, inputs)
-}
-
-func (b *BankAdapter) OpenSession(ctx context.Context, a *App, opts TargetSessionOptions) (TargetSession, error) {
-	var extraArgs []string
-	if opts.Fault != "" && opts.Fault != "none" {
-		extraArgs = append(extraArgs, "--fault", opts.Fault)
+func (b *BankAdapter) LaunchArgs(req StartRequest) []string {
+	var args []string
+	if req.Fault != "" && req.Fault != "none" {
+		args = append(args, "--fault", req.Fault)
 	}
-	if opts.Variant != "" && opts.Variant != "none" {
-		extraArgs = append(extraArgs, "--variant", opts.Variant)
+	if req.Variant != "" && req.Variant != "none" {
+		args = append(args, "--variant", req.Variant)
 	}
-	mismatchErr := opts.MismatchError
-	if mismatchErr == nil {
-		mismatchErr = func(actualTitle string) error {
-			return fmt.Errorf("attached window %q does not match expected title %q", actualTitle, opts.ExpectedTitle)
-		}
-	}
-	return a.openBankSession(ctx, bankSessionOptions{
-		RunID:               opts.RunID,
-		Tenant:              opts.Tenant,
-		PID:                 opts.PID,
-		BankDirName:         opts.StateDirName,
-		ExtraArgs:           extraArgs,
-		ReadOnlyTargets:     opts.ReadOnlyTargets,
-		ExpectedTitle:       opts.ExpectedTitle,
-		OnAdmission:         opts.OnAdmission,
-		MismatchError:       mismatchErr,
-		IgnoreCleanupErrors: opts.IgnoreCleanupErrors,
-	})
-}
-
-// The trusted application boundary owns privacy. Capability metadata can ask
-// for additional protection; it cannot make bank entry fields public.
-func bankPrivacy(policy PolicyDocument, inputs map[string]workflow.Value) computer.PrivacyPolicy {
-	return defaultPrivacyPolicy(policy, inputs)
+	return args
 }

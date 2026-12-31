@@ -1,122 +1,37 @@
 package app
 
-import (
-	"context"
-	"errors"
-	"fmt"
-	"strings"
-	"time"
+import "errors"
 
-	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
-)
-
-// DesktopAdapter adapts general native desktop and browser profiles that attach
-// to an existing process PID under a reviewed PolicyDocument with flexible
-// window title matching.
+// DesktopAdapter handles native desktop and browser profiles that attach to an
+// existing process under a reviewed PolicyDocument.
 type DesktopAdapter struct {
 	AppName string
 }
 
 func (d *DesktopAdapter) Application() string { return d.AppName }
 
-func (d *DesktopAdapter) ResolveBinding(a *App, _ string, p Profile, raw []byte) (tenantBinding, error) {
-	return resolveDesktopBinding(a, p, raw, nil)
+func (d *DesktopAdapter) NarrowBinding(_ *App, binding tenantBinding) (tenantBinding, error) {
+	return binding, nil
 }
 
-func (d *DesktopAdapter) ValidateStartOptions(req StartRequest, _ tenantBinding) error {
+func (d *DesktopAdapter) ValidateStartOptions(req StartRequest, binding tenantBinding) error {
 	if req.Fault != "" && req.Fault != "none" {
-		return errors.New("fault injection is not supported by desktop adapter")
+		return errors.New("fault injection is only supported for jarvis-bank")
 	}
 	if req.Variant != "" && req.Variant != "none" {
-		return errors.New("ui variant is not supported by desktop adapter")
+		return errors.New("variant switch is only supported for jarvis-bank")
 	}
 	if req.PID == 0 {
-		return errors.New("desktop target requires an existing pid")
+		return errPIDRequired(binding.Profile.Application)
 	}
 	return nil
 }
 
-func (d *DesktopAdapter) ValidateDiscoveryOptions(req DiscoveryRequest, _ tenantBinding) error {
+func (d *DesktopAdapter) ValidateDiscoveryOptions(req DiscoveryRequest, binding tenantBinding) error {
 	if req.PID == 0 {
-		return errors.New("desktop target requires an existing pid")
+		return errPIDRequired(binding.Profile.Application)
 	}
 	return nil
 }
 
-func (d *DesktopAdapter) PrivacyPolicy(binding tenantBinding, inputs map[string]workflow.Value) computer.PrivacyPolicy {
-	return defaultPrivacyPolicy(binding.Policy, inputs)
-}
-
-type desktopSession struct {
-	client              *computer.Client
-	session             computer.Session
-	ignoreCleanupErrors bool
-}
-
-func (s *desktopSession) Client() *computer.Client  { return s.client }
-func (s *desktopSession) Session() computer.Session { return s.session }
-
-func (s *desktopSession) Close(failure *error, resolve func() computer.Session) {
-	if s == nil {
-		return
-	}
-	target := s.session
-	if resolve != nil {
-		if resolved := resolve(); resolved.ID != "" {
-			target = resolved
-		}
-	}
-	if s.client != nil {
-		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, err := s.client.Control(c, target, "detach")
-		cancel()
-		if err != nil && !s.ignoreCleanupErrors && failure != nil && *failure == nil {
-			*failure = err
-		}
-	}
-}
-
-func matchesFlexibleWindowTitle(actual, expected string) bool {
-	if actual == "" || expected == "" {
-		return false
-	}
-	return actual == expected || strings.Contains(actual, expected)
-}
-
-func (d *DesktopAdapter) OpenSession(ctx context.Context, a *App, opts TargetSessionOptions) (TargetSession, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if opts.PID == 0 {
-		return nil, errors.New("desktop target requires an existing pid")
-	}
-	client, err := a.broker()
-	if err != nil {
-		return nil, err
-	}
-	session, admission, err := client.AttachFocusedReady(ctx, opts.RunID, opts.PID, opts.ReadOnlyTargets)
-	if opts.OnAdmission != nil {
-		opts.OnAdmission(admission)
-	}
-	if err != nil {
-		err = errors.Join(err, a.discardBroker(client))
-		return nil, err
-	}
-	ds := &desktopSession{
-		client:              client,
-		session:             session,
-		ignoreCleanupErrors: opts.IgnoreCleanupErrors,
-	}
-	if !matchesFlexibleWindowTitle(session.Window.Title, opts.ExpectedTitle) {
-		var mismatchErr error
-		if opts.MismatchError != nil {
-			mismatchErr = opts.MismatchError(session.Window.Title)
-		} else {
-			mismatchErr = fmt.Errorf("attached window %q does not match expected title %q", session.Window.Title, opts.ExpectedTitle)
-		}
-		ds.Close(&mismatchErr, nil)
-		return nil, mismatchErr
-	}
-	return ds, nil
-}
+func (d *DesktopAdapter) LaunchArgs(StartRequest) []string { return nil }

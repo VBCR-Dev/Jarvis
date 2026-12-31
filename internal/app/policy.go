@@ -22,13 +22,95 @@ type PolicySelector struct {
 	Ancestor   string                 `json:"ancestor,omitempty"`
 }
 
+// WindowMatcher describes a reviewed window matching rule. At least one field
+// must be set; when multiple fields are set, all specified fields must match.
+type WindowMatcher struct {
+	Title       string `json:"title,omitempty"`
+	TitlePrefix string `json:"title_prefix,omitempty"`
+	ProcessName string `json:"process_name,omitempty"`
+}
+
+func (m WindowMatcher) validate() error {
+	if m.Title == "" && m.TitlePrefix == "" && m.ProcessName == "" {
+		return errors.New("window matcher requires title, title_prefix, or process_name")
+	}
+	if m.Title != "" && m.TitlePrefix != "" {
+		return errors.New("window matcher cannot specify both title and title_prefix")
+	}
+	return nil
+}
+
+// Matches reports whether w satisfies every criterion declared by m.
+func (m WindowMatcher) Matches(w computer.Window) bool {
+	if m.Title == "" && m.TitlePrefix == "" && m.ProcessName == "" {
+		return false
+	}
+	if m.Title != "" && w.Title != m.Title {
+		return false
+	}
+	if m.TitlePrefix != "" && !strings.HasPrefix(w.Title, m.TitlePrefix) {
+		return false
+	}
+	if m.ProcessName != "" {
+		if w.ProcessIdentity == "" {
+			return false
+		}
+		if w.ProcessIdentity != m.ProcessName {
+			if strings.ContainsAny(m.ProcessName, `/\`) || filepath.Base(w.ProcessIdentity) != m.ProcessName {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// allows reports whether every window matching want is also guaranteed to match
+// this reviewed policy matcher (i.e., want does not widen m).
+func (m WindowMatcher) allows(want WindowMatcher) bool {
+	if m.validate() != nil || want.validate() != nil {
+		return false
+	}
+	if m.Title != "" && want.Title != m.Title {
+		return false
+	}
+	if m.TitlePrefix != "" {
+		titleMatches := want.Title != "" && strings.HasPrefix(want.Title, m.TitlePrefix)
+		prefixMatches := want.TitlePrefix != "" && strings.HasPrefix(want.TitlePrefix, m.TitlePrefix)
+		if !titleMatches && !prefixMatches {
+			return false
+		}
+	}
+	if m.ProcessName != "" && want.ProcessName != m.ProcessName {
+		return false
+	}
+	return true
+}
+
+func (m WindowMatcher) describe() string {
+	parts := make([]string, 0, 2)
+	if m.Title != "" {
+		parts = append(parts, fmt.Sprintf("title=%q", m.Title))
+	}
+	if m.TitlePrefix != "" {
+		parts = append(parts, fmt.Sprintf("title_prefix=%q", m.TitlePrefix))
+	}
+	if m.ProcessName != "" {
+		parts = append(parts, fmt.Sprintf("process_name=%q", m.ProcessName))
+	}
+	if len(parts) == 0 {
+		return "<empty window matcher>"
+	}
+	return strings.Join(parts, ", ")
+}
+
 // PolicyDocument is the reviewed application allowlist. Profiles and overlays
 // may only narrow it — never widen windows, targets, kinds, effects, or the
 // unattended_change flag.
 type PolicyDocument struct {
 	SchemaVersion      int              `json:"schema_version"`
 	Application        string           `json:"application"`
-	Windows            []string         `json:"windows"`
+	Windows            []string         `json:"windows,omitempty"`
+	WindowMatchers     []WindowMatcher  `json:"window_matchers,omitempty"`
 	EditableFields     []PolicySelector `json:"editable_fields"`
 	ReadOnlyTargets    []PolicySelector `json:"read_only_targets"`
 	PermittedStepKinds []string         `json:"permitted_step_kinds"`
@@ -66,8 +148,8 @@ func (p PolicyDocument) validate() error {
 	if p.SchemaVersion != 1 || p.Application == "" {
 		return errors.New("policy identity is invalid")
 	}
-	if len(p.Windows) == 0 {
-		return errors.New("policy requires at least one window title")
+	if len(p.Windows) == 0 && len(p.WindowMatchers) == 0 {
+		return errors.New("policy requires at least one window title or window matcher")
 	}
 	seenWindow := map[string]bool{}
 	for _, w := range p.Windows {
@@ -75,6 +157,16 @@ func (p PolicyDocument) validate() error {
 			return errors.New("policy windows must be non-empty and unique")
 		}
 		seenWindow[w] = true
+	}
+	seenMatcher := map[WindowMatcher]bool{}
+	for _, m := range p.WindowMatchers {
+		if err := m.validate(); err != nil {
+			return fmt.Errorf("policy window_matchers: %w", err)
+		}
+		if seenMatcher[m] {
+			return errors.New("policy window_matchers must be unique")
+		}
+		seenMatcher[m] = true
 	}
 	if len(p.PermittedStepKinds) == 0 || len(p.PermittedEffects) == 0 {
 		return errors.New("policy requires permitted step kinds and effects")
@@ -171,7 +263,24 @@ func (p PolicyDocument) containsSelector(list []PolicySelector, want PolicySelec
 }
 
 func (p PolicyDocument) AllowsWindow(title string) bool {
-	return slices.Contains(p.Windows, title)
+	return p.AllowsWindowMatcher(WindowMatcher{Title: title})
+}
+
+func (p PolicyDocument) AllowsWindowMatcher(want WindowMatcher) bool {
+	if want.validate() != nil {
+		return false
+	}
+	for _, w := range p.Windows {
+		if (WindowMatcher{Title: w}).allows(want) {
+			return true
+		}
+	}
+	for _, m := range p.WindowMatchers {
+		if m.allows(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p PolicyDocument) AllowsReadOnly(s computer.Selector) bool {

@@ -122,6 +122,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 
 	t.Run("discovery", func(t *testing.T) {
 		root := t.TempDir()
+		installBankProfile(t, root, "north")
 		a, err := New(context.Background(), Config{Root: root})
 		if err != nil {
 			t.Fatal(err)

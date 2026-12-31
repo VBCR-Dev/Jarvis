@@ -273,7 +273,6 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
-			InputsApplication:      &VaniDesktopAdapter{DesktopAdapter: DesktopAdapter{AppName: InputsApplication}},
 		},
 		defaultAdapter: &DesktopAdapter{},
 	}, nil
@@ -572,21 +571,21 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			}
 		})
 	}()
-	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
+		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
-		StateDirName:    e.view.RunID,
-		Fault:           req.Fault,
-		Variant:         req.Variant,
+		BankDirName:     e.view.RunID,
+		ExtraArgs:       adapter.LaunchArgs(req),
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
+		WindowMatcher:   binding.Profile.windowMatcher(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
 			e.mu.Unlock()
 		},
-		MismatchError: func(string) error {
+		MismatchError: func(computer.Window) error {
 			return errors.New("attached window does not match the target profile")
 		},
 	})
@@ -594,7 +593,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		failure = err
 		return
 	}
-	defer ts.Close(&failure, func() computer.Session {
+	defer as.close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
@@ -603,7 +602,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		return s
 	})
-	client, session := ts.Client(), ts.Session()
+	client, session := as.client, as.session
 	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err
@@ -642,7 +641,7 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: p.Digest(), RunID: session.RunID, SessionID: session.ID, Epoch: session.Epoch}
 	e.mu.Unlock()
 	onRecord := a.replaySink(recorder, e)
-	privacy := adapter.PrivacyPolicy(binding, req.Inputs)
+	privacy := bankPrivacy(binding.Policy, req.Inputs)
 	privacy.PID = session.Window.PID
 	privacy.WindowID = session.Window.ID
 	e.mu.Lock()

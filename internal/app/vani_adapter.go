@@ -7,14 +7,14 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
-// VaniDesktopApplication is the desktop automation application identifier for
-// Vani when running desktop sessions bound to Vani's reviewed parameter catalog.
+// VaniDesktopApplication is the application identifier of a Vani desktop
+// session. It is separate from InputsApplication ("vani"), which stays a pure
+// inputs catalog that the desktop loader refuses.
 const VaniDesktopApplication = "vani-desktop"
 
-// VaniDesktopAdapter adapts Vani desktop automation profiles by embedding
-// DesktopAdapter and binding Vani's reviewed parameter catalog from
-// profiles/vani.json (and policies/vani.json). Pure kind:"inputs" profiles
-// continue to be refused by the desktop loader with ErrDesktopRefusesInputs.
+// VaniDesktopAdapter is a DesktopAdapter whose parameters are held to a reviewed
+// inputs catalog: a profile that names none gets the catalog's, and a profile
+// that names one the catalog does not is refused.
 type VaniDesktopAdapter struct {
 	DesktopAdapter
 	// CatalogApplication names the reviewed inputs catalog to bind.
@@ -29,30 +29,12 @@ func (v *VaniDesktopAdapter) Application() string {
 	return VaniDesktopApplication
 }
 
-func (v *VaniDesktopAdapter) catalogApplication() string {
-	if v.CatalogApplication != "" {
-		return v.CatalogApplication
+func (v *VaniDesktopAdapter) NarrowBinding(a *App, binding tenantBinding) (tenantBinding, error) {
+	application := v.CatalogApplication
+	if application == "" {
+		application = InputsApplication
 	}
-	return InputsApplication
-}
-
-func (v *VaniDesktopAdapter) ResolveBinding(a *App, _ string, p Profile, raw []byte) (tenantBinding, error) {
-	if p.Kind == ProfileKindInputs {
-		return tenantBinding{}, ErrDesktopRefusesInputs
-	}
-	allowPolicy := func(prof Profile) (string, bool) {
-		// Allow a Vani desktop profile with application:"vani" to reference
-		// policy:"vani-desktop" so policies/vani.json remains a pure inputs catalog.
-		if prof.Application == InputsApplication && prof.Policy == VaniDesktopApplication {
-			return VaniDesktopApplication, true
-		}
-		return "", false
-	}
-	binding, err := resolveDesktopBinding(a, p, raw, allowPolicy)
-	if err != nil {
-		return tenantBinding{}, err
-	}
-	catalog, err := a.inputsProfile(v.catalogApplication())
+	catalog, err := a.inputsProfile(application)
 	if err != nil {
 		return tenantBinding{}, fmt.Errorf("vani desktop adapter failed to load reviewed parameter catalog: %w", err)
 	}
@@ -65,8 +47,7 @@ func (v *VaniDesktopAdapter) ResolveBinding(a *App, _ string, p Profile, raw []b
 		allowed[param.Name] = param
 	}
 	for _, param := range binding.Profile.Parameters {
-		reviewed, ok := allowed[param.Name]
-		if !ok || reviewed != param {
+		if reviewed, ok := allowed[param.Name]; !ok || reviewed != param {
 			return tenantBinding{}, errors.New("vani desktop profile widens the reviewed parameter catalog")
 		}
 	}

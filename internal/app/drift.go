@@ -103,24 +103,24 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	adapter := a.adapterFor(binding.Profile.Application)
-	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           runID,
+		Application:     binding.Profile.Application,
 		Tenant:          tenant,
 		PID:             pid,
-		StateDirName:    "drift-" + runID,
+		BankDirName:     "drift-" + runID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
-		MismatchError: func(actualTitle string) error {
-			return fmt.Errorf("attached window %q does not match profile", actualTitle)
+		WindowMatcher:   binding.Profile.windowMatcher(),
+		MismatchError: func(actual computer.Window) error {
+			return fmt.Errorf("attached window %q does not match profile", actual.Title)
 		},
 		IgnoreCleanupErrors: true,
 	})
 	if err != nil {
 		return out, err
 	}
-	defer ts.Close(nil, nil)
-	client, session := ts.Client(), ts.Session()
+	defer as.close(nil, nil)
+	client, session := as.client, as.session
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one

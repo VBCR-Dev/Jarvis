@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -38,17 +40,33 @@ var ErrDesktopRefusesInputs = errors.New("desktop loader refuses an inputs profi
 // Kind "inputs" is a different loader (no window, no broker, no discovery).
 // profile stays the desktop loader and refuses that kind.
 type Profile struct {
-	SchemaVersion   int                  `json:"schema_version"`
-	Tenant          string               `json:"tenant"`
-	Application     string               `json:"application"`
-	Policy          string               `json:"policy"`
-	Platforms       []string             `json:"platforms"`
-	WindowTitle     string               `json:"window_title"`
-	ReadOnlyTargets []computer.Selector  `json:"read_only_targets"`
-	Overlay         string               `json:"overlay,omitempty"`
-	Overlays        []string             `json:"overlays,omitempty"`
-	Kind            string               `json:"kind,omitempty"`
-	Parameters      []workflow.Parameter `json:"parameters,omitempty"`
+	SchemaVersion     int                  `json:"schema_version"`
+	Tenant            string               `json:"tenant"`
+	Application       string               `json:"application"`
+	Policy            string               `json:"policy"`
+	Platforms         []string             `json:"platforms"`
+	WindowTitle       string               `json:"window_title,omitempty"`
+	WindowMatcher     *WindowMatcher       `json:"window_matcher,omitempty"`
+	ReadOnlyTargets   []computer.Selector  `json:"read_only_targets"`
+	Overlay           string               `json:"overlay,omitempty"`
+	Overlays          []string             `json:"overlays,omitempty"`
+	Kind              string               `json:"kind,omitempty"`
+	InputsApplication string               `json:"inputs_application,omitempty"`
+	Parameters        []workflow.Parameter `json:"parameters,omitempty"`
+}
+
+func (p Profile) windowMatcher() WindowMatcher {
+	if p.WindowMatcher != nil {
+		return *p.WindowMatcher
+	}
+	return WindowMatcher{Title: p.WindowTitle}
+}
+
+func validTenantID(tenant string) error {
+	if tenant == "" || strings.Contains(tenant, "/") || strings.Contains(tenant, `\`) || strings.Contains(tenant, "..") || !parameterName.MatchString(tenant) {
+		return errors.New("unknown tenant binding: invalid profile name")
+	}
+	return nil
 }
 
 // tenantOverlay is one reviewed specialization and the exact bytes it was read
@@ -86,15 +104,18 @@ func (b tenantBinding) overlayFor(id, revision string) (tenantOverlay, bool) {
 	return tenantOverlay{}, false
 }
 
+// profile is the only desktop profile loader. Everything a run, discovery, drift
+// or qualification may do is checked here against the reviewed policy; the
+// application's adapter can then only refuse the binding or narrow it.
 func (a *App) profile(tenant string) (tenantBinding, error) {
 	var out tenantBinding
-	if err := validTenantName(tenant); err != nil {
-		return out, errors.New("unknown tenant binding")
+	if err := validTenantID(tenant); err != nil {
+		return out, err
 	}
 	raw, err := readBounded(filepath.Join(a.cfg.Root, "profiles", tenant+".json"), 1<<20)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return out, errors.New("unknown tenant binding")
+			return out, fmt.Errorf("unknown tenant binding %q", tenant)
 		}
 		return out, err
 	}
@@ -113,8 +134,108 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if p.Kind != "" {
 		return out, errors.New("unknown profile kind")
 	}
-	adapter := a.adapterFor(p.Application)
-	return adapter.ResolveBinding(a, tenant, p, raw)
+	if p.WindowTitle != "" && p.WindowMatcher != nil {
+		return out, errors.New("profile cannot specify both window_title and window_matcher")
+	}
+	matcher := p.windowMatcher()
+	if err = matcher.validate(); err != nil {
+		return out, errors.New("profile identity mismatch")
+	}
+	if err = validateParameterList(p.Parameters, false); err != nil {
+		return out, err
+	}
+	if p.InputsApplication != "" {
+		inputsBinding, err := a.inputsProfile(p.InputsApplication)
+		if err != nil {
+			return out, fmt.Errorf("profile inputs_application %q: %w", p.InputsApplication, err)
+		}
+		merged, err := mergeInputsParameters(p.Parameters, inputsBinding.Profile.Parameters)
+		if err != nil {
+			return out, err
+		}
+		p.Parameters = merged
+	}
+	if p.Policy == "" {
+		p.Policy = p.Application
+	}
+	if p.Policy != p.Application {
+		return out, errors.New("profile policy reference must match application")
+	}
+	supported := false
+	for _, platform := range p.Platforms {
+		if platform == runtime.GOOS {
+			supported = true
+		}
+	}
+	if !supported {
+		return out, errors.New("profile does not support this platform")
+	}
+	policy, policyBytes, policySHA, err := a.loadPolicy(p.Policy)
+	if err != nil {
+		return out, err
+	}
+	if policy.Application != p.Application {
+		return out, errors.New("profile application does not match reviewed policy")
+	}
+	if !policy.AllowsWindowMatcher(matcher) {
+		return out, fmt.Errorf("profile window %s is outside reviewed policy", matcher.describe())
+	}
+	for _, target := range p.ReadOnlyTargets {
+		if !policy.AllowsReadOnly(target) {
+			return out, fmt.Errorf("binding attempts to widen input policy for %s", target.Name)
+		}
+	}
+	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
+	paths := p.Overlays
+	if p.Overlay != "" {
+		paths = append([]string{p.Overlay}, paths...)
+	}
+	for _, path := range paths {
+		overlayRaw, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes)
+		if err != nil {
+			return out, err
+		}
+		o, err := workflow.DecodeOverlay(overlayRaw)
+		if err != nil {
+			return out, err
+		}
+		if o.Tenant != p.Tenant {
+			return out, errors.New("overlay tenant does not match profile")
+		}
+		if err = assertOverlayWithinPolicy(o, policy); err != nil {
+			return out, err
+		}
+		// Two overlays naming one capability revision would make the applied
+		// specialization depend on ordering. Refuse rather than pick.
+		if _, duplicate := out.overlayFor(o.CapabilityID, o.Revision); duplicate {
+			return out, fmt.Errorf("tenant declares two overlays for %s revision %s", o.CapabilityID, o.Revision)
+		}
+		out.Overlays = append(out.Overlays, tenantOverlay{Path: path, Bytes: overlayRaw, Overlay: o})
+	}
+	return a.adapterFor(p.Application).NarrowBinding(a, out)
+}
+
+// mergeInputsParameters appends reviewed sensitive parameters from an inputs
+// catalog onto a desktop profile's parameter list without allowing the desktop
+// profile to weaken sensitivity or redefine a parameter with a conflicting type.
+func mergeInputsParameters(base, catalog []workflow.Parameter) ([]workflow.Parameter, error) {
+	out := make([]workflow.Parameter, 0, len(base)+len(catalog))
+	existing := make(map[string]workflow.Parameter, len(base))
+	for _, p := range base {
+		out = append(out, p)
+		existing[p.Name] = p
+	}
+	for _, p := range catalog {
+		if prev, ok := existing[p.Name]; ok {
+			if prev != p {
+				return nil, fmt.Errorf("profile parameter %q conflicts with inputs catalog", p.Name)
+			}
+			continue
+		}
+		out = append(out, p)
+		existing[p.Name] = p
+	}
+	return out, nil
 }
 
 // assertOverlayWithinPolicy refuses overlay target rungs outside the reviewed
@@ -201,4 +322,16 @@ func profileAllowsReadLadder(profile Profile, selector workflow.Selector) bool {
 		}
 	}
 	return len(selector.Ladder()) > 0
+}
+
+// The trusted application boundary owns privacy. Capability metadata can ask
+// for additional protection; it cannot make bank entry fields public.
+func bankPrivacy(policy PolicyDocument, inputs map[string]workflow.Value) computer.PrivacyPolicy {
+	p := computer.PrivacyPolicy{SensitiveTargets: policy.SensitiveComputerSelectors()}
+	for _, v := range inputs {
+		if v.Type == "string" && v.Text != "" {
+			p.Watched = append(p.Watched, v.Text)
+		}
+	}
+	return p
 }

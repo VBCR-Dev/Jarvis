@@ -86,7 +86,7 @@ func TestBankAdapterValidationAndLayouts(t *testing.T) {
 	}
 }
 
-func setupBrowserDesktopFixture(t *testing.T, windowTitle string) (*App, string, string) {
+func setupBrowserDesktopFixture(t *testing.T, titlePrefix string) (*App, string, string) {
 	t.Helper()
 	t.Setenv("JARVIS_DIAGNOSTIC_BROKER", "1")
 	root := t.TempDir()
@@ -96,9 +96,9 @@ func setupBrowserDesktopFixture(t *testing.T, windowTitle string) (*App, string,
 		}
 	}
 	policy := PolicyDocument{
-		SchemaVersion: 1,
-		Application:   "acme-browser",
-		Windows:       []string{windowTitle},
+		SchemaVersion:  1,
+		Application:    "acme-browser",
+		WindowMatchers: []WindowMatcher{{TitlePrefix: titlePrefix}},
 		ReadOnlyTargets: []PolicySelector{
 			{Role: "text_field", Name: "Balance"},
 		},
@@ -121,7 +121,7 @@ func setupBrowserDesktopFixture(t *testing.T, windowTitle string) (*App, string,
 		Application:   "acme-browser",
 		Policy:        "acme-browser",
 		Platforms:     []string{runtime.GOOS},
-		WindowTitle:   windowTitle,
+		WindowMatcher: &WindowMatcher{TitlePrefix: titlePrefix},
 		ReadOnlyTargets: []computer.Selector{
 			{Role: "text_field", Name: "Balance"},
 		},
@@ -179,7 +179,7 @@ func setupBrowserDesktopFixture(t *testing.T, windowTitle string) (*App, string,
 
 func TestDesktopAdapterStartDriftDiscoverAndEvidence(t *testing.T) {
 	// Diagnostic broker reports window title "Diagnostic bank". Using "Diagnostic"
-	// verifies DesktopAdapter's flexible window title matching.
+	// verifies matching by a reviewed title prefix.
 	a, wantPolicySHA, root := setupBrowserDesktopFixture(t, "Diagnostic")
 
 	// 1. DesktopAdapter requires an existing PID for Start, Discover, and Drift.
@@ -211,7 +211,7 @@ func TestDesktopAdapterStartDriftDiscoverAndEvidence(t *testing.T) {
 		t.Fatalf("Start with fault on DesktopAdapter = %v, want fault rejection", err)
 	}
 
-	// 2. Drift succeeds against a non-bank PID with flexible window title.
+	// 2. Drift succeeds against a non-bank PID with a title prefix.
 	driftCtx, driftCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer driftCancel()
 	report, err := a.Drift(driftCtx, "capability.json", "browser-portal", 1)
@@ -348,7 +348,7 @@ func TestDesktopAdapterStartDriftDiscoverAndEvidence(t *testing.T) {
 func TestDesktopAdapterRejectsMismatchedWindowAndPolicyWidening(t *testing.T) {
 	a, _, root := setupBrowserDesktopFixture(t, "Unrelated Browser")
 
-	// Window title "Diagnostic bank" does not contain "Unrelated Browser".
+	// Window title "Diagnostic bank" does not start with "Unrelated Browser".
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, err := a.Drift(ctx, "capability.json", "browser-portal", 1); err == nil || !strings.Contains(err.Error(), "does not match profile") {
@@ -362,7 +362,7 @@ func TestDesktopAdapterRejectsMismatchedWindowAndPolicyWidening(t *testing.T) {
 		Application:   "acme-browser",
 		Policy:        "acme-browser",
 		Platforms:     []string{runtime.GOOS},
-		WindowTitle:   "Unrelated Browser",
+		WindowMatcher: &WindowMatcher{TitlePrefix: "Unrelated Browser"},
 		ReadOnlyTargets: []computer.Selector{
 			{Role: "button", Name: "Delete Account"},
 		},
@@ -480,9 +480,9 @@ type customRecordingAdapter struct {
 	started  bool
 }
 
-func (c *customRecordingAdapter) ResolveBinding(a *App, tenant string, p Profile, raw []byte) (tenantBinding, error) {
+func (c *customRecordingAdapter) NarrowBinding(a *App, binding tenantBinding) (tenantBinding, error) {
 	c.resolved = true
-	return c.DesktopAdapter.ResolveBinding(a, tenant, p, raw)
+	return c.DesktopAdapter.NarrowBinding(a, binding)
 }
 
 func (c *customRecordingAdapter) ValidateStartOptions(req StartRequest, binding tenantBinding) error {

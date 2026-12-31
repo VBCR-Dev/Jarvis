@@ -153,18 +153,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	initial, err := discoveryInitialProgram(BankApplication)
+	binding, err := a.profile(req.Tenant)
 	if err != nil {
 		failure = err
 		return
 	}
-	recorder, err := NewRecorder(e.view.EvidenceDir, initial, contract, computer.Session{RunID: e.view.RunID}, "")
+	recorder, err := newDiscoveryRecorder(e.view.EvidenceDir, binding, contract, computer.Session{RunID: e.view.RunID}, a.cfg.Operator)
 	if err != nil {
-		failure = err
-		return
-	}
-	if err = writeOperatorSidecar(e.view.EvidenceDir, a.cfg.Operator); err != nil {
-		recorder.file.Close()
 		failure = err
 		return
 	}
@@ -203,37 +198,20 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		}
 		e.mu.Unlock()
 	}
-	binding, err := a.profile(req.Tenant)
-	if err != nil {
-		failure = err
-		return
-	}
-	if binding.Profile.Application != BankApplication {
-		if appInitial, initErr := discoveryInitialProgram(binding.Profile.Application); initErr == nil {
-			if err = recorder.SetProgram(appInitial, true); err != nil {
-				failure = err
-				return
-			}
-		}
-	}
-	if err = attachDiscoveryBinding(e.view.EvidenceDir, recorder, binding); err != nil {
-		failure = err
-		return
-	}
-	adapter := a.adapterFor(binding.Profile.Application)
-	ts, err := adapter.OpenSession(ctx, a, TargetSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
+		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
-		StateDirName:    e.view.RunID,
+		BankDirName:     e.view.RunID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
+		WindowMatcher:   binding.Profile.windowMatcher(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
 			e.mu.Unlock()
 		},
-		MismatchError: func(string) error {
+		MismatchError: func(computer.Window) error {
 			return errors.New("discovery attachment does not match the trusted tenant profile")
 		},
 	})
@@ -241,8 +219,8 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	defer ts.Close(&failure, nil)
-	client, s := ts.Client(), ts.Session()
+	defer as.close(&failure, nil)
+	client, s := as.client, as.session
 	recorder.SetSession(s)
 	_, capabilitySHA := recorder.admission()
 	e.mu.Lock()
@@ -252,7 +230,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	unattended := a.cfg.Operator == OperatorAgent
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
-	privacy := adapter.PrivacyPolicy(binding, req.Inputs)
+	privacy := bankPrivacy(binding.Policy, req.Inputs)
 	privacy.PID = s.Window.PID
 	privacy.WindowID = s.Window.ID
 	e.mu.Lock()

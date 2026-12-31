@@ -68,8 +68,8 @@ type targetFlags struct {
 }
 
 func addTargetFlags(fs *flag.FlagSet, dst *targetFlags) {
-	fs.StringVar(&dst.tenant, "tenant", "north", "north or south")
-	fs.UintVar(&dst.pid, "pid", 0, "attach existing bank PID")
+	fs.StringVar(&dst.tenant, "tenant", "north", "registered profile name from profiles/<tenant>.json")
+	fs.UintVar(&dst.pid, "pid", 0, "attach existing application PID (required for non-bank profiles)")
 }
 
 func validatePID(pid uint) error {
