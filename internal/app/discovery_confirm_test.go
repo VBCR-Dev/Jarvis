@@ -180,14 +180,17 @@ func TestUnprovenStepReachesTheModelAndClocksCountOnce(t *testing.T) {
 	if first.InferenceMS < 300 || first.Last.DispatchMS >= wait.Milliseconds() || first.Last.TotalMS < wait.Milliseconds() {
 		t.Fatalf("clocks after one step: %+v", first)
 	}
-	// Two more steps of the same answer.
+	// Two more steps of the same answer. The last one's clock starts during the
+	// one before it, so it cannot cover more than both took.
+	began := time.Now()
 	for _, output := range []string{`"output":"balance"`, `"output":"again"`} {
 		if res := r.exec.execute(ctx, "desktop_step", json.RawMessage(strings.Replace(readBalanceStep, `"output":"balance"`, output, 1))); res.IsError {
 			t.Fatal(res.message())
 		}
 	}
+	both := time.Since(began).Milliseconds()
 	last := r.entry.view.DiscoveryProgress.Clocks
-	if last.InferenceMS != first.InferenceMS || last.Last.TotalMS >= wait.Milliseconds() || last.Last.TransportMS >= wait.Milliseconds() {
+	if last.InferenceMS != first.InferenceMS || last.Last.TotalMS > both+1 || last.Last.TransportMS > both+1 {
 		t.Fatalf("one answer was counted again: %+v then %+v", first, last)
 	}
 	// Nothing on the screen changed, so it is no proof.
