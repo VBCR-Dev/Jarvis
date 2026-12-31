@@ -392,7 +392,7 @@ const manviTestTimeout = "-timeout=20m"
 func gussetSteps(root, manvi, manviGo string, hostEnv []string) []testStep {
 	env := append([]string(nil), hostEnv...)
 	return []testStep{
-		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/safety"}, env: env},
+		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/llmrouter", "./internal/mcpserver", "./internal/memory", "./internal/safety", "./internal/voice"}, env: env},
 		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...)},
 		{id: "gusset-check", dir: root, name: "go", args: []string{"run", "./cmd/jarvis", "gusset-check"}, env: env},
 	}

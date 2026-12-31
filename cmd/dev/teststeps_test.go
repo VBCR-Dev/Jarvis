@@ -297,7 +297,7 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		dir  string
 		args []string
 	}{
-		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/safety"}},
+		{"gusset-jarvis-race", root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/llmrouter", "./internal/mcpserver", "./internal/memory", "./internal/safety", "./internal/voice"}},
 		{"gusset-manvi", filepath.Join(manviGo, "manvi"), []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}},
 		{"gusset-check", root, []string{"run", "./cmd/jarvis", "gusset-check"}},
 	}

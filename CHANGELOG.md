@@ -13,11 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An agent-operated replay, discovery or task, whether from `--yolo` or a yolo MCP client on a person's host, refuses a change step unless the policy sets `unattended_change: true`. The shipped bank policy does not. `--unattended` accepts only a revision a person promoted.
+- A discovery is verified against the same held-out lock as a replay before it publishes a capability, and by `jarvis.evidence.verify` afterwards.
 - `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
 - Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
 
 ### Added
 
+- Model providers (`internal/llmrouter`) for the planner and decider roles of `.local/model-profile.json`: Gemini, Anthropic, Bedrock, OpenAI, xAI, OpenRouter and OpenAI-compatible or local servers, charged to one campaign ledger. A vendor's key goes only to that vendor's host.
+- `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
+- `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.
+- Local desktop memory (`jarvis.memory.*`), profiles and policies for applications beyond the bank, and `jarvis browser-check`.
+- Agents may not set `base_url` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
 - `jarvis-safety` crate and `desktop/gusset-umbrella`: one archive holding DevCouncil's engine and the `jarvis.safety` opcode, built from a checked-in lockfile that `dev audit` covers.
 - Qualification operator bridge (`internal/qualifybridge`): a loopback page behind a bearer token for takeover, human acts, handback and digest-bound approval, used by `cmd/qualify --interactive` and `jarvis serve --qualify-bridge` (terminal only). New scenarios `session-expired`, `visual-click` and `uncertain-delivery`, and `--compare` for finished reports.
 - `dev test` fails when `evidence/build-verification.json` names other upstream revisions than `upstream.lock.json`.
