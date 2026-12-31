@@ -10,24 +10,69 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
+// The two forms of an events.jsonl record. Only the second carries timings.
+const (
+	recordSchemaV1 = 1
+	recordSchemaV2 = 2
+)
+
+// Timing is the six clocks of one action as Manvi's computer.ActionTiming writes
+// them. It is declared again here, as Record is, because replay is offline and
+// must not depend on the desktop client.
+type Timing struct {
+	ObservationMS int64  `json:"observation"`
+	TransportMS   int64  `json:"transport"`
+	InferenceMS   int64  `json:"inference"`
+	DispatchMS    int64  `json:"dispatch"`
+	AppResponseMS int64  `json:"app_response"`
+	FeedbackMS    int64  `json:"feedback"`
+	LineMS        int64  `json:"line"`
+	TotalMS       int64  `json:"total"`
+	Action        string `json:"action,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	Label         string `json:"label,omitempty"`
+}
+
+// Validate refuses negative durations and unbounded text.
+func (t Timing) Validate() error {
+	if min(t.ObservationMS, t.TransportMS, t.InferenceMS, t.DispatchMS, t.AppResponseMS, t.FeedbackMS, t.LineMS, t.TotalMS) < 0 {
+		return errors.New("six-clock timing durations must be non-negative")
+	}
+	for _, s := range []string{t.Action, t.Mode, t.Label} {
+		if len(s) > 8192 || strings.ContainsRune(s, 0) {
+			return errors.New("six-clock timing metadata must be bounded and contain no NUL")
+		}
+	}
+	return nil
+}
+
+// Record is the part of an events.jsonl line that a replay reads.
+type Record struct {
+	SchemaVersion int             `json:"schema_version,omitempty"`
+	Kind          string          `json:"kind"`
+	Stage         string          `json:"stage,omitempty"`
+	ActionID      string          `json:"action_id"`
+	Event         *workflow.Event `json:"event,omitempty"`
+	Timing        *Timing         `json:"timing,omitempty"`
+}
+
 type Journal struct {
-	SchemaVersion int                     `json:"schema_version,omitempty"`
-	Initial       workflow.State          `json:"initial"`
-	State         workflow.State          `json:"state"`
-	Events        []workflow.Event        `json:"events"`
-	Timings       []computer.ActionTiming `json:"timings,omitempty"`
-	Error         string                  `json:"error,omitempty"`
+	SchemaVersion int              `json:"schema_version,omitempty"`
+	Initial       workflow.State   `json:"initial"`
+	State         workflow.State   `json:"state"`
+	Events        []workflow.Event `json:"events"`
+	Timings       []Timing         `json:"timings,omitempty"`
+	Error         string           `json:"error,omitempty"`
 }
 
 // TimingRow is one aligned per-action row in a six-clock latency summary table.
 type TimingRow struct {
-	ActionID string                `json:"action_id"`
-	Stage    string                `json:"stage,omitempty"`
-	Timing   computer.ActionTiming `json:"timing"`
+	ActionID string `json:"action_id"`
+	Stage    string `json:"stage,omitempty"`
+	Timing   Timing `json:"timing"`
 }
 
 // FormatTimingTable renders an aligned per-action six-clock latency table in milliseconds.
@@ -116,9 +161,9 @@ func ReplaySteps(capability, raw []byte, inputs map[string]workflow.Value) (Repl
 	}
 	version := j.SchemaVersion
 	if version == 0 {
-		version = computer.RecordSchemaV1
+		version = recordSchemaV1
 	}
-	if version != computer.RecordSchemaV1 && version != computer.RecordSchemaV2 {
+	if version != recordSchemaV1 && version != recordSchemaV2 {
 		return ReplayResult{}, fmt.Errorf("unsupported trace schema_version %d", version)
 	}
 	initial, err := workflow.NewState(p, j.Initial.RunID, j.Initial.SessionID, j.Initial.Epoch)
@@ -174,14 +219,14 @@ const MaxEventsBytes = 64 << 20
 
 // DecodeEventsJSONL decodes a unified v1 or v2 events.jsonl journal, validating
 // schema versions and any embedded six-clock timing payloads.
-func DecodeEventsJSONL(raw []byte) ([]computer.Record, int, error) {
+func DecodeEventsJSONL(raw []byte) ([]Record, int, error) {
 	if len(raw) > MaxEventsBytes {
 		return nil, 0, errors.New("events.jsonl exceeds 64 MiB")
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64<<10), 2<<20)
-	var records []computer.Record
-	version := computer.RecordSchemaV1
+	var records []Record
+	version := recordSchemaV1
 	lineNo := 0
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -189,19 +234,19 @@ func DecodeEventsJSONL(raw []byte) ([]computer.Record, int, error) {
 			continue
 		}
 		lineNo++
-		var rec computer.Record
+		var rec Record
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, 0, fmt.Errorf("events.jsonl line %d: %w", lineNo, err)
 		}
 		switch rec.SchemaVersion {
-		case 0, computer.RecordSchemaV1:
-		case computer.RecordSchemaV2:
-			version = computer.RecordSchemaV2
+		case 0, recordSchemaV1:
+		case recordSchemaV2:
+			version = recordSchemaV2
 		default:
 			return nil, 0, fmt.Errorf("events.jsonl line %d: unsupported schema_version %d", lineNo, rec.SchemaVersion)
 		}
 		if rec.Timing != nil {
-			if rec.SchemaVersion != computer.RecordSchemaV2 {
+			if rec.SchemaVersion != recordSchemaV2 {
 				return nil, 0, fmt.Errorf("events.jsonl line %d: timing payload requires schema_version 2", lineNo)
 			}
 			if err := rec.Timing.Validate(); err != nil {

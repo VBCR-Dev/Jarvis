@@ -217,3 +217,22 @@ func TestReplayEventsJSONLDecodesV1AndV2WithAlignedSixClockTable(t *testing.T) {
 		}
 	}
 }
+
+// Timing repeats computer.ActionTiming, so the two must read and write alike.
+func TestTimingMatchesTheRunnersOwn(t *testing.T) {
+	sent := computer.ActionTiming{ObservationMS: 1, TransportMS: 2, InferenceMS: 3, DispatchMS: 4, AppResponseMS: 5, FeedbackMS: 6, LineMS: 7, TotalMS: 8, Action: "a", Mode: "drive", Label: "l"}
+	raw, err := json.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Timing
+	if err := workflow.DecodeStrict(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if computer.ActionTiming(got) != sent {
+		t.Fatalf("%+v", got)
+	}
+	if recordSchemaV1 != computer.RecordSchemaV1 || recordSchemaV2 != computer.RecordSchemaV2 {
+		t.Fatal("the record schema versions differ")
+	}
+}
