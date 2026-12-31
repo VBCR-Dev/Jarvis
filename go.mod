@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261229030355-14a8fe710f90
 	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261230085124-dea33f8f4f30
+	modernc.org/sqlite v1.64.0
 )
 
 require (
@@ -22,6 +23,5 @@ require (
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
-	modernc.org/sqlite v1.64.0 // indirect
 	mvdan.cc/sh/v3 v3.15.0 // indirect
 )
