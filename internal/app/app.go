@@ -117,6 +117,7 @@ type RunView struct {
 	Reconciliation    *Reconciliation            `json:"reconciliation,omitempty"`
 	Matching          *computer.MatchDiagnostics `json:"matching,omitempty"`
 	DiscoveryProgress *DiscoveryProgress         `json:"discovery_progress,omitempty"`
+	DoneProof         *DoneProofVerdict          `json:"done_proof,omitempty"`
 }
 
 type runRecordJSON struct {

@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261221040521-51ca5a0cfd4a
-	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261221045204-db271e7a552e
+	github.com/bharathvbcr/Manvi/manvi v0.0.0-20261231024542-f39c8e2251cd
 )
 
 require (

@@ -248,6 +248,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	registry.SetScrubber(clean)
 	targets := map[string]workflow.Selector{}
 	steps := []workflow.Step{}
+	readbacks := []ReadbackVerdict{}
+	var initialObs *computer.Observation
+	var lastObs *computer.Observation
+	lastObsAction := -1
 	published := false
 	actions := 0
 	capture := func(ctx context.Context) (computer.Observation, error) {
@@ -261,6 +265,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 				if err != nil {
 					return computer.Observation{}, err
 				}
+				obsCopy := ownedCopy(sanitized)
+				if initialObs == nil {
+					initCopy := ownedCopy(sanitized)
+					initialObs = &initCopy
+				}
+				lastObs = &obsCopy
+				lastObsAction = actions
 				e.mu.Lock()
 				e.view.Observation = &sanitized
 				e.mu.Unlock()
@@ -334,14 +345,17 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
 		if args.Kind == "conclude" {
+			if lastObsAction < actions && len(readbacks) > 0 && readbacks[len(readbacks)-1].ActiveMenuLayer {
+				return tools.Result{Text: "cannot conclude while an active menu layer is open", IsError: true}
+			}
+			if open, label := observationHasOpenMenu(lastObs); open {
+				return tools.Result{Text: fmt.Sprintf("cannot conclude while menu %q is still open", label), IsError: true}
+			}
 			steps = append(steps, step)
 			return tools.Result{Text: "recorded conclude " + args.Outcome}
 		}
-		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder), "checkpoint_status": {Role: "text_field", Name: "Status"}}
+		currentTargets := map[string]workflow.Selector{target: discoveryMicroTarget(ladder)}
 		currentSteps := []workflow.Step{step}
-		if args.Kind != "extract" && args.Kind != "wait" && args.Kind != "branch" {
-			currentSteps = append(currentSteps, workflow.Step{ID: "checkpoint", Kind: "extract", Target: "checkpoint_status", Effect: "read", Output: "checkpoint_status", OutputType: "string"})
-		}
 		capability := workflow.Capability{SchemaVersion: 1, ID: "discovery_step", Revision: fmt.Sprint(actions), Application: binding.Profile.Application, Description: "Scoped discovery activity", Parameters: params, Targets: currentTargets, Steps: currentSteps, Limits: workflow.DefaultLimits()}
 		raw, err := json.Marshal(capability)
 		if err != nil {
@@ -386,8 +400,19 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		if stopErr := stopDiscoveryAfterStep(e.cancel, result, err); stopErr != nil {
 			return tools.Result{Text: clean(stopErr.Error()), IsError: true}
 		}
+		verdict := evaluateDiscoveryReadback(step, args, req.Inputs, params, privacy, result.LastReceipt)
+		if recErr := writer.recordReadback(e, verdict, result.LastReceipt, s.Epoch); recErr != nil {
+			return tools.Result{Text: clean(recErr.Error()), IsError: true}
+		}
+		readbacks = append(readbacks, verdict)
+		if !verdict.Passed {
+			return tools.Result{Text: clean(verdict.Reason), IsError: true}
+		}
 		targets[target] = ladder
 		steps = append(steps, step)
+		if result.LastReceipt != nil && result.LastReceipt.Readback != nil && result.LastReceipt.Readback.Observed {
+			return readbackDeltaResult(verdict, result.LastReceipt)
+		}
 		o, err := capture(ctx)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
@@ -397,10 +422,37 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 		failure = err
 		return
 	}
-	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(_ context.Context, call tools.Call) tools.Result {
+	if err = register("capability_publish", "Compile and freeze the successfully observed steps. Declare top-level outputs, outcomes (success and business), and optional recoveries. Targets must carry strategies, rationale, and stability. schema_version stays 1. No new unobserved steps can be introduced.", capabilityPublishSchema, func(ctx context.Context, call tools.Call) tools.Result {
 		var args discoveryPublishArgs
 		if err := workflow.DecodeStrict(call.Arguments, &args); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
+		}
+		needsFreshObs := lastObs == nil || (hasMutatingDiscoveryStep(steps) && (lastObsAction < actions || (initialObs != nil && lastObs.ID == initialObs.ID)))
+		if needsFreshObs {
+			if _, err := capture(ctx); err != nil {
+				return tools.Result{Text: clean(err.Error()), IsError: true}
+			}
+		}
+		verdict := verifyDoneProof(doneProofInput{
+			Task:               req.Task,
+			Inputs:             req.Inputs,
+			Params:             params,
+			InitialObservation: initialObs,
+			FinalObservation:   lastObs,
+			Readbacks:          readbacks,
+			Steps:              steps,
+			Targets:            targets,
+			PublishArgs:        args,
+		})
+		if recErr := writer.recordDoneProof(e, verdict, s.Epoch); recErr != nil {
+			return tools.Result{Text: clean(recErr.Error()), IsError: true}
+		}
+		verdictCopy := ownedCopy(verdict)
+		e.mu.Lock()
+		e.view.DoneProof = &verdictCopy
+		e.mu.Unlock()
+		if err := validatePublishDoneProof(verdict); err != nil {
+			return tools.Result{Text: clean(err.Error()), IsError: true}
 		}
 		capability, err := assemblePublishedCapability(binding.Profile.Application, args, params, targets, steps)
 		if err != nil {
@@ -514,6 +566,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 
 func finishDiscoveryView(view *RunView, failure error) {
 	view.Finished = true
+	if failure == nil {
+		if view.DoneProof == nil {
+			failure = errors.New("discovery finished without done-proof verification")
+		} else if !view.DoneProof.Passed {
+			failure = validatePublishDoneProof(*view.DoneProof)
+		}
+	}
 	if failure != nil {
 		view.Error = failure.Error()
 		if view.State.Phase != workflow.Unknown && view.State.Phase != workflow.Cancelled {

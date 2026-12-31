@@ -214,3 +214,15 @@ func assemblePublishedCapability(application string, args discoveryPublishArgs, 
 	}
 	return cap, nil
 }
+
+// validatePublishDoneProof enforces that done-proof verification passed before
+// capability_publish can freeze and catalog a discovered capability.
+func validatePublishDoneProof(verdict DoneProofVerdict) error {
+	if verdict.Passed {
+		return nil
+	}
+	if len(verdict.Failures) == 0 {
+		return errors.New("done-proof verification rejected capability publication")
+	}
+	return fmt.Errorf("done-proof verification rejected capability publication: %s", strings.Join(verdict.Failures, "; "))
+}
