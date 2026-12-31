@@ -184,9 +184,10 @@ func executeAgentCommand(ctx context.Context, command string, base agentBaseFlag
 }
 
 // resolveAgentMode is the one place the agent mode is read: --yolo, or
-// JARVIS_AGENT_MODE in the environment. internal/app never reads the
-// environment, so `jarvis serve` (the workbench host) and cmd/qualify
-// cannot inherit the mode.
+// JARVIS_AGENT_MODE in the environment. internal/app never reads it, so
+// cmd/qualify cannot inherit the mode. `jarvis serve` does: the mode decides
+// what agents may do over its agent socket and MCP gateway, a workbench host's
+// included. The workbench's own stdio plane has no mode.
 func resolveAgentMode(yolo bool) (app.AgentMode, error) {
 	mode, err := app.ParseAgentMode(os.Getenv("JARVIS_AGENT_MODE"))
 	if err != nil {
@@ -341,8 +342,12 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 }
 
 // request sends one call and waits for its single response line, returning
-// the line's exact bytes alongside its decoded form.
+// the line's exact bytes alongside its decoded form. Once ctx is done nothing
+// is sent: a call whose --timeout passed while its params were read must not run.
 func (s *session) request(ctx context.Context, id, op string, params json.RawMessage) ([]byte, serve.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, serve.Response{}, err
+	}
 	line, err := jsonv2.Marshal(serve.Request{ID: id, Op: op, Params: params}, json.DefaultOptionsV1())
 	if err != nil {
 		return nil, serve.Response{}, err

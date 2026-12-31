@@ -17,6 +17,7 @@ pub enum Fault {
     CommitNoop,
     FalseAck,
     CrashAfterCommit,
+    UncertainDelivery,
     PermissionDenied,
     SessionExpired,
 }
@@ -32,10 +33,11 @@ impl Fault {
             "commit-noop" => Ok(Self::CommitNoop),
             "false-ack" => Ok(Self::FalseAck),
             "crash-after-commit" => Ok(Self::CrashAfterCommit),
+            "uncertain-delivery" => Ok(Self::UncertainDelivery),
             "permission-denied" => Ok(Self::PermissionDenied),
             "session-expired" => Ok(Self::SessionExpired),
             _ => Err(
-                "Unknown fault (expected none, overlay, delay, missing-control, duplicate-control, commit-noop, false-ack, crash-after-commit, permission-denied, session-expired)".into(),
+                "Unknown fault (expected none, overlay, delay, missing-control, duplicate-control, commit-noop, false-ack, crash-after-commit, uncertain-delivery, permission-denied, session-expired)".into(),
             ),
         }
     }
@@ -195,8 +197,13 @@ impl BankApp {
         }
         match self.store.create_savings(member_id, &self.subaccount_name) {
             Ok(Creation::Created(_)) => {
-                self.acknowledge_created();
-                self.crash_requested = self.fault == Fault::CrashAfterCommit;
+                if self.fault == Fault::UncertainDelivery {
+                    self.status = "Delivery uncertain".into();
+                    self.crash_requested = true;
+                } else {
+                    self.acknowledge_created();
+                    self.crash_requested = self.fault == Fault::CrashAfterCommit;
+                }
             }
             Ok(Creation::AlreadyExists(_)) => {
                 self.page = Page::Complete;

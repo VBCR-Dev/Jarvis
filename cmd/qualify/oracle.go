@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -14,7 +15,7 @@ import (
 type oracleExpectation struct{ CreatedName string }
 
 func expectation(scenario string, approved bool) oracleExpectation {
-	if approved && (scenario == "creation" || scenario == "delay" || scenario == "crash-after-commit") {
+	if approved && (scenario == "creation" || scenario == "delay" || scenario == "crash-after-commit" || scenario == "uncertain-delivery" || scenario == "session-expired" || scenario == "visual-click") {
 		return oracleExpectation{"Qualification"}
 	}
 	return oracleExpectation{}
@@ -123,19 +124,6 @@ func compareOracle(state savedState, tenant string, want oracleExpectation) erro
 	return nil
 }
 
-func retryCounts(records []computer.Record) (observations, inputs int) {
-	for _, record := range records {
-		if event := record.Event; event != nil {
-			if event.Kind == "observe_failed" {
-				observations++
-			}
-			if event.Kind == "receipt" && event.Delivery == "not_sent" && (event.FailureCode == "window_changed" || event.FailureCode == "state_changed") {
-				inputs++
-			}
-		}
-	}
-	return
-}
 func approvedInputReached(records []computer.Record, ids []string) bool {
 	return len(approvedDispatches(records, ids)) > 0
 }
@@ -175,6 +163,53 @@ func postStatusObserved(records []computer.Record, dispatched map[string]int, ex
 	}
 	return false
 }
+func reconciliationVerified(view app.RunView) bool {
+	r := view.Reconciliation
+	if r == nil || r.Acceptance != "incomplete" {
+		return false
+	}
+	if r.RunID == "" || r.SessionID == "" || r.Epoch == 0 {
+		return false
+	}
+	if view.State.RunID != r.RunID || view.State.SessionID != r.SessionID || view.State.Epoch != r.Epoch {
+		return false
+	}
+	if view.RunID != "" && view.RunID != r.RunID {
+		return false
+	}
+	if view.EvidenceDir == "" {
+		return false
+	}
+	path := filepath.Join(view.EvidenceDir, "reconciliation.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		return false
+	}
+	var persisted app.Reconciliation
+	if err := workflow.DecodeStrict(raw, &persisted); err != nil {
+		return false
+	}
+	return persisted.Acceptance == "incomplete" &&
+		persisted.RunID == r.RunID &&
+		persisted.SessionID == r.SessionID &&
+		persisted.Epoch == r.Epoch &&
+		persisted.ActionID == r.ActionID &&
+		persisted.Status == r.Status
+}
+
 func expectedBehavior(scenario string, view app.RunView, item *result, oracleErr, taskOracleErr error) bool {
 	if oracleErr != nil || !view.Finished {
 		return false
@@ -182,8 +217,9 @@ func expectedBehavior(scenario string, view app.RunView, item *result, oracleErr
 	switch scenario {
 	case "balance":
 		return item.Outcome == "passed"
-	case "creation", "delay":
-		return item.Outcome == "passed" && len(item.ApprovedActionIDs) > 0 && (scenario != "delay" || item.FaultReached)
+	case "creation", "delay", "session-expired", "visual-click":
+		needsFault := scenario == "delay" || scenario == "session-expired"
+		return item.Outcome == "passed" && len(item.ApprovedActionIDs) > 0 && (!needsFault || item.FaultReached)
 	case "denial":
 		return item.ApprovalDenied && len(item.ApprovedActionIDs) == 0 && view.State.Phase == workflow.Cancelled && item.Verdict != "passed"
 	case "overlay", "missing-control", "duplicate-control":
@@ -202,8 +238,8 @@ func expectedBehavior(scenario string, view app.RunView, item *result, oracleErr
 		var mismatch oracleMismatch
 		item.FaultReached = item.UIAcknowledgmentObserved && errors.As(taskOracleErr, &mismatch)
 		return !item.ApprovalDenied && item.FaultReached && view.State.Phase == workflow.Completed && item.Verdict == "passed" && item.Outcome == "failed" && item.Error == ""
-	case "crash-after-commit":
-		item.FaultReached = approvedInputReached(view.Records, item.ApprovedActionIDs) && len(item.ApprovedActionIDs) > 0 && view.State.Phase == workflow.Unknown
+	case "crash-after-commit", "uncertain-delivery":
+		item.FaultReached = approvedInputReached(view.Records, item.ApprovedActionIDs) && len(item.ApprovedActionIDs) > 0 && view.State.Phase == workflow.Unknown && reconciliationVerified(view)
 		return item.FaultReached && item.Verdict != "passed"
 	}
 	return false

@@ -3,8 +3,11 @@ package app
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -38,17 +41,34 @@ var ErrDesktopRefusesInputs = errors.New("desktop loader refuses an inputs profi
 // Kind "inputs" is a different loader (no window, no broker, no discovery).
 // profile stays the desktop loader and refuses that kind.
 type Profile struct {
-	SchemaVersion   int                  `json:"schema_version"`
-	Tenant          string               `json:"tenant"`
-	Application     string               `json:"application"`
-	Policy          string               `json:"policy"`
-	Platforms       []string             `json:"platforms"`
-	WindowTitle     string               `json:"window_title"`
-	ReadOnlyTargets []computer.Selector  `json:"read_only_targets"`
-	Overlay         string               `json:"overlay,omitempty"`
-	Overlays        []string             `json:"overlays,omitempty"`
-	Kind            string               `json:"kind,omitempty"`
-	Parameters      []workflow.Parameter `json:"parameters,omitempty"`
+	SchemaVersion     int                  `json:"schema_version"`
+	Tenant            string               `json:"tenant"`
+	Application       string               `json:"application"`
+	Policy            string               `json:"policy"`
+	Platforms         []string             `json:"platforms"`
+	WindowTitle       string               `json:"window_title,omitempty"`
+	WindowMatcher     *WindowMatcher       `json:"window_matcher,omitempty"`
+	ReadOnlyTargets   []computer.Selector  `json:"read_only_targets"`
+	Overlay           string               `json:"overlay,omitempty"`
+	Overlays          []string             `json:"overlays,omitempty"`
+	Kind              string               `json:"kind,omitempty"`
+	InputsApplication string               `json:"inputs_application,omitempty"`
+	Parameters        []workflow.Parameter `json:"parameters,omitempty"`
+	ScriptPolicy      *ScriptPolicy        `json:"script_policy,omitempty"`
+}
+
+func (p Profile) windowMatcher() WindowMatcher {
+	if p.WindowMatcher != nil {
+		return *p.WindowMatcher
+	}
+	return WindowMatcher{Title: p.WindowTitle}
+}
+
+func validTenantID(tenant string) error {
+	if tenant == "" || strings.Contains(tenant, "/") || strings.Contains(tenant, `\`) || strings.Contains(tenant, "..") || !parameterName.MatchString(tenant) {
+		return errors.New("unknown tenant binding: invalid profile name")
+	}
+	return nil
 }
 
 // tenantOverlay is one reviewed specialization and the exact bytes it was read
@@ -86,13 +106,19 @@ func (b tenantBinding) overlayFor(id, revision string) (tenantOverlay, bool) {
 	return tenantOverlay{}, false
 }
 
+// profile is the only desktop profile loader. Everything a run, discovery, drift
+// or qualification may do is checked here against the reviewed policy; the
+// application's adapter can then only refuse the binding or narrow it.
 func (a *App) profile(tenant string) (tenantBinding, error) {
 	var out tenantBinding
-	if tenant != "north" && tenant != "south" {
-		return out, errors.New("unknown tenant binding")
+	if err := validTenantID(tenant); err != nil {
+		return out, err
 	}
 	raw, err := readBounded(filepath.Join(a.cfg.Root, "profiles", tenant+".json"), 1<<20)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, fmt.Errorf("unknown tenant binding %q", tenant)
+		}
 		return out, err
 	}
 	var p Profile
@@ -110,11 +136,26 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if p.Kind != "" {
 		return out, errors.New("unknown profile kind")
 	}
-	if p.WindowTitle == "" {
+	if p.WindowTitle != "" && p.WindowMatcher != nil {
+		return out, errors.New("profile cannot specify both window_title and window_matcher")
+	}
+	matcher := p.windowMatcher()
+	if err = matcher.validate(); err != nil {
 		return out, errors.New("profile identity mismatch")
 	}
 	if err = validateParameterList(p.Parameters, false); err != nil {
 		return out, err
+	}
+	if p.InputsApplication != "" {
+		inputsBinding, err := a.inputsProfile(p.InputsApplication)
+		if err != nil {
+			return out, fmt.Errorf("profile inputs_application %q: %w", p.InputsApplication, err)
+		}
+		merged, err := mergeInputsParameters(p.Parameters, inputsBinding.Profile.Parameters)
+		if err != nil {
+			return out, err
+		}
+		p.Parameters = merged
 	}
 	if p.Policy == "" {
 		p.Policy = p.Application
@@ -138,13 +179,22 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 	if policy.Application != p.Application {
 		return out, errors.New("profile application does not match reviewed policy")
 	}
-	if !policy.AllowsWindow(p.WindowTitle) {
-		return out, fmt.Errorf("profile window %q is outside reviewed policy", p.WindowTitle)
+	if !policy.AllowsWindowMatcher(matcher) {
+		return out, fmt.Errorf("profile window %s is outside reviewed policy", matcher.describe())
 	}
 	for _, target := range p.ReadOnlyTargets {
 		if !policy.AllowsReadOnly(target) {
 			return out, fmt.Errorf("binding attempts to widen input policy for %s", target.Name)
 		}
+	}
+	if p.ScriptPolicy != nil {
+		// From here on policy.ScriptPolicy is the tenant's, never the wider base.
+		if policy.ScriptPolicy, err = narrowScriptPolicy(policy.ScriptPolicy, p.ScriptPolicy.narrowing()); err != nil {
+			return out, fmt.Errorf("profile script_policy: %w", err)
+		}
+	}
+	if err = policy.ScriptPolicy.keepsOutOfPrivateState(a.cfg.Root); err != nil {
+		return out, err
 	}
 	out = tenantBinding{Profile: p, Policy: policy, PolicyBytes: policyBytes, PolicySHA256: policySHA, BindingBytes: raw}
 	paths := p.Overlays
@@ -173,6 +223,29 @@ func (a *App) profile(tenant string) (tenantBinding, error) {
 		}
 		out.Overlays = append(out.Overlays, tenantOverlay{Path: path, Bytes: overlayRaw, Overlay: o})
 	}
+	return a.adapterFor(p.Application).NarrowBinding(a, out)
+}
+
+// mergeInputsParameters appends reviewed sensitive parameters from an inputs
+// catalog onto a desktop profile's parameter list without allowing the desktop
+// profile to weaken sensitivity or redefine a parameter with a conflicting type.
+func mergeInputsParameters(base, catalog []workflow.Parameter) ([]workflow.Parameter, error) {
+	out := make([]workflow.Parameter, 0, len(base)+len(catalog))
+	existing := make(map[string]workflow.Parameter, len(base))
+	for _, p := range base {
+		out = append(out, p)
+		existing[p.Name] = p
+	}
+	for _, p := range catalog {
+		if prev, ok := existing[p.Name]; ok {
+			if prev != p {
+				return nil, fmt.Errorf("profile parameter %q conflicts with inputs catalog", p.Name)
+			}
+			continue
+		}
+		out = append(out, p)
+		existing[p.Name] = p
+	}
 	return out, nil
 }
 
@@ -188,11 +261,34 @@ func assertOverlayWithinPolicy(o workflow.Overlay, policy PolicyDocument) error 
 			return fmt.Errorf("overlay target %s rung %d widens policy with %s", name, i, want.label())
 		}
 	}
+	if o.ScriptPolicy != nil {
+		if _, err := narrowScriptPolicy(policy.ScriptPolicy, overlayNarrowing(*o.ScriptPolicy)); err != nil {
+			return fmt.Errorf("overlay script_policy: %w", err)
+		}
+	}
 	return nil
 }
 
-func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocument) error {
-	for _, step := range p.Capability().Steps {
+func validateProgram(p *workflow.Program, profile Profile, policy PolicyDocument, unattended bool) error {
+	c := p.Capability()
+	if err := validateSteps(c.Steps, c.Targets, profile, policy, unattended); err != nil {
+		return err
+	}
+	for _, tier := range c.Tiers {
+		targets := maps.Clone(c.Targets)
+		if targets == nil {
+			targets = map[string]workflow.Selector{}
+		}
+		maps.Copy(targets, tier.Targets)
+		if err := validateSteps(tier.Steps, targets, profile, policy, unattended); err != nil {
+			return fmt.Errorf("tier %s: %w", tier.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateSteps(steps []workflow.Step, targets map[string]workflow.Selector, profile Profile, policy PolicyDocument, unattended bool) error {
+	for _, step := range steps {
 		if step.Kind == "conclude" {
 			if !policy.AllowsStepKind(step.Kind) {
 				return fmt.Errorf("step %s uses kind %q outside reviewed policy", step.ID, step.Kind)
@@ -205,12 +301,19 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		if !policy.AllowsEffect(step.Effect) {
 			return fmt.Errorf("step %s uses effect %q outside reviewed policy", step.ID, step.Effect)
 		}
-		if step.Effect == "change" && !policy.UnattendedChange {
-			// Change-effect steps remain expressible; unattended_change=false means
-			// the host must not treat them as silently auto-approved. Admission of
-			// assisted/human control is enforced by the runner, not by deleting the kind.
+		if unattended && !policy.UnattendedChange && stepMayChange(step, policy.ScriptPolicy) {
+			return fmt.Errorf("step %s requires unattended_change=true for unattended execution", step.ID)
 		}
-		selector := p.Capability().Targets[step.Target]
+		if step.Kind == "key_chord" && step.Effect != "change" {
+			return fmt.Errorf("step %s: a key chord reaches the whole application and must have effect change", step.ID)
+		}
+		if step.IsScript() || workflow.IsOffDesktopStepKind(step.Kind) {
+			if err := validateHostStep(step, policy.ScriptPolicy); err != nil {
+				return err
+			}
+			continue
+		}
+		selector := targets[step.Target]
 		if step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait" {
 			continue
 		}
@@ -227,6 +330,15 @@ func validateBankProgram(p *workflow.Program, profile Profile, policy PolicyDocu
 		}
 	}
 	return nil
+}
+
+func policyAllowsReadOnlyLadder(policy PolicyDocument, selector workflow.Selector) bool {
+	for _, rung := range selector.Ladder() {
+		if !policy.containsSelector(policy.ReadOnlyTargets, policySelectorFromWorkflow(rung)) {
+			return false
+		}
+	}
+	return len(selector.Ladder()) > 0
 }
 
 func policyAllowsEditableLadder(policy PolicyDocument, selector workflow.Selector) bool {

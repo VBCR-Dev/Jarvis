@@ -117,7 +117,13 @@ func runCatalogPromote(ctx context.Context, rawOpts any, _ []string, stdin io.Re
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: absRoot})
+	// A promotion made in yolo mode is recorded as the agent's, as it is over the
+	// host plane, and does not admit an unattended replay.
+	mode, err := resolveAgentMode(false)
+	if err != nil {
+		return &exitError{code: exitUsage, err: err}
+	}
+	a, err := app.New(ctx, app.Config{Root: absRoot, Operator: operatorFor(mode)})
 	if err != nil {
 		return err
 	}

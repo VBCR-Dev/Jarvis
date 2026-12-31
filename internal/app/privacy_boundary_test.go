@@ -21,6 +21,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if name := os.Getenv(standInEnv); name != "" {
+		os.Exit(standIn(name, os.Args[1:]))
+	}
 	if os.Getenv("JARVIS_OWNED_BANK_FIXTURE") == "1" && len(os.Args) > 1 && (os.Args[1] == "bank-fixture" || os.Args[1] == "--tenant") {
 		if path := os.Getenv("JARVIS_OWNED_BANK_ARGS_LOG"); path != "" {
 			_ = os.WriteFile(path, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0600)
@@ -43,6 +46,14 @@ func TestMain(m *testing.M) {
 	bounds := computer.Bounds{X: 10, Y: 10, Width: 30, Height: 10}
 	window := computer.Window{PID: 1, ID: 2, Title: "Diagnostic bank", ProcessIdentity: "fixture", Bounds: computer.Bounds{Width: 100, Height: 80}, Foreground: true, Scale: 1}
 	nodes := []computer.Node{{ID: "member", Name: "Member ID", Role: "text_field", Value: &value, Bounds: &bounds}, {ID: "balance", Name: "Balance", Role: "text_field", Value: &balance, Bounds: &bounds}}
+	if os.Getenv("JARVIS_DIAGNOSTIC_EDITABLE") == "1" {
+		nodes = append(nodes, computer.Node{ID: "email", Name: "Email", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds})
+	}
+	if os.Getenv("JARVIS_DIAGNOSTIC_ACT_NO_EFFECT") == "1" {
+		nodes = append(nodes,
+			computer.Node{ID: "search", Name: "Search", Role: "button", Enabled: true, Actions: []string{"press"}, Bounds: &bounds},
+			computer.Node{ID: "status", Name: "Status", Role: "text_field", Value: &balance, Bounds: &bounds})
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	encoder := json.NewEncoder(os.Stdout)
 	attachAttempts := 0
@@ -74,9 +85,9 @@ func TestMain(m *testing.M) {
 				time.Sleep(2 * time.Second)
 			}
 			if os.Getenv("JARVIS_DIAGNOSTIC_NO_PRE_ENCODE_MASKING") == "1" {
-				result = []byte(`{"qualification":"fixture"}`)
+				result = []byte(`{"qualification":"fixture","sensitive_action_hint":true}`)
 			} else {
-				result = []byte(`{"qualification":"fixture","screen_capture":{"pre_encode_password_masking":true}}`)
+				result = []byte(`{"qualification":"fixture","sensitive_action_hint":true,"screen_capture":{"pre_encode_password_masking":true}}`)
 			}
 		case "attach":
 			attachAttempts++
@@ -105,24 +116,74 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
-			w := window
+			if os.Getenv("JARVIS_DIAGNOSTIC_NO_SANDBOX_FIELD") == "1" && bytes.Contains(r.Payload, []byte(`"sandbox"`)) {
+				// What the pinned broker's deny_unknown_fields decoder answers.
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "invalid_request", Delivery: "not_sent", Message: "unknown field `sandbox`, expected one of `pid`, `window_id`, `focus`, `read_only_targets`"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
 			var attachReq struct {
-				PID uint32 `json:"pid"`
+				PID  uint32               `json:"pid"`
+				Mode computer.SessionMode `json:"mode"`
 			}
 			if json.Unmarshal(r.Payload, &attachReq) == nil && attachReq.PID != 0 {
-				w.PID = attachReq.PID
+				window.PID = attachReq.PID
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: w})
+			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window, Mode: attachReq.Mode})
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
 			}
-			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Window: window, Nodes: nodes, Complete: true, Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
+			result, encodeErr = json.Marshal(computer.Observation{ID: "o", Epoch: r.Epoch, Surface: computer.OSWindowSurface(window), Nodes: nodes, Complete: true, Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}})
 		case "resolve":
+			if os.Getenv("JARVIS_DIAGNOSTIC_NO_TARGET") == "1" {
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "target_missing", Delivery: "not_sent", Message: "fixture has no such control"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
+			found := nodes[1]
+			for _, n := range nodes[2:] {
+				if bytes.Contains(r.Payload, []byte(`"`+n.Name+`"`)) {
+					found = n
+				}
+			}
 			result, encodeErr = json.Marshal(struct {
 				TargetID string        `json:"target_id"`
 				Node     computer.Node `json:"node"`
-			}{"balance", nodes[1]})
+			}{found.ID, found})
+		case "overlay":
+			var cmd computer.OverlayCommand
+			if err := json.Unmarshal(r.Payload, &cmd); err != nil {
+				os.Exit(3)
+			}
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_OVERLAY_LOG"); path != "" {
+				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+				if err != nil {
+					os.Exit(4)
+				}
+				_, writeErr := f.WriteString(string(r.Payload) + "\n")
+				if err := f.Close(); err != nil || writeErr != nil {
+					os.Exit(4)
+				}
+			}
+			result, encodeErr = json.Marshal(computer.OverlayReceipt{
+				ActionID:       cmd.ActionID,
+				Verb:           cmd.Verb,
+				Rendered:       true,
+				ClickThrough:   true,
+				FocusPreserved: true,
+				DispatchedAtMS: uint64(time.Now().UnixMilli()),
+			})
 		case "detach":
 			if path := os.Getenv("JARVIS_DIAGNOSTIC_DETACH_EPOCH_LOG"); path != "" {
 				f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -150,6 +211,25 @@ func TestMain(m *testing.M) {
 				continue
 			}
 			result = []byte(`{"epoch":2}`)
+		case "act":
+			var action computer.Action
+			if json.Unmarshal(r.Payload, &action) != nil {
+				os.Exit(2)
+			}
+			if path := os.Getenv("JARVIS_DIAGNOSTIC_ACT_LOG"); path != "" {
+				if os.WriteFile(path, r.Payload, 0600) != nil {
+					os.Exit(4)
+				}
+			}
+			delivery := os.Getenv("JARVIS_DIAGNOSTIC_ACT_DELIVERY")
+			if delivery == "" {
+				delivery = "sent"
+			}
+			receipt := computer.Receipt{ActionID: action.ActionID, Delivery: delivery}
+			if os.Getenv("JARVIS_DIAGNOSTIC_ACT_NO_EFFECT") == "1" {
+				receipt.Readback = &computer.ActionReadback{Observed: true, WaitedMillis: 800}
+			}
+			result, encodeErr = json.Marshal(receipt)
 		default:
 			result = []byte(`{"epoch":2}`)
 		}

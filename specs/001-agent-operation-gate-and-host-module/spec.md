@@ -86,9 +86,9 @@ As the Vani consumer, I can store and list profile contact fields through `jarvi
 ## 5. Edge Cases, Exclusions & Open Questions
 
 - **Exclusions**:
-  - Jarvis does not load into a Manvi agent at runtime today: `README.md` records an open gap that nothing shows an agent loading Jarvis as a module, and Manvi only build-checks Jarvis through `scripts/check-consumers.sh`. This spec tracks it as T-009 and does not claim it.
+  - A Manvi agent loads Jarvis as an MCP server through the `plugins/jarvis/` manifest and `jarvis mcp` (T-009, `docs/agent-cli.md`). Mounting Jarvis inside a `manvi serve` host is out of scope: the pinned Manvi has no way to load an external module.
   - The Rust workbench (`desktop/crates/workbench`) and the native bank (`desktop/crates/bank-demo`) are not specified here beyond their host-plane contract.
 - **Edge Cases**:
   - `jarvis.inputs.list-keys` appends an audit line to `.local/inputs/serve.log` and `jarvis.capability.compile` with `"register":true` adds a draft catalog revision, so `agent` class is not strictly read-only (`docs/agent-cli.md`).
   - `jarvis call --timeout` must be at most 10 minutes.
-- **Open Questions**: None; the one known gap is tracked as T-009.
+- **Open Questions**: None.

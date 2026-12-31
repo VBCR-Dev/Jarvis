@@ -33,7 +33,8 @@ Thank you for your interest in contributing to Jarvis!
   - `go run ./cmd/dev test` — run the lint checks, Go and Cargo test suites,
     `dc-verify`, strict spec validation against the compiled `devcouncil` host,
     dependency-boundary checks, and (on Unix) cgo Gusset `-race` and
-    `gusset-check` checks.
+    `gusset-check` checks. Manvi's Go tests run from a temporary copy of its
+    checkout's HEAD, so commit changes made there first.
   - `go run ./cmd/dev build` — build native Cargo binaries, link `build/jarvis`
     with cgo, run `gusset-check`, and bundle `JarvisWorkbench.app` on macOS.
   - `go run ./cmd/dev check-specs` — standalone strict spec validation when

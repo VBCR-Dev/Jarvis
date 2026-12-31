@@ -14,7 +14,7 @@ func TestGussetCheckWithTheEngineLinked(t *testing.T) {
 	if err := gussetCheck(context.Background(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "gusset-check: ok") {
+	if !strings.Contains(out.String(), "gusset-check: ok") || !strings.Contains(out.String(), "jarvis.safety") {
 		t.Fatalf("output %q", out.String())
 	}
 }

@@ -2,13 +2,16 @@
 # been developing on: restore the pinned upstreams, then `dev test` and `dev build`.
 #
 # There is deliberately no second list of checks here. `dev test` is the plan
-# (Jarvis Go suites, Manvi Go packages, the desktop and native Cargo
-# workspaces, DevCouncil's dc-verify and strict spec validation against a host
-# it builds, the dependency-boundary check, and on unix the cgo Gusset race
-# tests and gusset-check), `dev build` compiles the native binaries, links
-# `build/jarvis` with cgo, runs `gusset-check`, and bundles the macOS app on
-# macOS, and `dev bootstrap` ends with `check-pins`, which refuses a lock that
-# disagrees with Manvi's, DevCouncil's or go.mod's own pins.
+# (Jarvis Go suites, Manvi Go packages run from a temporary clean copy that no
+# go.work encloses, the desktop and native Cargo workspaces, DevCouncil's
+# dc-verify and dc-compat, strict spec validation against a host it builds, the
+# dependency-boundary check, and on unix the cgo Gusset race tests and
+# gusset-check). `dev build` compiles the native binaries, links `build/jarvis`
+# with cgo, runs `gusset-check` and a `dc-compat` check of what it built, and
+# bundles the macOS app on macOS. `dev bootstrap` ends with `check-pins`, which
+# refuses a lock that disagrees with Manvi's, DevCouncil's or go.mod's own pins;
+# `pin-parity` compares the lock with every upstream go.mod names, and the
+# toolchain, without any checkout.
 # A step added here but not to the plan would pass in CI and not on a laptop.
 #
 # The upstreams are cloned from the revisions in upstream.lock.json, never from a
@@ -37,6 +40,25 @@ concurrency:
 # reference its owner can move. Both halves were checked against the actions'
 # own tag lists on 2026-11-16 and match the pins Manvi's verify.yml uses.
 jobs:
+  docs-parity:
+    name: Stack docs parity check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Check stack docs parity
+        run: |
+          node scripts/gen-docs.mjs --check
+          node --test scripts/gen-docs.test.mjs
+
   gate:
     name: dev test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -56,11 +78,20 @@ jobs:
           # The platform the project's native qualification was recorded on.
           - os: macos-latest
             advisory: false
+            build_flags: ''
           # Blocking gate alongside macOS: Linux desktop development libraries
           # are installed before `dev test` so Go, cgo, and desktop Rust builds
           # fail pull requests before merge.
           - os: ubuntu-latest
             advisory: false
+            build_flags: ''
+          # Blocking Windows MSVC gate: compiles Go (CGO_ENABLED=0) and Rust
+          # MSVC workspaces and runs unit/safefile/native tests. Gusset is
+          # unix-only so Windows builds with --engine=false. Headless CI does
+          # not claim interactive desktop qualification.
+          - os: windows-latest
+            advisory: false
+            build_flags: '--engine=false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,8 +108,90 @@ jobs:
         run: go run ./cmd/dev test
 
       - name: Build and bundle
-        run: go run ./cmd/dev build
+        run: go run ./cmd/dev build ${{ matrix.build_flags }}
 
       - name: Prune and measure Rust cache
         if: success() && steps.build-env.outputs.rust-cache-hit != 'true'
         uses: ./.github/actions/prune-rust-cache
+
+  pin-parity:
+    # Compares this repository's own pins with each other. It does not measure how
+    # far they lag their upstreams: that needs full upstream clones, and the
+    # release train that sets the limit (DevCouncil's release-train.json) is
+    # paused. `pin-parity --local-workspace` measures it where they exist.
+    name: Pin parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run pin parity
+        run: go run ./cmd/dev pin-parity
+
+  qualify-linux:
+    name: qualify linux x11 (ubuntu-latest)
+    # Not `needs: [gate]`: that skips this job whenever any platform's leg
+    # fails, and a skipped job reads as a passing check.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up build environment
+        id: build-env
+        uses: ./.github/actions/setup-build-env
+
+      - name: Install Linux X11/AT-SPI qualification runtime
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            xvfb \
+            openbox \
+            dbus-x11 \
+            at-spi2-core \
+            libatk-bridge2.0-0t64 \
+            libgl1-mesa-dri \
+            mesa-utils \
+            libglib2.0-bin
+
+      - name: Build native binaries and host
+        run: go run ./cmd/dev build
+
+      - name: Run 40-run Linux X11 read-only qualification campaign
+        run: |
+          mkdir -p build/qualification
+          go run ./cmd/dev qualify-linux -- \
+            --n 20 \
+            --tenants north,south \
+            --scenario balance \
+            --out build/qualification/linux-ci-balance-40.json
+
+      - name: Run Linux X11 fault campaigns
+        run: |
+          set -euo pipefail
+          for scenario in denial overlay missing-control duplicate-control; do
+            go run ./cmd/dev qualify-linux -- \
+              --n 1 \
+              --tenants north,south \
+              --scenario "$scenario" \
+              --out "build/qualification/linux-ci-${scenario}.json"
+          done
+
+      - name: Upload Linux qualification reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x11-qualification-reports
+          path: build/qualification/*.json
+          if-no-files-found: error

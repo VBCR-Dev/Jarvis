@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +51,7 @@ func packageFixture(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, name := range shippedBinaries {
 		writeFixture(t, root, "build/"+name+suffix, []byte(name))
 	}
 	if runtime.GOOS == "darwin" {
@@ -190,6 +193,18 @@ func TestPackageDoesNotReplaceDestinationCreatedDuringAssembly(t *testing.T) {
 	}
 }
 
+const fixtureSchemaManifest = "{\"schema_version\": 1}\n"
+
+// writeCompatFixture gives root a host contract naming fixtureSchemaManifest,
+// the way internal/app/compat.go names the pinned DevCouncil's.
+func writeCompatFixture(t *testing.T, root string) (digest string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(fixtureSchemaManifest))
+	digest = hex.EncodeToString(sum[:])
+	writeFixture(t, root, "internal/app/compat.go", []byte("package app\n\nconst (\n\tcompatManifestDigest = \""+digest+"\"\n)\n"))
+	return digest
+}
+
 // bootstrapFixture lays out a copy of cmd/dev with three fixture upstreams,
 // each committed once and bundled under build/upstream, and a lock pinning
 // them. repos names each upstream's source repository, so a test can commit
@@ -215,6 +230,7 @@ func bootstrapFixture(t *testing.T, ctx context.Context) (root string, mod []byt
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeCompatFixture(t, root)
 	pins = lock{SchemaVersion: 1}
 	repos = map[string]string{}
 	// Dependency order: each upstream pins the ones before it, and check-pins
@@ -233,6 +249,7 @@ func bootstrapFixture(t *testing.T, ctx context.Context) (root string, mod []byt
 					"\ngusset\thttps://github.com/bharathvbcr/gusset.git\t"+pins.Gusset.Revision+"\n"))
 		case "DevCouncil":
 			writeFixture(t, repo, ".github/actions/setup-gusset/action.yml", []byte("        ref: "+pins.Gusset.Revision+"\n"))
+			writeFixture(t, repo, "protocols/schema-versions/v1.json", []byte(fixtureSchemaManifest))
 		default:
 			writeFixture(t, repo, "README.md", []byte("fixture"))
 		}
@@ -315,6 +332,35 @@ func runBootstrap(ctx context.Context, root string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
+// The bootstrap tests below only build cmd/dev for the platform they run on, so
+// an import in a file for another one passes them. golang.org/x/sys/windows in
+// proctree_windows.go did, and broke an offline bootstrap on Windows alone.
+func TestDevImportsOnlyTheStandardLibraryOnEveryPlatform(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join(sourceRoot(t), "cmd/dev", "*.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no cmd/dev sources: %v", err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range parsed.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only a module path has a dot in its first element.
+			if first, _, _ := strings.Cut(path, "/"); strings.Contains(first, ".") {
+				t.Errorf("%s imports %s, which a new checkout has not downloaded; `dev bootstrap` must build from the standard library", filepath.Base(file), path)
+			}
+		}
+	}
+}
+
 func TestBootstrapRunsOfflineWithoutWorkspaceOrUpstreamModules(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -324,7 +370,7 @@ func TestBootstrapRunsOfflineWithoutWorkspaceOrUpstreamModules(t *testing.T) {
 		t.Fatalf("fresh offline bootstrap failed: %v\n%s", err, output)
 	}
 	work, err := os.ReadFile(filepath.Join(root, "go.work"))
-	if err != nil || !bytes.Contains(work, []byte(filepath.Join(root, ".local", "upstream", "Manvi", "manvi"))) {
+	if err != nil || !bytes.Contains(work, []byte(strconv.Quote(filepath.Join(root, ".local", "upstream", "Manvi", "manvi")))) {
 		t.Fatalf("workspace missing or wrong: %q %v", work, err)
 	}
 	for _, item := range []struct {
@@ -475,11 +521,20 @@ func TestBuildFindsBinariesWithInheritedCargoTargetDirectory(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fixtureBuildTimeout(remaining, hasDeadline))
 	defer cancel()
+	// dc-compat answers for the fixture binaries, as the real one does for the
+	// real ones: the build asks it before it counts.
+	digest := writeCompatFixture(t, root)
+	writeFixture(t, filepath.Join(dc, "rust", "dc-compat"), "Cargo.toml", []byte("[package]\nname = \"dc-compat\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"))
+	writeFixture(t, filepath.Join(dc, "rust", "dc-compat"), "src/main.rs", []byte(
+		`fn main() { println!("{}", r#"{"ok":true,"protocol_version":1,"manifest_digest":"`+digest+`","results":[{"name":"broker","ok":true},{"name":"bank","ok":true},{"name":"verifier","ok":true}]}"#); }`+"\n"))
 	for _, item := range []struct {
 		dir, name string
 		bins      []string
 	}{{filepath.Join(manvi, "native"), "native-fixture", []string{"manvi-desktop"}}, {filepath.Join(root, "desktop"), "desktop-fixture", []string{"jarvis-bank", "jarvis-workbench"}}, {filepath.Join(dc, "rust"), "dc-verify", []string{"dcverify"}}} {
 		manifest := "[package]\nname = \"" + item.name + "\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"
+		if item.name == "dc-verify" {
+			manifest += "members = [\"dc-compat\"]\n"
+		}
 		for _, bin := range item.bins {
 			manifest += "[[bin]]\nname = \"" + bin + "\"\npath = \"src/" + bin + ".rs\"\n"
 			writeFixture(t, item.dir, "src/"+bin+".rs", []byte("fn main() {}\n"))
@@ -506,7 +561,7 @@ func TestBuildFindsBinariesWithInheritedCargoTargetDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, bin := range shippedBinaries {
 		info, err := os.Stat(filepath.Join(root, "build", bin+suffix))
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			t.Fatalf("missing built fixture %s: %v", bin, err)
@@ -652,6 +707,96 @@ func TestBundleMacAppStampsReleaseVersion(t *testing.T) {
 			t.Error("Info.plist missing CFBundleShortVersionString accepted when version set")
 		}
 	})
+
+	t.Run("Info.plist declares screen capture and accessibility usage strings", func(t *testing.T) {
+		text := string(plistTemplate)
+		for _, key := range []string{"NSScreenCaptureUsageDescription", "NSAccessibilityUsageDescription"} {
+			if !strings.Contains(text, "<key>"+key+"</key><string>") {
+				t.Errorf("Info.plist missing %s:\n%s", key, text)
+			}
+		}
+	})
+
+	t.Run("signs and verifies bundle when JARVIS_MACOS_SIGN_IDENTITY is set", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		var calls [][]string
+		var warn bytes.Buffer
+		env := map[string]string{"JARVIS_MACOS_SIGN_IDENTITY": "Developer ID Application: Test (TEAMID)"}
+		err := bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, &warn, func(args ...string) error {
+			calls = append(calls, append([]string(nil), args...))
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warn.Len() != 0 {
+			t.Fatalf("unexpected warning for signed build: %s", warn.String())
+		}
+		appDir := filepath.Join(root, "build", "JarvisWorkbench.app")
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 codesign calls (sign + verify), got %d: %v", len(calls), calls)
+		}
+		wantSign := []string{"--force", "--deep", "--sign", "Developer ID Application: Test (TEAMID)", appDir}
+		wantVerify := []string{"--verify", "--deep", "--strict", appDir}
+		if strings.Join(calls[0], "\x00") != strings.Join(wantSign, "\x00") {
+			t.Fatalf("sign args = %v, want %v", calls[0], wantSign)
+		}
+		if strings.Join(calls[1], "\x00") != strings.Join(wantVerify, "\x00") {
+			t.Fatalf("verify args = %v, want %v", calls[1], wantVerify)
+		}
+	})
+
+	t.Run("warns when unsigned and fails when JARVIS_MACOS_SIGN_REQUIRED is set", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+		stale := "build/JarvisWorkbench.app/Contents/_CodeSignature/CodeResources"
+		writeFixture(t, root, stale, []byte("signature of an earlier build"))
+
+		var warn bytes.Buffer
+		called := false
+		err := bundleMacAppWithSigner(root, "", func(string) string { return "" }, &warn, func(...string) error {
+			called = true
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if called {
+			t.Fatal("codesign invoked without signing identity")
+		}
+		if _, err := os.Stat(filepath.Join(root, stale)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("an unsigned rebuild kept the previous build's signature: %v", err)
+		}
+		if !strings.Contains(warn.String(), "JARVIS_MACOS_SIGN_IDENTITY") || !strings.Contains(warn.String(), "TCC") {
+			t.Fatalf("expected clear unsigned warning, got %q", warn.String())
+		}
+
+		env := map[string]string{"JARVIS_MACOS_SIGN_REQUIRED": "1"}
+		err = bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, &warn, func(...string) error {
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected error when JARVIS_MACOS_SIGN_REQUIRED=1 without identity")
+		}
+	})
+
+	t.Run("propagates codesign failure", func(t *testing.T) {
+		root := t.TempDir()
+		writeFixture(t, root, "build/jarvis-workbench", []byte("workbench-bin"))
+		writeFixture(t, root, "desktop/packaging/macos/Info.plist", plistTemplate)
+
+		env := map[string]string{"JARVIS_MACOS_SIGN_IDENTITY": "Jarvis Dev Signing"}
+		err := bundleMacAppWithSigner(root, "", func(k string) string { return env[k] }, io.Discard, func(...string) error {
+			return errors.New("codesign failed")
+		})
+		if err == nil {
+			t.Fatal("codesign failure ignored")
+		}
+	})
 }
 
 func TestWriteBuildVerificationRecordsPinsAndFileDigests(t *testing.T) {
@@ -692,7 +837,7 @@ func TestWriteBuildVerificationRecordsPinsAndFileDigests(t *testing.T) {
 	expectedContents := map[string][]byte{
 		"upstream.lock.json": rawPins,
 	}
-	for _, bin := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, bin := range shippedBinaries {
 		rel := "build/" + bin + suffix
 		data := []byte("binary:" + bin)
 		writeFixture(t, root, rel, data)

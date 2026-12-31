@@ -26,10 +26,13 @@ Must prove: binaries exist under `build/`, accessibility and selected-window
 capture are available in this launch environment. Credential presence alone is
 not proof of provider access.
 
+Every stage passes `--live`. Without it `jarvis discover` is a dry run: it
+records a plan, sends no input and publishes nothing, which qualifies nothing.
+
 ## Stage 1 — Offline fixture rehearsal (optional, not live)
 
 ```sh
-./build/jarvis discover --provider fixture --tenant north \
+./build/jarvis discover --live --provider fixture --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes/outputs/ladder, and publish bank.balance at revision 1.'
 ```
 
@@ -56,15 +59,18 @@ leg below still needs a credential.
 
 ## Stage 2 — Live Gemini discovery
 
+This stage qualifies the default planner. For another one, pass its `--provider`
+and `--model`, set its key variable, and expect those names in `discovery.json`.
+
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes outputs and ladder rationale, and publish bank.balance at revision 1.'
 ```
 
 Must prove, in order:
 
 1. Scoped screenshot via `desktop_observe`
-2. Actual model tool decisions for `desktop_step` (ladder rationale + stability)
+2. Actual model tool decisions for `desktop_step`, or `step` lines (ladder rationale + stability)
 3. Admitted and dispatched native execution
 4. Fresh screenshot returned as the tool result
 5. `capability_publish` with `outputs`, `outcomes`, targets that carry
@@ -72,7 +78,7 @@ Must prove, in order:
    (`schema_version` stays `1`)
 6. `discovery.json` with `"provider":"gemini"`, `"live":true`,
    `"evidence_class":"live"`, model `gemini-3.8-flash`, prompt revision
-   `jarvis-desktop-v2`
+   `jarvis-desktop-v3`
 
 Note the printed `run <RUN_ID>`. Private journal:
 `.local/discovery/<RUN_ID>/session.json`.
@@ -80,7 +86,7 @@ Note the printed `run <RUN_ID>`. Private journal:
 ## Stage 3 — Optional live continuation
 
 ```sh
-./build/jarvis discover --provider gemini --tenant north \
+./build/jarvis discover --live --provider gemini --tenant north \
   --resume-session .local/discovery/<RUN_ID>/session.json \
   --task 'Continue from a fresh scoped observation. Look up the same member again and publish bank.balance_continued at revision 1 after extracting the balance.'
 ```
@@ -115,12 +121,15 @@ Stage 1 and Stage 2 load a desktop profile (`kind: ""` — `kind: "inputs"` prof
   --run-id <REPLAY_RUN_ID> \
   --session-id <EXPECTED_SESSION_ID> \
   --epoch 1 \
-  [--verifier-sha256 <EXPECTED_VERIFIER_HASH>] \
+  --verifier-sha256 <EXPECTED_VERIFIER_HASH> \
   [--policy-sha256 <EXPECTED_POLICY_HASH>] \
   [--artifacts-root <ARTIFACTS_DIR>]
 ```
 
-Must prove: `verify` runs out-of-band without initializing the broker or bank, returning DevCouncil `dcverify evidence-check` verdict `passed` against independently supplied identities (and, when `--verifier-sha256` or `--policy-sha256` is provided, enforcing `VerifyAgainstHeldOutLock` SHA-256 locks and verdict soundness). Missing prerequisites remain `incomplete`, never a silent pass.
+Must prove: `verify` runs out-of-band without initializing the broker or bank, returning DevCouncil `dcverify evidence-check` verdict `passed` against independently supplied identities and enforces the `VerifyAgainstHeldOutLock` SHA-256 locks and verdict soundness (`--verifier-sha256` is required; `--policy-sha256` is optional). Missing prerequisites remain `incomplete`, never a silent pass.
+
+`go run ./cmd/qualify --scenario gemini-live` runs stages 2 to 5 as one campaign
+and records each stage in its report ([cmd/qualify](../cmd/qualify/README.md)).
 
 ## Stage 6 — Sanitize into `evidence/discovery/<RUN_ID>`
 
@@ -129,7 +138,7 @@ mkdir -p evidence/discovery/<RUN_ID>
 cp evidence/private/<RUN_ID>/discovered-capability.json evidence/discovery/<RUN_ID>/capability.json
 cp evidence/private/<RUN_ID>/discovery.json evidence/discovery/<RUN_ID>/discovery.json
 cp evidence/private/<RUN_ID>/model-session.json evidence/discovery/<RUN_ID>/model-session.json
-cp evidence/private/<RUN_ID>/desktop-artifacts.json evidence/discovery/<RUN_ID>/desktop-artifacts.json
+cp evidence/private/<RUN_ID>/bundle.json evidence/discovery/<RUN_ID>/bundle.json
 # Also copy masked frames / journal excerpts only after confirming redaction.
 ```
 

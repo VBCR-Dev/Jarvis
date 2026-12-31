@@ -13,7 +13,10 @@ pub fn accessibility(before: &Observation, after: &Observation) -> Result<Change
     {
         return Err("Complete bounded accessibility trees are required for comparison.".into());
     }
-    if before.window.pid != after.window.pid || before.window.window_id != after.window.window_id {
+    if before.window.surface_id != after.window.surface_id
+        || before.window.pid != after.window.pid
+        || before.window.window_id != after.window.window_id
+    {
         return Err("Observations refer to different application windows.".into());
     }
     fn indexed(nodes: &[Node]) -> Result<BTreeMap<String, &Node>, String> {

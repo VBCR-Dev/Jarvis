@@ -10,6 +10,8 @@
     {"name": "country", "type": "string", "sensitive": true},
     {"name": "linkedin", "type": "string", "sensitive": true},
     {"name": "github", "type": "string", "sensitive": true},
-    {"name": "website", "type": "string", "sensitive": true}
+    {"name": "website", "type": "string", "sensitive": true},
+    {"name": "work_history", "type": "array", "sensitive": true},
+    {"name": "resume_pdf", "type": "file", "sensitive": true, "mime_type": "application/pdf", "max_bytes": 524288}
   ]
 }

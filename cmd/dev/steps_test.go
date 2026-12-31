@@ -260,7 +260,7 @@ func TestRunStepsRefusesAnUnrunnablePlan(t *testing.T) {
 }
 
 func TestTestStepsPlanIsRunnableAndOrdersTheHostBeforeDcVerify(t *testing.T) {
-	steps := testSteps("/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil", "/tmp/h/devcouncil", nil)
+	steps := testSteps("/j", "/j/.local/upstream/Manvi", manviGo, "/j/.local/upstream/DevCouncil", "/tmp/h/devcouncil", nil)
 	for _, serial := range []bool{false, true} {
 		if err := validateSteps(steps, serial); err != nil {
 			t.Fatalf("serial=%v: %v", serial, err)
