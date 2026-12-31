@@ -13,20 +13,29 @@ The current denial
 campaign (`evidence/macos-pinned-denial.json`) reached denial on South; North
 suspended before approval. The narrowed-guard denial campaign
 (`evidence/macos-guard-partition-denial.json`) completed denial on both tenants.
-Multi-tenant layout drift probes are recorded in `evidence/multi-tenant-drift/`. UTM now crashes
-before guest startup, so Linux refresh attempted zero runs; see
-`evidence/linux-refresh-blocked.json`. The historical successful campaigns below
-remain bound to their original binary hashes.
+Multi-tenant layout drift probes are recorded in `evidence/multi-tenant-drift/`.
+Local UTM on Apple Silicon previously crashed before guest startup
+(`evidence/linux-refresh-blocked.json`); Linux X11 qualification now runs
+without UTM in a headless Xvfb + Openbox + D-Bus + AT-SPI + Mesa software
+rendering session via `go run ./cmd/dev qualify-linux` and the `qualify-linux`
+job in `.github/workflows/ci.yml`.
+
+A 40/40 Linux `amd64` campaign was reported for that harness against an unpinned
+companion Manvi branch whose `desktop-linux` adapter carries an XSync input guard.
+That adapter is not in the Manvi revision `upstream.lock.json` pins, so its numbers
+are not evidence for this source.
+
+The historical campaigns below remain bound to their original binary hashes.
 
 | Platform | Compilation | Native desktop execution | Qualification |
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
-| Linux ARM64 X11 | ARM cross-check and real guest native/bank/verifier builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input in Ubuntu/Xfce | Retained campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior |
-| Windows (x64 CI / ARM64 cross-check) | Blocking `windows-latest` CI gate (`dev test` including `treefile`/`winpath`/`safefile` and `dev build --engine=false` with `CGO_ENABLED=0`) plus Rust `x86_64`/`aarch64-pc-windows-msvc` checks and unit tests pass | Implemented, unqualified (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
+| Linux X11 (`amd64` Xvfb harness and `arm64` guest) | ARM cross-check, real guest native/bank/verifier builds, and `amd64` workspace builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input, in Ubuntu/Xfce (`arm64`) and headless Xvfb/Openbox (`amd64`) | Retained `arm64` guest campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior. `amd64` Xvfb: see [Headless Linux X11](#headless-linux-x11-ci--local-qualification-dev-qualify-linux) |
+| Windows (x64 CI / ARM64 cross-check) | `windows-latest` CI leg configured (`dev test`, including `treefile`/`winpath`/`safefile`, and `dev build --engine=false` with `CGO_ENABLED=0`); Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Implemented, unqualified (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
-The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. Counters remain private to the broker, and epoch transfer is explicit. Tests cover comparison/wrap refusal, privacy and pause/resume fencing, and use the real CoreGraphics API to verify a private event source differs from the HID source without posting any input. Actual hardware-versus-injected classification is not qualified. On Windows, `desktop-windows` implements a bounded `GetLastInputInfo` tick admission guard (`InputStamp::WindowsLastInput`) that stores only the 32-bit `dwTime` tick (never keycodes, text, or pointer coordinates), refuses actions on any tick change including wraparound, and integrates with `settle_attach`, `observe_bracketed`, Z-order occlusion checks, and non-blank `PrintWindow` pixel checks. Neither guard is continuous monitoring, neither classifies other programs' synthetic input, and Linux X11 still has no external-input listener implementation. Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
+The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. Counters remain private to the broker, and epoch transfer is explicit. Tests cover comparison/wrap refusal, privacy and pause/resume fencing, and use the real CoreGraphics API to verify a private event source differs from the HID source without posting any input. Actual hardware-versus-injected classification is not qualified. This guard is not continuous monitoring, does not classify other programs' synthetic input, and has no Windows/X11 implementation at the pinned Manvi revision (`desktop-windows` and `desktop-linux` carry no input stamp; companion work exists upstream but is not pinned here). Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
 
 The visual native probe created a protected-region-checked 120×30 PNG anchor from the Search label, resolved it uniquely inside the attached 1760×1464 bank frame, and received `approval_required/not_sent` for a visual read click without a grant. The native public target omitted the private frame digest, and the bank-state oracle remained unchanged. This proves observation, matching, privacy-boundary shape and approval refusal; no human grant or live visual click was exercised. Exact matching deliberately refuses changing pixels, hover effects, scale changes and ambiguity. See `evidence/examples/macos-visual-no-grant/` for the report, sanitized image and provenance.
 
@@ -73,6 +82,20 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
 
 These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
 
+### Headless Linux X11 CI / local qualification (`dev qualify-linux`)
+
+To run the full Linux X11 qualification harness locally or in CI without a VM, install the X11 desktop session runtime packages (`xvfb`, `openbox`, `dbus-x11`, `at-spi2-core`, `libglib2.0-bin`, `libgl1-mesa-dri`, `mesa-utils`) and invoke:
+
+```sh
+go run ./cmd/dev qualify-linux -- --n 20 --tenants north,south --scenario balance --out /tmp/linux-ci-balance-40.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario denial --out /tmp/linux-ci-denial.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario overlay --out /tmp/linux-ci-overlay.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario missing-control --out /tmp/linux-ci-missing-control.json
+go run ./cmd/dev qualify-linux -- --n 1 --tenants north,south --scenario duplicate-control --out /tmp/linux-ci-duplicate-control.json
+```
+
+`dev qualify-linux` launches an isolated `Xvfb` display (`1440x900x24`), a session `dbus-daemon`, `openbox`, and `at-spi-bus-launcher --launch-immediately`, enables AT-SPI `IsEnabled` and `ScreenReaderEnabled`, sets `XDG_SESSION_TYPE=x11` and `LIBGL_ALWAYS_SOFTWARE=1`, runs `manvi-desktop probe`, and executes `go run ./cmd/qualify` with the real `jarvis-bank`, `manvi-desktop`, `dcverify`, and independent saved-state oracle. The `qualify-linux` job in `.github/workflows/ci.yml` runs this exact harness on `ubuntu-latest` and uploads the resulting JSON reports as build artifacts.
+
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
 The Go preparation tool uses official UTM configuration and vendor command-line tools, with no first-party shell, Python, or Swift implementation:
@@ -112,10 +135,7 @@ The provisioned local guest is UUID `41990217-EBE5-483F-9821-056DF0FD571A`, in t
 
 GitHub Actions (`.github/workflows/ci.yml`) runs a blocking `windows-latest` matrix leg using MSVC Rust and Go (`CGO_ENABLED=0`) that executes `go run ./cmd/dev test` (including `internal/treefile`, `internal/winpath`, `safefile`, and `desktop-core`/`desktop-windows` unit tests) and `go run ./cmd/dev build --engine=false` (Gusset is unix-only). Headless CI does **not** claim interactive desktop qualification, which requires a real logged-in Windows user session.
 
-The `desktop-windows` adapter implements full safety-guard parity with macOS and Linux:
-- Bounded external-input admission via `InputStamp::WindowsLastInput` (`GetLastInputInfo` `dwTime` tick only — no keycodes, text, coordinates, or persistent hooks) reported by `probe`, emitted by `observe`, and enforced before `act` and `visual_act`.
-- `desktop_core::CaptureSource` integration calling `settle_attach` during `attach` and `observe_bracketed` during `observe`.
-- Z-order window occlusion checks (`window_occluded`) before and after `PrintWindow`, skipping hidden, iconic, and DWM-cloaked windows, plus non-blank RGBA pixel variance verification (`capture_blank`).
+The pinned `desktop-windows` adapter does **not** have safety-guard parity with macOS: it has no external-input admission stamp (`GetLastInputInfo`), does not use `desktop_core`'s `settle_attach`/`observe_bracketed` capture flow, and performs no non-blank `PrintWindow` check. Those exist only in an unpinned companion Manvi change. Do not run Windows campaigns on a desktop someone is using, and do not count one as qualification until a pinned adapter carries the guard.
 
 Interactive Windows qualification remains **Implemented, unqualified** until executed on a real logged-in interactive Windows desktop session (standard user, asInvoker/PerMonitorV2 native broker, software-compatible egui rendering) using:
 

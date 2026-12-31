@@ -111,3 +111,31 @@ func TestEvidenceFactsDistinguishLabelsFromValueFields(t *testing.T) {
 		t.Fatal("duplicate value fields accepted")
 	}
 }
+
+func TestReadOnlyStepCompletesWithDispatchSuffix(t *testing.T) {
+	r := testRecorder(t)
+	actionID := "run:balance:dispatch:1"
+	if got := stepIDFromAction(actionID, "run"); got != "balance" {
+		t.Fatalf("stepIDFromAction(%q, \"run\") = %q, want balance", actionID, got)
+	}
+	if got := stepIDFromAction("run:balance", "run"); got != "balance" {
+		t.Fatalf("stepIDFromAction legacy = %q, want balance", got)
+	}
+	if err := r.Record(computer.Record{Kind: "action_started", ActionID: actionID, Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Record(computer.Record{
+		Kind:     "event",
+		ActionID: actionID,
+		Event: &workflow.Event{
+			Kind:        "observed",
+			Epoch:       1,
+			Observation: workflow.Observation{Complete: true, Matches: 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.bundle.Actions) != 1 || r.bundle.Actions[0].Disposition != "succeeded" {
+		t.Fatalf("read-only step with dispatch suffix did not complete: %+v", r.bundle.Actions)
+	}
+}

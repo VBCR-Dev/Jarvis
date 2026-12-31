@@ -141,7 +141,8 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 	}
 	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete && record.Event.Observation.Matches == 1 {
 		for _, step := range r.program.Capability().Steps {
-			if record.ActionID == r.bundle.RunID+":"+step.ID && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
+			base := r.bundle.RunID + ":" + step.ID
+			if (record.ActionID == base || strings.HasPrefix(record.ActionID, base+":dispatch:")) && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
 				i := r.actionIndex(record.ActionID)
 				if i < 0 {
 					return "", errors.New("read result has no durable admission")
@@ -218,7 +219,11 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 func stepIDFromAction(actionID, runID string) string {
 	prefix := runID + ":"
 	if strings.HasPrefix(actionID, prefix) {
-		return strings.TrimPrefix(actionID, prefix)
+		rest := strings.TrimPrefix(actionID, prefix)
+		if base, _, ok := strings.Cut(rest, ":dispatch:"); ok {
+			return base
+		}
+		return rest
 	}
 	if i := strings.LastIndex(actionID, ":"); i >= 0 {
 		return actionID[i+1:]
