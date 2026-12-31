@@ -14,13 +14,17 @@ import (
 // fastPathAuditEvent records whether an ad-hoc command matched the deterministic
 // grammar, passed PolicyDocument validation, or declined to escalate to the LLM.
 type fastPathAuditEvent struct {
-	Command       string `json:"command"`
-	Matched       bool   `json:"matched"`
-	Executed      bool   `json:"executed"`
+	Command  string `json:"command"`
+	Matched  bool   `json:"matched"`
+	Executed bool   `json:"executed"`
+	// Planned is set in place of Executed by a dry run, which carries nothing out.
+	Planned       bool   `json:"planned,omitempty"`
 	Kind          string `json:"kind,omitempty"`
 	Target        string `json:"target,omitempty"`
 	Effect        string `json:"effect,omitempty"`
 	DeclineReason string `json:"decline_reason,omitempty"`
+	// Warning is what keeps the step from being proven.
+	Warning string `json:"warning,omitempty"`
 }
 
 type instantMatch struct {

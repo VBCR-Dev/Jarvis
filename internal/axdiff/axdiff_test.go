@@ -239,3 +239,21 @@ func TestRepeatedTextSaysHowOften(t *testing.T) {
 		t.Fatalf("a repeated label looks unique: %s", text)
 	}
 }
+
+// A press on a switch or a move of the focus changes nothing else, so a line
+// without them would call the screen unchanged.
+func TestStateOfAControlIsShown(t *testing.T) {
+	node := computer.Node{ID: "s", Role: "switch", Name: "Alerts", Enabled: true, ToggleState: strPtr("off")}
+	enc := NewEncoder()
+	if got := enc.Encode(sampleObservation("obs-1", 1, append(baseNodes(), node))).Text; !strings.Contains(got, `"Alerts" toggle=off`) {
+		t.Fatalf("snapshot: %s", got)
+	}
+	node.ToggleState, node.Focused, node.Secure = strPtr("on"), true, true
+	turn := enc.Encode(sampleObservation("obs-2", 2, append(baseNodes(), node)))
+	if turn.IsFull || !strings.Contains(turn.Text, `~ #s switch "Alerts" toggle=on focused secure`) {
+		t.Fatalf("delta: %s", turn.Text)
+	}
+	if got := EncodeCompact(sampleObservation("obs-3", 3, []computer.Node{node})); !strings.Contains(got, "toggle=on focused secure") {
+		t.Fatalf("compact: %s", got)
+	}
+}

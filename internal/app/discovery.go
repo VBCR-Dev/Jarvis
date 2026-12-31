@@ -269,13 +269,13 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		switch {
 		case published && failure == nil:
 			finalResult = *publishedResult
-		case fast.completed && failure == nil:
-			// One plain command ran and froze nothing. Its own result stands;
-			// no verdict is claimed for it.
 		case !acts && failure == nil:
 			// Nothing was meant to run, so there is a plan and no verdict.
 			finalResult.State.RunID = e.view.RunID
 			finalResult.State.Phase = workflow.Completed
+		case fast.completed && failure == nil:
+			// One plain command ran and froze nothing. Its own result stands;
+			// no verdict is claimed for it.
 		default:
 			if failure != nil {
 				finalResult.Error = clean(failure.Error())
@@ -564,6 +564,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	if route.Exact == nil && acts {
 		a.rememberDiscovery(req, binding.Profile, e, exec, params, clean, failure)
 	}
+	if req.Mode == computer.ModeDryRun && route.Exact == nil && !exec.isSettled() && failure == nil {
+		failure = errors.New("the dry run ended without a plan")
+	}
 	if acts && !published && !fast.completed && failure == nil {
 		failure = errors.New("discovery ended without a compiled capability")
 	}
@@ -767,20 +770,36 @@ func runDiscoveryTask(ctx context.Context, task discoveryTask, b *bus.Bus, log *
 			}
 			if ok {
 				committed := exec.commits()
-				if result := exec.runStep(ctx, match.StepArgs); !result.IsError {
-					audit.Executed, fast.completed = true, true
-					fast.hits++
-					if exec.repeat != nil && exec.mode != computer.ModeDryRun {
-						exec.repeat.Record(repeatScope(exec.session), match.Target, int32(match.ScrollY), time.Now())
+				result := exec.runStep(ctx, match.StepArgs)
+				if !result.IsError && exec.mode == computer.ModeDryRun {
+					if err := exec.planCommand(task.text); err != nil {
+						audit.DeclineReason = "planning_failed"
+						audit.Command = exec.clean(audit.Command)
+						fast.events = append(fast.events, audit)
+						return agent.Outcome{}, fast, fmt.Errorf("the command could not be planned: %w", err)
+					}
+				}
+				if !result.IsError {
+					fast.completed = true
+					audit.Warning = result.Note
+					if exec.mode == computer.ModeDryRun {
+						audit.Planned = true
+					} else {
+						audit.Executed = true
+						fast.hits++
+						if exec.repeat != nil {
+							exec.repeat.Record(repeatScope(exec.session), match.Target, int32(match.ScrollY), time.Now())
+						}
 					}
 				} else {
 					audit.DeclineReason = "execution_failed"
 					if exec.commits() != committed && exec.stopped() == nil {
-						// It acted and only the capture after it failed.
+						// It acted, and what came of it is not known or not
+						// what was asked for.
 						// The planner must not repeat the action.
 						audit.Command = exec.clean(audit.Command)
 						fast.events = append(fast.events, audit)
-						return agent.Outcome{}, fast, errors.New("fast-path step ran but its result was not observed: " + result.Text)
+						return agent.Outcome{}, fast, errors.New("fast-path step ran but its result was not confirmed: " + result.message())
 					}
 				}
 			} else if audit.Target != "" && !observationNames(o, audit.Target) {

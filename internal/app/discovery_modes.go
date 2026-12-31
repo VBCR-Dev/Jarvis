@@ -56,7 +56,7 @@ func (x *discoveryExecutor) holdForMode(compiled compiledDiscoveryPlan) (discove
 		}
 		ids := make([]string, 0, len(compiled.Steps))
 		for _, step := range compiled.Steps {
-			if err := x.recordStep("dry_run_step", "dry_run", step, compiled, time.Time{}, time.Time{}, ""); err != nil {
+			if err := x.recordStep("dry_run_step", "dry_run", step, compiled, x.clocks.take(), nil, ""); err != nil {
 				return toolError("%s", x.clean(err.Error())), true
 			}
 			ids = append(ids, step.ID)
@@ -78,7 +78,7 @@ func (x *discoveryExecutor) holdForMode(compiled compiledDiscoveryPlan) (discove
 				continue
 			}
 			reason := fmt.Sprintf("guide mode blocks mutating verb %q; point the person at the control with desktop_guide_overlay", step.Kind)
-			if err := x.recordStep("guide_verb_blocked", "guide_guard", step, compiled, time.Time{}, time.Time{}, reason); err != nil {
+			if err := x.recordStep("guide_verb_blocked", "guide_guard", step, compiled, x.clocks.take(), nil, reason); err != nil {
 				return toolError("%s", x.clean(err.Error())), true
 			}
 			return toolError("%s", reason), true
@@ -97,15 +97,28 @@ func (x *discoveryExecutor) keep(compiled compiledDiscoveryPlan) {
 	x.steps = append(x.steps, compiled.Steps...)
 }
 
-// recordStep journals the six clocks of one planned step.
-func (x *discoveryExecutor) recordStep(kind, stage string, step workflow.Step, compiled compiledDiscoveryPlan, dispatchStart, dispatchEnd time.Time, reason string) error {
-	timing := x.noteClock(x.clocks.finalize(x.mode, step.ID, compiled.Targets[step.Target].Primary().Name, dispatchStart, dispatchEnd))
+// recordStep journals the six clocks of one planned step. w is what the program
+// that carried it out recorded, or nil for a step that did not run.
+func (x *discoveryExecutor) recordStep(kind, stage string, step workflow.Step, compiled compiledDiscoveryPlan, marks clockMarks, w *actionWatch, reason string) error {
+	var start, end, answered time.Time
+	if w != nil {
+		start, end, answered = w.dispatch()
+	}
+	timing := x.noteClock(marks.finalize(x.mode, step.ID, compiled.Targets[step.Target].Primary().Name, start, end, answered), marks.billed)
 	return x.record(computer.Record{SchemaVersion: computer.RecordSchemaV2, Kind: kind, Stage: stage, StepKind: step.Kind, ActionID: x.session.RunID + ":" + step.ID, Actor: "discovery", Epoch: x.session.Epoch, Timing: &timing, Reason: x.clean(reason)})
 }
 
-func (x *discoveryExecutor) noteClock(t computer.ActionTiming) computer.ActionTiming {
+// noteClock adds a timing to the run's totals. billed says that its capture is in
+// them already, as an observation of its own.
+func (x *discoveryExecutor) noteClock(t computer.ActionTiming, billed bool) computer.ActionTiming {
 	t = t.Scrub(x.clean)
-	x.progress(func(p *DiscoveryProgress) { p.Clocks.add(t) })
+	x.progress(func(p *DiscoveryProgress) {
+		p.Clocks.add(t)
+		if billed {
+			p.Clocks.ObservationMS -= t.ObservationMS
+			p.Clocks.TotalMS -= t.ObservationMS
+		}
+	})
 	return t
 }
 
@@ -134,12 +147,12 @@ func (x *discoveryExecutor) overlay(ctx context.Context, args discoveryOverlayAr
 	if err := cmd.Validate(); err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
-	start := time.Now()
+	marks, start := x.clocks.take(), time.Now()
 	receipt, err := drawer.ShowOverlay(ctx, x.session, cmd)
 	if err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
-	timing := x.noteClock(x.clocks.finalize(x.mode, "overlay_"+args.Verb, cmd.Label, start, time.Now()))
+	timing := x.noteClock(marks.finalize(x.mode, "overlay_"+args.Verb, cmd.Label, start, time.Now(), time.Time{}), marks.billed)
 	if err = x.record(computer.Record{SchemaVersion: computer.RecordSchemaV2, Kind: "guide_overlay", Stage: "guide_overlay", StepKind: args.Verb, ActionID: cmd.ActionID, Actor: "discovery", Epoch: x.session.Epoch, Timing: &timing}); err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
@@ -170,22 +183,50 @@ func (x *discoveryExecutor) planOnly(capability workflow.Capability) error {
 	return writeAtomic(filepath.Join(x.recorder.dir, plannedCapabilityFile), program.Bytes())
 }
 
+// planCommand writes the plan of a dry run whose task was one plain command.
+func (x *discoveryExecutor) planCommand(task string) error {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	outcomes := []workflow.OutcomeDef{{ID: "done", Kind: "success", Description: "The command was carried out"}}
+	steps, err := finalizeDiscoverySteps(x.steps, outcomes)
+	if err != nil {
+		return err
+	}
+	if err = x.planOnly(workflow.Capability{
+		SchemaVersion: workflow.SchemaVersion, ID: discoveryCommandCapability, Revision: "1", Application: x.binding.Profile.Application,
+		Description: x.clean(task), Parameters: x.params, Targets: x.targets, Outcomes: outcomes, Steps: steps, Limits: workflow.DefaultLimits(),
+	}); err != nil {
+		return err
+	}
+	x.planned = true
+	return nil
+}
+
+// discoveryCommandCapability is the plan of a task that was one plain command.
+const discoveryCommandCapability = "instant.command"
+
 const plannedCapabilityFile = "planned-capability.json"
 
 // discoveryClocks remembers when the last capture and the last model answer
 // happened, so an action's timing covers the whole path from pixels to input.
 type discoveryClocks struct {
-	mu                       sync.Mutex
-	captureStart, captureEnd time.Time
-	requestSent, inferenceAt time.Time
+	mu    sync.Mutex
+	marks clockMarks
 }
 
-func (c *discoveryClocks) noteCapture(start, end time.Time) {
-	if c == nil {
+type clockMarks struct {
+	captureStart, captureEnd time.Time
+	requestSent, inferenceAt time.Time
+	// billed says that the capture has a timing of its own.
+	billed bool
+}
+
+func (c *discoveryClocks) noteCapture(start, end time.Time, billed bool) {
+	if c == nil || end.IsZero() {
 		return
 	}
 	c.mu.Lock()
-	c.captureStart, c.captureEnd = start, end
+	c.marks.captureStart, c.marks.captureEnd, c.marks.billed = start, end, billed
 	c.mu.Unlock()
 }
 
@@ -194,7 +235,7 @@ func (c *discoveryClocks) noteRequest(at time.Time) {
 		return
 	}
 	c.mu.Lock()
-	c.requestSent, c.inferenceAt = at, time.Time{}
+	c.marks.requestSent, c.marks.inferenceAt = at, time.Time{}
 	c.mu.Unlock()
 }
 
@@ -204,39 +245,51 @@ func (c *discoveryClocks) noteAnswer(at time.Time) {
 		return
 	}
 	c.mu.Lock()
-	if c.inferenceAt.IsZero() {
-		c.inferenceAt = at
+	if !c.marks.requestSent.IsZero() && c.marks.inferenceAt.IsZero() {
+		c.marks.inferenceAt = at
 	}
 	c.mu.Unlock()
 }
 
-func (c *discoveryClocks) finalize(mode computer.SessionMode, action, label string, dispatchStart, dispatchEnd time.Time) computer.ActionTiming {
+// take hands the marks to one step. The next step of the same answer starts from
+// here, so a capture and an answer are counted once however many steps they led to.
+func (c *discoveryClocks) take() clockMarks {
+	if c == nil {
+		return clockMarks{}
+	}
 	now := time.Now()
-	responded := time.Time{}
-	if !dispatchEnd.IsZero() {
-		responded = now // the caller has seen the application's answer
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	marks := c.marks
+	c.marks = clockMarks{captureStart: now, captureEnd: now}
+	return marks
+}
+
+// finalize makes the timing of one step. answered is when the screen after it was
+// first captured, if that is known.
+func (m clockMarks) finalize(mode computer.SessionMode, action, label string, dispatchStart, dispatchEnd, answered time.Time) computer.ActionTiming {
+	now := time.Now()
+	if answered.IsZero() && !dispatchEnd.IsZero() {
+		answered = now // the caller has seen the application's answer
 	}
 	clock := computer.NewActionClock(action, string(mode))
 	clock.SetLabel(label)
-	if c == nil {
-		clock.SetStageTimes(now, now, now, now, dispatchStart, dispatchEnd, responded, now)
-		return clock.Build()
-	}
-	c.mu.Lock()
-	capStart, capEnd, sent, answered := c.captureStart, c.captureEnd, c.requestSent, c.inferenceAt
-	c.mu.Unlock()
+	capStart, capEnd, sent, inferred := m.captureStart, m.captureEnd, m.requestSent, m.inferenceAt
 	if capStart.IsZero() {
 		capStart, capEnd = sent, sent
 		if capStart.IsZero() {
 			capStart, capEnd = now, now
+			if !dispatchStart.IsZero() {
+				capStart, capEnd = dispatchStart, dispatchStart
+			}
 		}
 	}
 	if sent.IsZero() || sent.Before(capEnd) {
 		sent = capEnd // this capture was not sent to a model
 	}
-	if answered.Before(sent) {
-		answered = sent
+	if inferred.Before(sent) {
+		inferred = sent
 	}
-	clock.SetStageTimes(capStart, capEnd, sent, answered, dispatchStart, dispatchEnd, responded, now)
+	clock.SetStageTimes(capStart, capEnd, sent, inferred, dispatchStart, dispatchEnd, answered, now)
 	return clock.Build()
 }

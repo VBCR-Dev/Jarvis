@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -76,6 +78,13 @@ func verifyDoneProof(in doneProofInput) DoneProofVerdict {
 	add(checkDoneProofBrowserURL(in))
 	add(checkDoneProofTabAndSwitchState(in))
 
+	// Nothing was ever read back about a change, so the screen neither shows it
+	// nor speaks against it.
+	if verdict.Passed && slices.ContainsFunc(latestReadbacks(in.Readbacks), func(rb ReadbackVerdict) bool {
+		return rb.change && rb.Status == readbackUnverified && !rb.unseen
+	}) {
+		verdict.Status = "unverified"
+	}
 	return verdict
 }
 
@@ -107,27 +116,35 @@ func checkDoneProofFreshObservation(in doneProofInput) DoneProofCheck {
 	}
 }
 
-func checkDoneProofNativeReadback(in doneProofInput) DoneProofCheck {
-	check := DoneProofCheck{Name: "native_readback"}
-	// A control that was wrong and then set right is right.
-	latest := map[string]ReadbackVerdict{}
-	order := []string{}
-	for _, rb := range in.Readbacks {
+// latestReadbacks keeps the last verdict on every control: one that was wrong and
+// then set right is right.
+func latestReadbacks(all []ReadbackVerdict) []ReadbackVerdict {
+	latest := map[string]int{}
+	var out []ReadbackVerdict
+	for _, rb := range all {
 		if rb.Status == readbackNoEffect {
 			continue
 		}
-		if _, seen := latest[rb.Target]; !seen {
-			order = append(order, rb.Target)
+		key := cmp.Or(rb.control, rb.Target)
+		if i, seen := latest[key]; seen {
+			out[i] = rb
+			continue
 		}
-		latest[rb.Target] = rb
+		latest[key] = len(out)
+		out = append(out, rb)
 	}
+	return out
+}
+
+func checkDoneProofNativeReadback(in doneProofInput) DoneProofCheck {
+	check := DoneProofCheck{Name: "native_readback"}
 	failed := []string{}
 	verified, secure, unverified := 0, 0, 0
-	for _, target := range order {
-		switch rb := latest[target]; {
-		case !rb.Passed:
+	for _, rb := range latestReadbacks(in.Readbacks) {
+		switch {
+		case !rb.Passed, rb.unseen && !tookEffectLater(rb, in.FinalObservation):
 			failed = append(failed, fmt.Sprintf("%s (%s)", rb.StepID, rb.Reason))
-		case rb.Status == readbackVerified:
+		case rb.Status == readbackVerified, rb.unseen:
 			verified++
 		case rb.Status == readbackSkippedSecure:
 			secure++
@@ -142,6 +159,24 @@ func checkDoneProofNativeReadback(in doneProofInput) DoneProofCheck {
 	check.Passed = true
 	check.Detail = fmt.Sprintf("verified=%d skipped_secure=%d unverified=%d", verified, secure, unverified)
 	return check
+}
+
+// tookEffectLater reports a change the broker saw no effect of in time, and that
+// the last screen shows: a toggle that left the state it was stuck in, or a
+// screen that is not the one the step was sent to.
+func tookEffectLater(rb ReadbackVerdict, final *computer.Observation) bool {
+	if final == nil {
+		return false
+	}
+	if rb.stuckAt == "" {
+		return rb.before != "" && AXElementFingerprint(final.Nodes) != rb.before
+	}
+	return !slices.ContainsFunc(final.Nodes, func(n computer.Node) bool {
+		return n.ToggleState != nil && *n.ToggleState == rb.stuckAt && slices.ContainsFunc(rb.selector.Ladder(), func(s workflow.Selector) bool {
+			return (s.Role != "" || s.Name != "" || s.Identifier != "") && (s.Role == "" || s.Role == n.Role) && (s.Name == "" || s.Name == n.Name) &&
+				(s.Identifier == "" || n.Identifier != nil && *n.Identifier == s.Identifier)
+		})
+	})
 }
 
 // observationHasOpenMenu finds a menu that is still open. The items of a window's
@@ -383,6 +418,23 @@ func urlMatchesExpected(observedRaw, expectedRaw string) bool {
 	return expPath == "" || obsPath == expPath || strings.HasPrefix(obsPath, expPath+"/")
 }
 
+// urlDetailsMatch compares what shownURL leaves out: every query parameter and
+// the fragment the task names. The address may carry more of its own.
+func urlDetailsMatch(observedRaw, expectedRaw string) bool {
+	obs, err1 := parseShownURL(observedRaw)
+	exp, err2 := parseShownURL(expectedRaw)
+	if err1 != nil || err2 != nil || (exp.Fragment != "" && exp.Fragment != obs.Fragment) {
+		return false
+	}
+	have := obs.Query()
+	for name, values := range exp.Query() {
+		if !slices.Equal(values, have[name]) {
+			return false
+		}
+	}
+	return true
+}
+
 func checkDoneProofBrowserURL(in doneProofInput) DoneProofCheck {
 	observedURL, hasURLBar := observedBrowserURL(in.FinalObservation)
 	expected := expectedURLs(in.Task)
@@ -397,8 +449,13 @@ func checkDoneProofBrowserURL(in doneProofInput) DoneProofCheck {
 				Detail: fmt.Sprintf("expected browser URL %q but no address bar was observed", shownURL(expected[0])),
 			}
 		}
+		detail := "does not match"
 		for _, exp := range expected {
-			if urlMatchesExpected(observedURL, exp) {
+			if !urlMatchesExpected(observedURL, exp) {
+				continue
+			}
+			detail = "has another query or fragment than"
+			if urlDetailsMatch(observedURL, exp) {
 				return DoneProofCheck{
 					Name:   "browser_url",
 					Passed: true,
@@ -409,7 +466,7 @@ func checkDoneProofBrowserURL(in doneProofInput) DoneProofCheck {
 		return DoneProofCheck{
 			Name:   "browser_url",
 			Passed: false,
-			Detail: fmt.Sprintf("observed browser URL %q does not match expected %q", shownURL(observedURL), shownURL(expected[0])),
+			Detail: fmt.Sprintf("observed browser URL %q %s expected %q", shownURL(observedURL), detail, shownURL(expected[0])),
 		}
 	}
 	return DoneProofCheck{
@@ -558,18 +615,35 @@ func laterTarget(in doneProofInput, a, b string) string {
 	return b
 }
 
-// proveDone checks the last screen before a capability is published or a replay
-// is called done, and files the verdict with the evidence the verifier is given.
+// A change that showed no effect gets a little longer before it is refused, since
+// a replay has nobody to look again.
+const (
+	lateChangeCaptures = 4
+	lateChangeWait     = 250 * time.Millisecond
+)
+
+// proveDone checks a new capture before a capability is published or a replay is
+// called done, since the screen may have changed after the last step. It files the verdict with the evidence the verifier is given.
 func (x *discoveryExecutor) proveDone(ctx context.Context, steps []workflow.Step, targets map[string]workflow.Selector) error {
-	if x.last == nil {
+	in := doneProofInput{Task: x.task, InitialObservation: x.first, Readbacks: x.readbacks, Steps: steps, Targets: targets}
+	for tries := 1; ; tries++ {
 		if _, err := x.capture(ctx); err != nil {
 			return err
 		}
+		in.FinalObservation = x.last
+		late := slices.ContainsFunc(latestReadbacks(x.readbacks), func(rb ReadbackVerdict) bool {
+			return rb.unseen && !tookEffectLater(rb, x.last)
+		})
+		if !late || tries == lateChangeCaptures {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(lateChangeWait):
+		}
 	}
-	verdict := verifyDoneProof(doneProofInput{
-		Task: x.task, InitialObservation: x.first, FinalObservation: x.last,
-		Readbacks: x.readbacks, Steps: steps, Targets: targets,
-	})
+	verdict := verifyDoneProof(in)
 	for i := range verdict.Checks {
 		verdict.Checks[i].Detail = x.clean(verdict.Checks[i].Detail)
 	}

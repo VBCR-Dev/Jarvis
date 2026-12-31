@@ -627,13 +627,11 @@ func (s *interactiveSession) plan(ctx context.Context, args discoveryStepArgs) (
 	}
 	_, before := s.exec.trace()
 	res := s.exec.runStep(ctx, args)
-	if res.IsError {
-		return "", errors.New(res.Text)
-	}
 	targets, steps := s.exec.trace()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, step := range steps[len(before):] {
+	kept := steps[len(before):]
+	for i, step := range slices.Concat(kept, res.lost) {
 		act := PlannedAction{ActionID: s.id + ":" + step.ID, Kind: step.Kind, Target: s.clean(targets[step.Target].Primary().Name), Effect: step.Effect, Epoch: s.epoch}
 		event := "action_executed"
 		if mode == computer.ModeDryRun {
@@ -642,7 +640,14 @@ func (s *interactiveSession) plan(ctx context.Context, args discoveryStepArgs) (
 		} else if step.Kind != "conclude" { // a conclusion is only noted
 			s.dispatched++
 		}
-		s.emitLocked(SessionEvent{Type: event, Action: &act})
+		reason := ""
+		if i >= len(kept) { // it reached the application and did not do what it should
+			reason = s.clean(res.message())
+		}
+		s.emitLocked(SessionEvent{Type: event, Action: &act, Reason: reason})
+	}
+	if res.IsError {
+		return "", errors.New(res.message())
 	}
 	return sessionText(res), nil
 }
@@ -650,7 +655,11 @@ func (s *interactiveSession) plan(ctx context.Context, args discoveryStepArgs) (
 // sessionText is a step's answer without the screen, which jarvis.run.get shows.
 func sessionText(res discoveryToolResult) string {
 	if len(res.Content) > 0 {
-		return "done; read the screen with jarvis.run.get"
+		text := "done; read the screen with jarvis.run.get"
+		if res.Note != "" {
+			text += "; " + res.Note
+		}
+		return text
 	}
 	return res.Text
 }
@@ -686,7 +695,7 @@ func (s *interactiveSession) draw(ctx context.Context, args discoveryOverlayArgs
 	res := s.exec.overlay(ctx, args)
 	s.exec.mu.Unlock()
 	if res.IsError {
-		return "", errors.New(res.Text)
+		return "", errors.New(res.message())
 	}
 	args.Label = s.clean(args.Label)
 	s.emit(SessionEvent{Type: "guide_overlay", Overlay: &args})

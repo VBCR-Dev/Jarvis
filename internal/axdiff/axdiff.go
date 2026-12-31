@@ -306,6 +306,16 @@ func formatNodeLine(id string, n computer.Node) string {
 	if n.Bounds != nil {
 		writeBounds(&b, *n.Bounds)
 	}
+	// The state a press changes, and the readings a step is judged by.
+	if n.ToggleState != nil {
+		b.WriteString(" toggle=" + token(*n.ToggleState))
+	}
+	if n.Focused {
+		b.WriteString(" focused")
+	}
+	if n.Secure {
+		b.WriteString(" secure")
+	}
 	if !n.Enabled {
 		b.WriteString(" disabled")
 	}

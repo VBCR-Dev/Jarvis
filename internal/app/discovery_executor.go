@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,6 +81,7 @@ type discoveryExecutor struct {
 	first     *computer.Observation // the screen before anything was done
 	last      *computer.Observation
 	readbacks []ReadbackVerdict
+	watch     *actionWatch          // what the latest program's records say
 	shown     *computer.Observation // the latest capture given to the model
 	result    computer.RunResult
 	stopErr   error
@@ -92,7 +94,14 @@ type discoveryToolResult struct {
 	// Replan is set when the split decider reports that the remaining planned
 	// commands no longer fit the screen. It is advice and never an approval.
 	Replan bool
+	// Note is what was said about a step beside the screen after it.
+	Note string
+	// lost are the steps that were sent and are not kept.
+	lost []workflow.Step
 }
+
+// message is what a caller that does not read the screen has to know.
+func (r discoveryToolResult) message() string { return cmp.Or(r.Note, r.Text) }
 
 func toolError(format string, args ...any) discoveryToolResult {
 	return discoveryToolResult{Result: tools.Result{Text: fmt.Sprintf(format, args...), IsError: true}}
@@ -180,30 +189,33 @@ func (x *discoveryExecutor) runApproved(ctx context.Context, program *workflow.P
 		return x.result, err
 	}
 	x.last = o
-	if err := x.checkReadbacks(capability.Steps, capability.Targets); err != nil {
+	if _, err := x.checkReadbacks(capability.Steps, capability.Targets); err != nil {
 		return x.result, err
 	}
 	return x.result, x.proveDone(ctx, capability.Steps, capability.Targets)
 }
 
 // checkReadbacks journals what the broker read back after the latest program's
-// steps. The first step it does not confirm is the error.
-func (x *discoveryExecutor) checkReadbacks(steps []workflow.Step, targets map[string]workflow.Selector) error {
-	var failed error
-	for _, v := range evaluateReadbacks(x.session.RunID, steps, targets, x.inputs, x.params, x.privacy, x.result.Receipts) {
+// steps. The first step it does not confirm is the error, and unproven says which
+// steps ran with nothing to show for it.
+func (x *discoveryExecutor) checkReadbacks(steps []workflow.Step, targets map[string]workflow.Selector) (unproven []string, failed error) {
+	for _, v := range evaluateReadbacks(x.session.RunID, steps, targets, x.inputs, x.params, x.privacy, x.result.Receipts, x.watch) {
 		x.readbacks = append(x.readbacks, v)
 		reason := v.Status
 		if v.Reason != "" {
 			reason += ": " + v.Reason
 		}
 		if err := x.record(computer.Record{Kind: "readback", Stage: "discovery_readback", StepKind: v.ActionKind, ActionID: x.session.RunID + ":" + v.StepID, Actor: "coordinator", Epoch: x.session.Epoch, Reason: x.clean(reason)}); err != nil {
-			return err
+			return nil, err
 		}
 		if failed == nil && !v.Passed {
 			failed = &readbackError{verdict: v}
 		}
+		if v.Status == readbackUnverified && v.Reason != nothingReadBack {
+			unproven = append(unproven, v.StepID+": "+v.Reason)
+		}
 	}
-	return failed
+	return unproven, failed
 }
 
 type readbackError struct{ verdict ReadbackVerdict }
@@ -285,10 +297,10 @@ func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, 
 		return computer.Observation{}, err
 	}
 	end := time.Now()
-	x.clocks.noteCapture(start, end)
+	x.clocks.noteCapture(start, end, true)
 	clock := computer.NewActionClock("desktop_observe", string(x.mode))
 	clock.SetStageTimes(start, end, end, end, end, end, end, end)
-	timing := x.noteClock(clock.Build())
+	timing := x.noteClock(clock.Build(), false)
 	x.last = &o
 	if x.first == nil && x.actions == 0 {
 		x.first = &o
@@ -339,6 +351,9 @@ func (x *discoveryExecutor) spend(actions int) {
 // runProgram runs one compiled program. The step's failure ends the discovery,
 // so stopErr is set; a program refused before it started leaves it unset.
 func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Program, capability workflow.Capability) (*computer.Observation, error) {
+	watch := newActionWatch(x.session.RunID)
+	x.watch = watch
+	record := x.record
 	obs, result, err := executeDiscoveryProgram(ctx, planRunEnv{
 		Binding:    x.binding,
 		Unattended: x.unattended,
@@ -347,11 +362,14 @@ func (x *discoveryExecutor) runProgram(ctx context.Context, program *workflow.Pr
 		Session:    &x.session,
 		Privacy:    x.privacy,
 		Inputs:     x.inputs,
-		OnRecord:   x.record,
-		Recorder:   x.recorder,
-		Entry:      x.entry,
-		Cancel:     x.cancel,
-		Gen:        uint64(x.actions),
+		OnRecord: func(r computer.Record) error {
+			watch.note(r)
+			return record(r)
+		},
+		Recorder: x.recorder,
+		Entry:    x.entry,
+		Cancel:   x.cancel,
+		Gen:      uint64(x.actions),
 	}, program, capability)
 	started := result.State.Phase != ""
 	if started {
@@ -417,19 +435,24 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 	if x.last != nil {
 		before = AXElementFingerprint(x.last.Nodes)
 	}
-	dispatchStart := time.Now()
+	ran, marks := compiled.Steps, x.clocks.take()
 	o, err := x.runProgram(ctx, compiled.Program, compiled.Capability)
 	if err != nil {
-		return toolError("%s", err)
+		out := toolError("%s", err)
+		out.lost = x.sentSteps(ran)
+		return out
 	}
-	dispatchEnd := time.Now()
+	start, end := x.watch.capture()
+	x.clocks.noteCapture(start, end, false)
 	last := compiled.Steps[len(compiled.Steps)-1]
-	unconfirmed := x.checkReadbacks(compiled.Steps, compiled.Targets)
+	unproven, unconfirmed := x.checkReadbacks(compiled.Steps, compiled.Targets)
+	var lost []workflow.Step
 	var readback *readbackError
 	if errors.As(unconfirmed, &readback) {
 		// The steps before it did what they should.
 		i := slices.IndexFunc(compiled.Steps, func(s workflow.Step) bool { return s.ID == readback.verdict.StepID })
 		compiled.Steps = compiled.Steps[:i]
+		lost = x.sentSteps(ran[i:])
 	} else if unconfirmed != nil {
 		return toolError("%s", x.clean(unconfirmed.Error()))
 	}
@@ -446,21 +469,27 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		// The capture is a new one; a program that ran is never run again for it.
 		fresh, err := x.capture(ctx)
 		if err != nil {
-			return toolError("%s", x.clean(err.Error()))
+			out := toolError("%s", x.clean(errors.Join(unconfirmed, err).Error()))
+			out.lost = lost
+			return out
 		}
 		o = &fresh
 	}
 	x.last = o
 	x.noteScreen(*o)
-	if err := x.recordStep("action_timing", "desktop_step", last, compiled, dispatchStart, dispatchEnd, ""); err != nil {
+	if err := x.recordStep("action_timing", "desktop_step", last, compiled, marks, x.watch, ""); err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
 	res := x.show(*o)
 	out := discoveryToolResult{Result: res}
 	if readback != nil {
 		out.IsError = true
-		out.appendText(x.clean("not confirmed, and not kept from this step on: " + readback.Error()))
+		out.lost = lost
+		out.note(x.clean("not confirmed, and not kept from this step on: " + readback.Error()))
 		return out
+	}
+	if len(unproven) > 0 {
+		out.note(x.clean("sent, but nothing shows that it took effect: " + strings.Join(unproven, "; ")))
 	}
 	x.verifySteps(ctx, compiled, o, &out)
 	return out
@@ -656,6 +685,22 @@ func (x *discoveryExecutor) trace() (map[string]workflow.Selector, []workflow.St
 		targets[name] = selector.Clone()
 	}
 	return targets, append([]workflow.Step(nil), x.steps...)
+}
+
+// sentSteps are those of a program's steps that reached the application.
+func (x *discoveryExecutor) sentSteps(steps []workflow.Step) []workflow.Step {
+	var sent []workflow.Step
+	for _, step := range steps {
+		if _, ok := x.watch.wasSent(step.ID); ok {
+			sent = append(sent, step)
+		}
+	}
+	return sent
+}
+
+func (r *discoveryToolResult) note(text string) {
+	r.Note = text
+	r.appendText(text)
 }
 
 func (r *discoveryToolResult) appendText(text string) {

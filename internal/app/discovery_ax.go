@@ -50,6 +50,9 @@ func AXElementFingerprint(nodes []computer.Node) string {
 			idAttr = *n.Identifier
 		}
 		fmt.Fprintf(h, "%q|%q|%q|%q|%q|%t|%t", n.ID, n.Role, n.Name, val, idAttr, n.Enabled, n.Editable)
+		if n.ToggleState != nil {
+			fmt.Fprintf(h, "|toggle=%q", *n.ToggleState)
+		}
 		if n.Bounds != nil {
 			fmt.Fprintf(h, "|%.1f,%.1f,%.1f,%.1f", n.Bounds.X, n.Bounds.Y, n.Bounds.Width, n.Bounds.Height)
 		}

@@ -46,6 +46,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv("JARVIS_DIAGNOSTIC_EDITABLE") == "1" {
 		nodes = append(nodes, computer.Node{ID: "email", Name: "Email", Role: "text_field", Enabled: true, Editable: true, Bounds: &bounds})
 	}
+	if os.Getenv("JARVIS_DIAGNOSTIC_ACT_NO_EFFECT") == "1" {
+		nodes = append(nodes,
+			computer.Node{ID: "search", Name: "Search", Role: "button", Enabled: true, Actions: []string{"press"}, Bounds: &bounds},
+			computer.Node{ID: "status", Name: "Status", Role: "text_field", Value: &balance, Bounds: &bounds})
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	encoder := json.NewEncoder(os.Stdout)
 	attachAttempts := 0
@@ -138,10 +143,16 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
+			found := nodes[1]
+			for _, n := range nodes[2:] {
+				if bytes.Contains(r.Payload, []byte(`"`+n.Name+`"`)) {
+					found = n
+				}
+			}
 			result, encodeErr = json.Marshal(struct {
 				TargetID string        `json:"target_id"`
 				Node     computer.Node `json:"node"`
-			}{"balance", nodes[1]})
+			}{found.ID, found})
 		case "overlay":
 			var cmd computer.OverlayCommand
 			if err := json.Unmarshal(r.Payload, &cmd); err != nil {
@@ -206,7 +217,11 @@ func TestMain(m *testing.M) {
 			if delivery == "" {
 				delivery = "sent"
 			}
-			result, encodeErr = json.Marshal(computer.Receipt{ActionID: action.ActionID, Delivery: delivery})
+			receipt := computer.Receipt{ActionID: action.ActionID, Delivery: delivery}
+			if os.Getenv("JARVIS_DIAGNOSTIC_ACT_NO_EFFECT") == "1" {
+				receipt.Readback = &computer.ActionReadback{Observed: true, WaitedMillis: 800}
+			}
+			result, encodeErr = json.Marshal(receipt)
 		default:
 			result = []byte(`{"epoch":2}`)
 		}

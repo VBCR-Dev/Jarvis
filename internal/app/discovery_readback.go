@@ -13,6 +13,8 @@ import (
 const (
 	readbackVerified      = "verified"
 	readbackSkippedSecure = "skipped_secure"
+	// readbackUnverified is a step that ran with nothing to show that it took
+	// effect. It is kept, and it is no proof.
 	readbackUnverified    = "unverified"
 	readbackNotApplicable = "not_applicable"
 	// readbackNoEffect is a step that visibly did nothing. It is not kept.
@@ -34,7 +36,18 @@ type ReadbackVerdict struct {
 	ExpectedValue string
 	ObservedValue string
 	Secure        bool
+
+	// control tells apart controls that share a label; before is the fingerprint
+	// of the screen the step was sent to.
+	control, before string
+	selector        workflow.Selector
+	// change is a step that changes something. unseen is one the broker looked
+	// at and saw no effect of, and stuckAt the toggle state it stayed in.
+	change, unseen bool
+	stuckAt        string
 }
+
+const nothingReadBack = "the broker read nothing back"
 
 func discoveryParameterSensitive(name string, params []workflow.Parameter) bool {
 	return slices.ContainsFunc(params, func(p workflow.Parameter) bool { return p.Name == name && p.Sensitive })
@@ -85,7 +98,7 @@ func evaluateReadback(step workflow.Step, target workflow.Selector, inputs map[s
 	if label == "" {
 		label = step.Target
 	}
-	v := ReadbackVerdict{StepID: step.ID, ActionKind: step.Kind, Target: label}
+	v := ReadbackVerdict{StepID: step.ID, ActionKind: step.Kind, Target: label, control: selectorIdentity(target), selector: target, change: step.Effect == "change"}
 	fail := func(status, format string, args ...any) ReadbackVerdict {
 		v.Status, v.Reason = status, fmt.Sprintf(format, args...)
 		return v
@@ -94,6 +107,12 @@ func evaluateReadback(step workflow.Step, target workflow.Selector, inputs map[s
 		v.Passed, v.Status, v.Reason = true, status, reason
 		return v
 	}
+	// A change that shows no effect may still be on its way. Saying that it did
+	// nothing would invite doing it twice.
+	unseen := func(reason string) ReadbackVerdict {
+		v.unseen = true
+		return pass(readbackUnverified, reason+"; do not repeat it before the result is known")
+	}
 	setsText := step.Kind == "set_value" || step.Kind == "type_text"
 	presses := step.Kind == "press" || step.Kind == "click"
 	if !setsText && !presses {
@@ -101,11 +120,14 @@ func evaluateReadback(step workflow.Step, target workflow.Selector, inputs map[s
 	}
 	v.Secure = privacyCoversSelector(privacy, target) || (step.Input.Source == "input" && discoveryParameterSensitive(step.Input.Key, params))
 	if receipt == nil || receipt.Readback == nil {
-		return pass(readbackUnverified, "the broker read nothing back")
+		return pass(readbackUnverified, nothingReadBack)
 	}
 	rb := receipt.Readback
 	v.Secure = v.Secure || rb.TargetSecure || rb.ValueSkippedReason != ""
 	if !rb.Observed {
+		if v.change {
+			return unseen(fmt.Sprintf("the state of %q was not observed after the %s", label, step.Kind))
+		}
 		return fail(readbackMismatch, "the state of %q was not observed after the %s", label, step.Kind)
 	}
 	if setsText {
@@ -122,38 +144,70 @@ func evaluateReadback(step workflow.Step, target workflow.Selector, inputs map[s
 		}
 		v.ObservedValue = *rb.TargetValue
 		want, got := strings.TrimSpace(v.ExpectedValue), strings.TrimSpace(v.ObservedValue)
-		// Typing adds to what a field holds; setting replaces it.
-		if got != want && (step.Kind != "type_text" || !strings.Contains(got, want)) {
+		if step.Kind == "type_text" {
+			return typedReadback(want, got, rb, pass, fail, label)
+		}
+		if got != want {
 			return fail(readbackMismatch, "%q should read %q, but reads %q", label, v.ExpectedValue, v.ObservedValue)
 		}
 		return pass(readbackVerified, "")
 	}
 	stuck := rb.PreviousToggleState != nil && rb.ToggleState != nil && *rb.PreviousToggleState == *rb.ToggleState
-	if rb.Changed || (!stuck && (rb.ActiveMenuLayer || rb.Focused)) {
+	// The broker counts a moved focus and an opened menu as changes. A control
+	// that merely has the focus, and a menu that is merely open, may have been so
+	// before the press.
+	if rb.Changed && !stuck {
 		return pass(readbackVerified, "")
 	}
 	reason := fmt.Sprintf("the %s of %q changed nothing on the screen within %d ms", step.Kind, label, rb.WaitedMillis)
 	if stuck {
 		reason = fmt.Sprintf("%q stayed %q after the %s", label, *rb.ToggleState, step.Kind)
+		v.stuckAt = *rb.ToggleState
 	}
-	if step.Effect == "change" {
-		// It may still be on its way. Saying that it did nothing would invite
-		// doing it twice.
-		return pass(readbackUnverified, reason+"; do not repeat it before the result is known")
+	switch {
+	case v.change:
+		return unseen(reason)
+	case rb.Changed:
+		return pass(readbackUnverified, reason+", though something else on the screen changed")
 	}
 	return fail(readbackNoEffect, "%s", reason)
 }
 
+// typedReadback judges typed text. Typing adds to what a field holds, so that the
+// field contains the text proves nothing if it did before.
+func typedReadback(want, got string, rb *computer.ActionReadback, pass func(string, string) ReadbackVerdict, fail func(string, string, ...any) ReadbackVerdict, label string) ReadbackVerdict {
+	switch {
+	case want == "":
+		return pass(readbackUnverified, fmt.Sprintf("no text was given to type into %q", label))
+	case !strings.Contains(got, want):
+		return fail(readbackMismatch, "%q should contain %q, but reads %q", label, want, got)
+	case rb.PreviousValue == nil:
+		if rb.Changed {
+			return pass(readbackVerified, "")
+		}
+	case strings.Count(got, want) > strings.Count(*rb.PreviousValue, want), got == want && strings.TrimSpace(*rb.PreviousValue) != want:
+		return pass(readbackVerified, "")
+	case got == strings.TrimSpace(*rb.PreviousValue) && got != want:
+		return fail(readbackNoEffect, "%q reads what it did before the text was typed", label)
+	}
+	return pass(readbackUnverified, fmt.Sprintf("%q contained the text already, so nothing shows that it was typed", label))
+}
+
 // evaluateReadbacks checks the steps of one program that ran against the
 // receipts it returned.
-func evaluateReadbacks(runID string, steps []workflow.Step, targets map[string]workflow.Selector, inputs map[string]workflow.Value, params []workflow.Parameter, privacy computer.PrivacyPolicy, receipts []computer.Receipt) []ReadbackVerdict {
+func evaluateReadbacks(runID string, steps []workflow.Step, targets map[string]workflow.Selector, inputs map[string]workflow.Value, params []workflow.Parameter, privacy computer.PrivacyPolicy, receipts []computer.Receipt, watch *actionWatch) []ReadbackVerdict {
 	byStep := map[string]*computer.Receipt{}
 	for i := range receipts {
-		byStep[stepIDFromAction(receipts[i].ActionID, runID)] = &receipts[i]
+		byStep[actedStep(receipts[i].ActionID, runID)] = &receipts[i]
 	}
 	var verdicts []ReadbackVerdict
 	for _, step := range steps {
 		if v := evaluateReadback(step, targets[step.Target], inputs, params, privacy, byStep[step.ID]); v.Status != readbackNotApplicable {
+			if sent, ok := watch.wasSent(step.ID); ok {
+				if v.before = sent.screen; sent.control != "" {
+					v.control = sent.control
+				}
+			}
 			verdicts = append(verdicts, v)
 		}
 	}
