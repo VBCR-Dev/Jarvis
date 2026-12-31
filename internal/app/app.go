@@ -326,6 +326,31 @@ func (a *App) Close() error {
 	return err
 }
 func (a *App) Root() string { return a.cfg.Root }
+
+// ActiveCount reports the number of active (unfinished) runs and running
+// background jobs, used by `jarvis serve --listen` to keep the Unix-socket
+// daemon alive while work is in flight.
+func (a *App) ActiveCount() int {
+	a.mu.Lock()
+	entries := make([]*runEntry, 0, len(a.runs))
+	for _, e := range a.runs {
+		entries = append(entries, e)
+	}
+	a.mu.Unlock()
+	active := 0
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		e.mu.Lock()
+		finished := e.view.Finished
+		e.mu.Unlock()
+		if !finished {
+			active++
+		}
+	}
+	return active + a.jobs.activeCount()
+}
 func (a *App) Catalog() catalog.Store {
 	return catalog.Store{Root: filepath.Join(a.cfg.Root, ".local", "catalog")}
 }

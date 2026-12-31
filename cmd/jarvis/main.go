@@ -10,12 +10,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
-	"github.com/bharathvbcr/Jarvis/internal/mcp"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -170,8 +171,23 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+const defaultServeIdleExit = 5 * time.Minute
+
+func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
+	if opts.idleExitSet && opts.listen == "" {
+		return &exitError{code: exitUsage, err: errors.New("--idle-exit applies to --listen: a stdio server ends when its host closes stdin")}
+	}
+	var listenPath string
+	if opts.listen != "" {
+		if !filepath.IsAbs(opts.listen) || strings.ContainsRune(opts.listen, '\x00') {
+			return &exitError{code: exitUsage, err: errors.New("--listen needs an absolute socket path")}
+		}
+		if opts.idleExit <= 0 || opts.idleExit > serve.MaxIdleExit {
+			return &exitError{code: exitUsage, err: fmt.Errorf("--idle-exit needs a duration between 1ns and %s, not %s", serve.MaxIdleExit, opts.idleExit)}
+		}
+		listenPath = filepath.Clean(opts.listen)
+	}
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
 		return err
@@ -180,14 +196,35 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
-	defer a.Close()
-	ctrl, err := mcp.StartControlServer(ctx, absRoot, a)
-	if err != nil {
-		return err
+	var closeOnce sync.Once
+	closeApp := func() error {
+		var closeErr error
+		closeOnce.Do(func() {
+			closeErr = a.Close()
+		})
+		return closeErr
 	}
-	defer func() { _ = ctrl.Close() }()
-	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
-	err = errors.Join(err, ctrl.Close())
+	defer func() { _ = closeApp() }()
+	if listenPath != "" {
+		stopSignals := ignoreDetachedSignals()
+		defer stopSignals()
+		server, listenErr := serve.ListenSocket(ctx, serve.SocketConfig{
+			Path:               listenPath,
+			Options:            serve.Options{HardRules: true, Modules: []serve.Module{a}},
+			BackgroundActivity: a.ActiveCount,
+			OnShutdown:         closeApp,
+			IdleExit:           opts.idleExit,
+			Log:                stderr,
+		})
+		if listenErr != nil {
+			return listenErr
+		}
+		_, _ = fmt.Fprintf(stderr, "jarvis serve: listening on %s (owner %s, pid %d); idle exit %s\n", server.Path(), server.OwnerID(), os.Getpid(), opts.idleExit)
+		err = server.Serve(ctx)
+	} else {
+		err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
+	}
+	err = errors.Join(err, closeApp())
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.
 	err = errors.Join(err, shutdownGusset(2*time.Second))

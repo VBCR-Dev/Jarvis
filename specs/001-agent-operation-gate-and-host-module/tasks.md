@@ -16,9 +16,9 @@
 - [x] [T-007] [US3] Implement the bounded background job registry in `internal/app/jobs.go` per `docs/host-jobs.md` tests: go test ./internal/app/ -run 'TestJobs' -count=1
 - [x] [T-008] [US4] [P] Implement the inputs catalog and the `kind: "inputs"` profile admission in `internal/app/inputs.go` and `internal/app/profile.go` with `profiles/vani.json` and `policies/vani.json` tests: go test ./internal/app/ -count=1
 
-## Phase 3: Open Work
+## Phase 3: Runtime Loading
 
-- [ ] [T-009] [US1] Document, and where needed implement, how a Manvi agent loads Jarvis at runtime; the committed `README.md` records that nothing shows an agent loading Jarvis as a module and that Manvi only build-checks Jarvis; record the result in `docs/agent-cli.md` depends_on: [T-003]
+- [x] [T-009] [US1] Document, and where needed implement, how a Manvi agent loads Jarvis at runtime via `jarvis serve --listen`, `jarvis mcp`, and the Agent Plugin 1.0 manifest (`plugins/jarvis/plugin.json`, `plugins/jarvis/mcp.json`); recorded in `docs/agent-cli.md` and `README.md` and verified in Manvi's `scripts/check-consumers.sh` depends_on: [T-003] tests: go test ./internal/app/ ./cmd/jarvis/ -count=1
 
 ## Phase 4: Specification Gate
 
