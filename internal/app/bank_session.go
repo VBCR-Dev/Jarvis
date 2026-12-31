@@ -55,6 +55,15 @@ func (a *App) openAppSession(ctx context.Context, opts appSessionOptions) (*appS
 	if err != nil {
 		return nil, err
 	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	probe, probeErr := client.Probe(probeCtx)
+	probeCancel()
+	if probeErr != nil {
+		return nil, errors.Join(fmt.Errorf("broker probe failed: %w", probeErr), a.discardBroker(client))
+	}
+	if !hasPreEncodePasswordMasking(probe) {
+		return nil, errors.Join(errors.New("broker does not advertise pre-encode password-manager masking"), a.discardBroker(client))
+	}
 	var bank *ownedBank
 	if pid == 0 {
 		dirName := opts.BankDirName
@@ -228,4 +237,19 @@ func attachWithSandbox(ctx context.Context, client *computer.Client, runID strin
 		case <-timer.C:
 		}
 	}
+}
+
+func hasPreEncodePasswordMasking(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var payload struct {
+		ScreenCapture struct {
+			PreEncodePasswordMasking bool `json:"pre_encode_password_masking"`
+		} `json:"screen_capture"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return false
+	}
+	return payload.ScreenCapture.PreEncodePasswordMasking
 }

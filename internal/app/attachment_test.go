@@ -31,7 +31,7 @@ func TestReplayWaitsForNativeReadinessBeforeObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(ops), "attach\nattach\nobserve\n") || !strings.Contains(string(ops), "detach\n") {
+	if !strings.HasPrefix(string(ops), "probe\nattach\nattach\nobserve\n") || !strings.Contains(string(ops), "detach\n") {
 		t.Fatalf("unexpected admission/cleanup sequence: %s", ops)
 	}
 }

@@ -1,0 +1,10 @@
+[package]
+name = "jarvis-policy-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust fail-closed shell deny scanner and grapheme chunker for Jarvis (zero OS dependencies)."
+
+[lints]
+workspace = true

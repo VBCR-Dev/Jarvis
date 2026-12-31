@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/bank-demo",
     "crates/desktop-ui",
+    "crates/jarvis-policy-gate",
     "crates/jarvis-safety",
     "crates/workbench",
 ]

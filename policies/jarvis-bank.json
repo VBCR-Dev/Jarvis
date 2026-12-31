@@ -41,5 +41,6 @@
     {"role": "text_field", "name": "Subaccount name"},
     {"role": "text_field", "name": "Passcode"}
   ],
-  "unattended_change": false
+  "unattended_change": false,
+  "require_pre_encode_password_masking": true
 }

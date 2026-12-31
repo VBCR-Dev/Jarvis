@@ -111,7 +111,12 @@ func run() (runErr error) {
 		if _, err := os.Stat(filepath.Join(*manvi, "manvi", "go.mod")); err != nil {
 			return fmt.Errorf("Manvi checkout missing: %w", err)
 		}
-		text := fmt.Sprintf("go 1.27.5\nuse (\n .\n %q\n)\nreplace github.com/bharathvbcr/Manvi/manvi v0.0.0 => %q\n", filepath.Join(*manvi, "manvi"), filepath.Join(*manvi, "manvi"))
+		text := fmt.Sprintf(
+			"go 1.27.5\nuse (\n .\n)\nreplace github.com/bharathvbcr/Manvi/manvi => %q\nreplace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => %q\nreplace github.com/bharathvbcr/gusset => %q\n",
+			filepath.Join(*manvi, "manvi"),
+			filepath.Join(*dc, "backend", "go_orchestrator"),
+			*gusset,
+		)
 		return os.WriteFile(filepath.Join(root, "go.work"), []byte(text), 0600)
 	}
 	switch action {

@@ -155,6 +155,21 @@ func TestPolicySelectorLabel(t *testing.T) {
 	}
 }
 
+func TestPolicyRejectsDisablingPreEncodePasswordMasking(t *testing.T) {
+	disabled := false
+	doc := PolicyDocument{
+		SchemaVersion:                   1,
+		Application:                     "jarvis-bank",
+		Windows:                         []string{"Jarvis Bank"},
+		PermittedStepKinds:              []string{"extract"},
+		PermittedEffects:                []string{"read"},
+		RequirePreEncodePasswordMasking: &disabled,
+	}
+	if err := doc.validate(); err == nil || !strings.Contains(err.Error(), "pre-encode password-manager masking") {
+		t.Fatalf("expected policy validation error when pre-encode masking is disabled, got %v", err)
+	}
+}
+
 func TestCompileForTenantValidatesNonBankProfiles(t *testing.T) {
 	root := t.TempDir()
 	for _, dir := range []string{"profiles", "policies"} {

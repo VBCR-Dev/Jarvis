@@ -179,22 +179,23 @@ var defaultDeniedSandboxSegments = []string{
 // may only narrow it — never widen windows, origins, targets, kinds, effects,
 // transports, script_policy entries, or the unattended_change flag.
 type PolicyDocument struct {
-	SchemaVersion      int               `json:"schema_version"`
-	Application        string            `json:"application"`
-	Windows            []string          `json:"windows,omitempty"`
-	WindowMatchers     []WindowMatcher   `json:"window_matchers,omitempty"`
-	AllowedOrigins     []string          `json:"allowed_origins,omitempty"`
-	AllowedURLPaths    []string          `json:"allowed_url_paths,omitempty"`
-	AllowedTransports  []string          `json:"allowed_transports,omitempty"`
-	SubmitGates        *SubmitGatePolicy `json:"submit_gates,omitempty"`
-	EditableFields     []PolicySelector  `json:"editable_fields"`
-	ReadOnlyTargets    []PolicySelector  `json:"read_only_targets"`
-	PermittedStepKinds []string          `json:"permitted_step_kinds"`
-	PermittedEffects   []string          `json:"permitted_effects"`
-	SensitiveTargets   []PolicySelector  `json:"sensitive_targets"`
-	UnattendedChange   bool              `json:"unattended_change"`
-	Sandbox            *SandboxPolicy    `json:"sandbox,omitempty"`
-	ScriptPolicy       *ScriptPolicy     `json:"script_policy,omitempty"`
+	SchemaVersion                   int               `json:"schema_version"`
+	Application                     string            `json:"application"`
+	Windows                         []string          `json:"windows,omitempty"`
+	WindowMatchers                  []WindowMatcher   `json:"window_matchers,omitempty"`
+	AllowedOrigins                  []string          `json:"allowed_origins,omitempty"`
+	AllowedURLPaths                 []string          `json:"allowed_url_paths,omitempty"`
+	AllowedTransports               []string          `json:"allowed_transports,omitempty"`
+	SubmitGates                     *SubmitGatePolicy `json:"submit_gates,omitempty"`
+	EditableFields                  []PolicySelector  `json:"editable_fields"`
+	ReadOnlyTargets                 []PolicySelector  `json:"read_only_targets"`
+	PermittedStepKinds              []string          `json:"permitted_step_kinds"`
+	PermittedEffects                []string          `json:"permitted_effects"`
+	SensitiveTargets                []PolicySelector  `json:"sensitive_targets"`
+	UnattendedChange                bool              `json:"unattended_change"`
+	RequirePreEncodePasswordMasking *bool             `json:"require_pre_encode_password_masking,omitempty"`
+	Sandbox                         *SandboxPolicy    `json:"sandbox,omitempty"`
+	ScriptPolicy                    *ScriptPolicy     `json:"script_policy,omitempty"`
 }
 
 // PolicySHA256 returns the SHA-256 hex digest of the reviewed policy bytes.
@@ -367,12 +368,21 @@ func (p PolicyDocument) validate() error {
 			}
 		}
 	}
+	if p.RequirePreEncodePasswordMasking != nil && !*p.RequirePreEncodePasswordMasking {
+		return errors.New("policy cannot disable pre-encode password-manager masking")
+	}
 	if p.Sandbox != nil {
 		if err := p.Sandbox.validate(); err != nil {
 			return fmt.Errorf("policy sandbox: %w", err)
 		}
 	}
 	return nil
+}
+
+// RequiresPreEncodePasswordMasking reports whether the policy mandates
+// pre-encode password-manager pixel masking on every broker capture request.
+func (p PolicyDocument) RequiresPreEncodePasswordMasking() bool {
+	return p.RequirePreEncodePasswordMasking == nil || *p.RequirePreEncodePasswordMasking
 }
 
 func pathHasTraversal(p string) bool {
