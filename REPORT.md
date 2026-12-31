@@ -56,13 +56,12 @@ still revalidated before dispatch — while coordinate-addressed input keeps the
 contract. The campaign that followed passed 35/40 with all 40 saved-state checks
 unchanged; its four input refusals are attributed by input category and a fifth run
 stopped on an unsatisfied wait predicate. It does not pass clean stability
-qualification. Subsequent hardening strengthens macOS attach settling (`ATTACH_SETTLE`
-requires two consecutive 200ms stable intervals and foreground readiness after focus),
-adds structured retry diagnostics and stepped wait backoff in Manvi's workflow reducer,
-adds `NSScreenCaptureUsageDescription` and `NSAccessibilityUsageDescription` to
-`desktop/packaging/macos/Info.plist`, integrates `codesign` signing/verification via
-`JARVIS_MACOS_SIGN_IDENTITY` in `cmd/dev` (`bundleMacApp`), and adds a pre-campaign
-idle-desktop check and operator checklist to `cmd/qualify`. Re-running the 40-run
+qualification. Since then macOS attach
+readiness waits until two accessibility-tree reads 150 ms apart are equal (`ATTACH_SETTLE`
+in Manvi's `desktop-macos`), `desktop/packaging/macos/Info.plist` declares usage strings,
+`cmd/dev` signs and verifies the app bundle when `JARVIS_MACOS_SIGN_IDENTITY` is set, and
+`cmd/qualify` checks for an idle desktop first on macOS. None of this has been measured by
+a campaign. Re-running the 40-run
 macOS idle-desktop campaign and packaged `JarvisWorkbench.app` TCC doctor check on a
 macOS host with a configured signing identity remains required to mark those live
 gates verified.

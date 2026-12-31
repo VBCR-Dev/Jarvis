@@ -233,7 +233,7 @@ runtime qualification is deferred by the user. See the exact results in
 
 ## Build, pins and run
 
-Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.5, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
+Prerequisites: Rust and Cargo with the target platform toolchain, Go 1.27.5, platform accessibility and capture permissions, and the pinned Manvi/DevCouncil/gusset checkouts. Upstream revisions are pinned in `upstream.lock.json` (with `go.mod` for Manvi); this README copies no SHAs, so read the lock for the current pins and run `go run ./cmd/dev check-pins` to verify checkouts against it. `cmd/dev` uses Go/Rust only. Platform-specific prerequisites are in `docs/platforms.md`.
 
 A packaged source archive includes `build/upstream/Manvi.bundle`,
 `build/upstream/DevCouncil.bundle` and `build/upstream/gusset.bundle`. Restore the exact reviewed revisions without
@@ -286,7 +286,7 @@ go run ./cmd/dev build --manvi /path/to/Manvi --devcouncil /path/to/DevCouncil
 <!-- BEGIN GENERATED: jarvis-readme-gomod-facts -->
 The generated local `go.work` is ignored and wires the pinned sibling checkouts together: Manvi/manvi/go.mod uses pinned pseudo-versions with zero replace directives. DevCouncil/backend/go_orchestrator/go.mod has a local gusset replace directive (../../../gusset), so building the Go orchestrator requires a sibling gusset checkout. Current stack schemas require workbench schema 19, `MIN_READER_SCHEMA_VERSION` 30, and host contract 3.
 <!-- END GENERATED: jarvis-readme-gomod-facts -->
-Build outputs are under `build/`. On Linux and macOS the Go host links the Gusset engine (see below); on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. Other platform FFI is confined to Manvi's Rust native adapters. Qualification builds disable egui inspection controls. Do not treat a Rust cross-check as proof of native execution on that OS.
+Build outputs are under `build/`. They include DevCouncil's `dc-compat`, which `jarvis doctor` asks whether the broker, bank and verifier speak the schema versions this host was written against; `doctor` looks for it in `DC_COMPAT_BINARY`, then beside `dcverify`, then on `PATH`, and is not ready without it. `dev build` asks it the same question before the build counts, and `check-pins` refuses a host whose schema-manifest digest is not the pinned DevCouncil's. On Linux and macOS the Go host links the Gusset engine (see below); on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. Other platform FFI is confined to Manvi's Rust native adapters. Qualification builds disable egui inspection controls. Do not treat a Rust cross-check as proof of native execution on that OS.
 
 ```sh
 ./build/jarvis compile --capability examples/balance.json --register
@@ -344,14 +344,25 @@ DEVC_COUNCIL_EVIDENCE_ROOT=/path/to/DevCouncil go test github.com/bharathvbcr/Ma
 go run ./cmd/qualify --check-boundaries
 ```
 
-`dev test` executes the complete multi-repo test plan: Jarvis Go suites, Manvi Go packages (`workflow`, `computer`, `budget`, `session`, `tools`, `replay`, `gemini`, `transport`, `agent`, `serve`, `gussetcheck`), desktop and native Cargo workspaces, builds DevCouncil's `./cmd/devcouncil` Go host in a temporary directory outside the checkout (under `GOWORK=off` and the gusset cgo environment) to pass as `DEVCOUNCIL_BIN` for DevCouncil's `dc-verify` suite (`tests/json_contract.rs`), and runs `qualify --check-boundaries`. It runs one Go step and one Cargo step at a time (the intent is to overlap light Go work with a Cargo build, which parallelizes itself; the saving has not been measured), starts nothing new after the first failure and cancels the steps still running, with everything they started (each step runs in its own process group on unix). `cargo-desktop` waits for the Jarvis Go suite, which builds Rust fixtures itself. SIGINT, SIGTERM and SIGHUP cancel the plan. A step that exits 0 but leaves a process holding its output passes, is reported, and has the leftover stopped. All step output goes to stderr. Each output line carries its step's id, and a table of per-step wall time closes the run, pass or fail. `--serial` runs the steps one at a time in plan order, which is the baseline for timing comparisons. The steps no longer read stdin.
+`dev test` executes the complete multi-repo test plan: Jarvis Go suites, Manvi Go packages (`workflow`, `computer`, `budget`, `session`, `tools`, `replay`, `gemini`, `transport`, `agent`, `serve`, `gussetcheck`, `internal/treefile`, `internal/winpath`), DevCouncil's `safefile`, desktop and native Cargo workspaces, builds DevCouncil's `./cmd/devcouncil` Go host in a temporary directory outside the checkout (under `GOWORK=off` and the gusset cgo environment) to pass as `DEVCOUNCIL_BIN` for DevCouncil's `dc-verify` suite (`tests/json_contract.rs`), DevCouncil's `dc-evidence` and `dc-compat` suites, and runs `qualify --check-boundaries`. It runs one Go step and one Cargo step at a time (the intent is to overlap light Go work with a Cargo build, which parallelizes itself; the saving has not been measured), starts nothing new after the first failure and cancels the steps still running, with everything they started (each step runs in its own process group on unix). `cargo-desktop` waits for the Jarvis Go suite, which builds Rust fixtures itself. SIGINT, SIGTERM and SIGHUP cancel the plan. A step that exits 0 but leaves a process holding its output passes, is reported, and has the leftover stopped. All step output goes to stderr. Each output line carries its step's id, and a table of per-step wall time closes the run, pass or fail. `--serial` runs the steps one at a time in plan order, which is the baseline for timing comparisons. The steps no longer read stdin.
+
+Manvi's Go tests (in `dev test` and `dev gusset`) do not run in the Manvi checkout.
+Jarvis's `go.work` encloses `.local/upstream`, and Manvi's own tests build throwaway
+modules beside their sources that Go would then resolve against that file. They run
+from a temporary copy of the checkout's HEAD under the user cache directory
+(`jarvis/manvi-test/`), with `GOWORK=off`, and the copy is removed when the run ends,
+fails or is cancelled. Two consequences: a Manvi checkout with uncommitted changes is
+refused, because the copy would not contain them; and DevCouncil and gusset Go code
+comes from Manvi's `go.mod`, not from the sibling checkouts, which the run says when
+the two differ.
 
 ### Gusset FFI runtime
 
 Live policy pattern decisions run in pure Go `fnmatch` on every platform (both
 cgo and `CGO_ENABLED=0` builds). [Gusset](https://github.com/bharathvbcr/gusset)
 is the Go-Rust FFI runtime hardening layer linked with DevCouncil's `dc-glob`
-for Manvi's serve-plane health gate and self-test. On Linux and macOS
+for its own self-test (`gusset-check` and `doctor`); Manvi's serve plane only drains and
+shuts it down. On Linux and macOS
 `dev build` links it into `build/jarvis` and runs `build/jarvis gusset-check`
 (parity and the panic firewall) before the build counts. A Windows build, or
 `--engine=false`, is cgo-off: `gusset-check` exits non-zero with "engine is not

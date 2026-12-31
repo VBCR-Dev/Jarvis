@@ -38,9 +38,11 @@ Run the same `cmd/dev` commands that the GitHub Actions `gate` job runs before o
 go run ./cmd/dev pre-commit    # run staged commit guardrails (tracked-ignored, gitleaks, gofmt, rustfmt, actionlint) without requiring bootstrap
 go run ./cmd/dev bootstrap     # clone pinned upstreams, write go.work, and run check-pins
 go run ./cmd/dev lint          # full-repo gofmt (every tracked or non-ignored untracked .go file, via git ls-files), go vet, desktop cargo fmt --check, and desktop cargo clippy -D warnings
-go run ./cmd/dev test          # lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
-go run ./cmd/dev build         # compile native Cargo binaries, link build/jarvis with cgo, run gusset-check, and bundle JarvisWorkbench.app on macOS
+go run ./cmd/dev test          # (needs a Manvi checkout without uncommitted changes) lint checks, Go & Cargo suites, dc-verify, strict spec validation, boundary check, and cgo Gusset race/check steps on unix
+go run ./cmd/dev build         # compile native Cargo binaries (dc-compat included), link build/jarvis with cgo, run gusset-check and a dc-compat check, and bundle JarvisWorkbench.app on macOS
 go run ./cmd/dev audit         # audit desktop and pinned upstream Rust Cargo.lock files with cargo audit
+go run ./cmd/dev pin-parity    # lock, go.mod and toolchain agreement, without checkouts
+go run ./cmd/dev qualify-linux # headless X11 qualification campaign on Linux (docs/platforms.md)
 go run ./cmd/dev check-specs   # standalone spec validation when devcouncil is already on PATH
 ```
 

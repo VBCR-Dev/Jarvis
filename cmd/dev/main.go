@@ -58,7 +58,7 @@ func run() (runErr error) {
 	dc := f.String("devcouncil", os.Getenv("JARVIS_DEVCOUNCIL_SOURCE"), "DevCouncil checkout root")
 	gusset := f.String("gusset", os.Getenv("JARVIS_GUSSET_SOURCE"), "gusset checkout root (default: next to the Manvi checkout, where Manvi's go.mod replace looks)")
 	release := f.Bool("release", false, "optimized Rust build")
-	engine := f.Bool("engine", runtime.GOOS == "linux" || runtime.GOOS == "darwin", "build: link the Gusset Go-Rust FFI runtime into the jarvis host for the self-test health gate (unix only; live policy decisions run in Go fnmatch)")
+	engine := f.Bool("engine", runtime.GOOS == "linux" || runtime.GOOS == "darwin", "build: link the Gusset Go-Rust FFI runtime into the jarvis host for its self-test (unix only; live policy decisions run in Go fnmatch)")
 	bundles := f.String("bundles", "build/upstream", "directory containing portable upstream Git bundles")
 	serial := f.Bool("serial", false, "test: run the steps one at a time in plan order, instead of one Go and one Rust step at once")
 	version := f.String("version", "", "release version (e.g. v0.3.0) for Info.plist stamping, versioned package archives, and release evidence")
@@ -182,11 +182,10 @@ func run() (runErr error) {
 				return err
 			}
 		}
-		// The host links the Gusset Go-Rust FFI runtime on unix for Manvi's
-		// serve-plane health gate (live policy decisions run in Go fnmatch on
-		// every platform); gusset is unix-only, so Windows stays cgo-off. The
-		// binary proves the link and the I2 panic firewall before the build
-		// counts.
+		// The host links the Gusset Go-Rust FFI runtime on unix, for its
+		// self-test only: live policy decisions run in Go fnmatch on every
+		// platform. gusset is unix-only, so Windows stays cgo-off. The binary
+		// proves the link and the I2 panic firewall before the build counts.
 		var hostEnv []string
 		if *engine {
 			if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
