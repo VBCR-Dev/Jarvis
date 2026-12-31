@@ -145,32 +145,32 @@ func checkGusset(d Diagnostic) DiagnosticCheck {
 	case "ok":
 		return DiagnosticCheck{
 			ID:     "gusset",
-			Label:  "Policy engine (gusset)",
+			Label:  "FFI runtime (gusset)",
 			Scope:  DiagnosticScopeCore,
 			Status: DiagnosticStatusPass,
-			Detail: "In-process policy engine self-test passed.",
+			Detail: "Go-Rust FFI runtime self-test passed.",
 		}
 	case "not_linked":
 		return DiagnosticCheck{
 			ID:          "gusset",
-			Label:       "Policy engine (gusset)",
+			Label:       "FFI runtime (gusset)",
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusWarn,
-			Detail:      "In-process policy engine is not linked in this cgo-off build.",
-			Remediation: "This is expected for standard cgo-off builds. Build with CGO_ENABLED=1 and libgusset to enable the in-process engine.",
+			Detail:      "Go-Rust FFI runtime is not linked in this cgo-off build.",
+			Remediation: "This is expected for standard cgo-off builds. Build with CGO_ENABLED=1 and libgusset to enable the Go-Rust FFI runtime self-test.",
 		}
 	default:
 		detail := d.Gusset
 		if detail == "" {
-			detail = "Policy engine status unavailable."
+			detail = "FFI runtime status unavailable."
 		}
 		return DiagnosticCheck{
 			ID:          "gusset",
-			Label:       "Policy engine (gusset)",
+			Label:       "FFI runtime (gusset)",
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusFail,
 			Detail:      detail,
-			Remediation: "Rebuild the linked libgusset library and verify it with `jarvis gusset-check`.",
+			Remediation: "Rebuild the linked libgusset library and verify the Go-Rust FFI runtime self-test with `jarvis gusset-check`.",
 		}
 	}
 }

@@ -1308,9 +1308,9 @@ type Diagnostic struct {
 	BinaryCompat     map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
 	CompatError      string                        `json:"compat_error,omitempty"`
 	Qualification    string                        `json:"qualification"`
-	// Gusset is the in-process Rust policy engine: "ok", "not_linked" (a
-	// cgo-off build, which is what `dev build` ships), or the failure. A
-	// not_linked engine is a fact about the build, not a fault.
+	// Gusset is the Go-Rust FFI runtime self-test status: "ok", "not_linked"
+	// (a cgo-off build), or the failure. Live policy decisions run in Go
+	// fnmatch; a not_linked runtime is a fact about the build, not a fault.
 	Gusset string            `json:"gusset"`
 	Ready  bool              `json:"ready"`
 	Checks []DiagnosticCheck `json:"checks"`

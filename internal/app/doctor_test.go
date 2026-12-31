@@ -45,8 +45,8 @@ func TestFinalizeDiagnosticMacOSPermissionsAndOrder(t *testing.T) {
 	if got := checkByID(t, d.Checks, "binaries"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("binaries = %+v", got)
 	}
-	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn || got.Scope != DiagnosticScopeCore {
-		t.Fatalf("gusset not_linked must be warn/core, got %+v", got)
+	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn || got.Scope != DiagnosticScopeCore || got.Label != "FFI runtime (gusset)" {
+		t.Fatalf("gusset not_linked must be warn/core with FFI runtime label, got %+v", got)
 	}
 	if got := checkByID(t, d.Checks, "broker_probe"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("broker_probe = %+v", got)
@@ -354,5 +354,65 @@ func TestFinalizeDiagnosticWindowsNotTestedScreenCaptureStaysReady(t *testing.T)
 	sc := checkByID(t, d.Checks, "screen_capture")
 	if sc.Status != DiagnosticStatusWarn || sc.Detail != "Windows GDI window capture is present but not yet qualified." {
 		t.Fatalf("screen_capture = %+v, want warn with Windows GDI detail", sc)
+	}
+}
+
+func TestCheckGussetLabelsAndDetails(t *testing.T) {
+	tests := []struct {
+		name       string
+		gusset     string
+		wantStatus string
+		wantDetail string
+	}{
+		{
+			name:       "ok",
+			gusset:     "ok",
+			wantStatus: DiagnosticStatusPass,
+			wantDetail: "Go-Rust FFI runtime self-test passed.",
+		},
+		{
+			name:       "not_linked",
+			gusset:     "not_linked",
+			wantStatus: DiagnosticStatusWarn,
+			wantDetail: "Go-Rust FFI runtime is not linked in this cgo-off build.",
+		},
+		{
+			name:       "empty",
+			gusset:     "",
+			wantStatus: DiagnosticStatusFail,
+			wantDetail: "FFI runtime status unavailable.",
+		},
+		{
+			name:       "failure_preserves_raw_error",
+			gusset:     "failed: self-test panicked",
+			wantStatus: DiagnosticStatusFail,
+			wantDetail: "failed: self-test panicked",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkGusset(Diagnostic{Gusset: tc.gusset})
+			if got.ID != "gusset" {
+				t.Errorf("ID = %q, want %q", got.ID, "gusset")
+			}
+			if got.Label != "FFI runtime (gusset)" {
+				t.Errorf("Label = %q, want %q", got.Label, "FFI runtime (gusset)")
+			}
+			if got.Scope != DiagnosticScopeCore {
+				t.Errorf("Scope = %q, want %q", got.Scope, DiagnosticScopeCore)
+			}
+			if got.Status != tc.wantStatus {
+				t.Errorf("Status = %q, want %q", got.Status, tc.wantStatus)
+			}
+			if got.Detail != tc.wantDetail {
+				t.Errorf("Detail = %q, want %q", got.Detail, tc.wantDetail)
+			}
+			for _, field := range []string{got.Label, got.Detail, got.Remediation} {
+				if strings.Contains(strings.ToLower(field), "policy engine") {
+					t.Errorf("checkGusset(%q) must not mention policy engine, got %q", tc.gusset, field)
+				}
+			}
+		})
 	}
 }

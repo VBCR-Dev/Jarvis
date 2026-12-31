@@ -500,7 +500,7 @@ var commandRegistry = []*commandSpec{
 		name:    "gusset-check",
 		tokens:  []string{"gusset-check"},
 		group:   groupEvidence,
-		summary: "Run the linked Gusset policy engine self-test",
+		summary: "Run the linked Gusset Go-Rust FFI runtime self-test",
 		usage:   "jarvis gusset-check",
 		run:     runGussetCheck,
 	},

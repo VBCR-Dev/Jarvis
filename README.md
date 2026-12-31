@@ -102,8 +102,9 @@ flowchart TD
         COMPILER --> REDUCER
     end
 
-    subgraph Policy["Safety, Fencing & Policy Engine"]
-        GUSSET["Gusset Policy Engine\n(In-process Rust engine via cgo / dc-glob)"]
+    subgraph Policy["Safety, Fencing & Policy Evaluation"]
+        POLICY_GO["Go Policy Evaluator\n(Pure Go fnmatch across all platforms)"]
+        GUSSET["Gusset FFI Runtime\n(Go-Rust FFI hardening layer & self-test via cgo)"]
         GUARD["Admission & Input Guard\n(Pointer motion vs click/key partition)"]
         APPROVAL{"Human Approval Gate\n(Required for account-mutating actions)"}
     end
@@ -128,7 +129,8 @@ flowchart TD
 
     CLI & WB --> HOST_MOD
     REDUCER --> GUARD --> APPROVAL
-    APPROVAL -->|Approved| GUSSET --> DESK_BROKER
+    APPROVAL -->|Approved| POLICY_GO --> DESK_BROKER
+    HOST_MOD -.->|Self-test| GUSSET
     BANK --> OBS
 ```
 
@@ -344,17 +346,17 @@ go run ./cmd/qualify --check-boundaries
 
 `dev test` executes the complete multi-repo test plan: Jarvis Go suites, Manvi Go packages (`workflow`, `computer`, `budget`, `session`, `tools`, `replay`, `gemini`, `transport`, `agent`, `serve`, `gussetcheck`), desktop and native Cargo workspaces, builds DevCouncil's `./cmd/devcouncil` Go host in a temporary directory outside the checkout (under `GOWORK=off` and the gusset cgo environment) to pass as `DEVCOUNCIL_BIN` for DevCouncil's `dc-verify` suite (`tests/json_contract.rs`), and runs `qualify --check-boundaries`. It runs one Go step and one Cargo step at a time (the intent is to overlap light Go work with a Cargo build, which parallelizes itself; the saving has not been measured), starts nothing new after the first failure and cancels the steps still running, with everything they started (each step runs in its own process group on unix). `cargo-desktop` waits for the Jarvis Go suite, which builds Rust fixtures itself. SIGINT, SIGTERM and SIGHUP cancel the plan. A step that exits 0 but leaves a process holding its output passes, is reported, and has the leftover stopped. All step output goes to stderr. Each output line carries its step's id, and a table of per-step wall time closes the run, pass or fail. `--serial` runs the steps one at a time in plan order, which is the baseline for timing comparisons. The steps no longer read stdin.
 
-### Gusset engine
+### Gusset FFI runtime
 
-Manvi's policy gates make every pattern decision on an in-process Rust engine
-(DevCouncil's dc-glob on [Gusset](https://github.com/bharathvbcr/gusset)) when
-the binary links it, and deny under `path.engine_unavailable` /
-`command.engine_unavailable` if it cannot answer. On Linux and macOS `dev build`
-links it into `build/jarvis` and runs `build/jarvis gusset-check` (parity and
-the panic firewall) before the build counts. A Windows build, or
-`--engine=false`, is cgo-off: it decides with Go's fnmatch, `gusset-check`
-exits non-zero with "engine is not linked", and `doctor` reports
-`"gusset": "not_linked"`. To run the engine's own tests with the race detector:
+Live policy pattern decisions run in pure Go `fnmatch` on every platform (both
+cgo and `CGO_ENABLED=0` builds). [Gusset](https://github.com/bharathvbcr/gusset)
+is the Go-Rust FFI runtime hardening layer linked with DevCouncil's `dc-glob`
+for Manvi's serve-plane health gate and self-test. On Linux and macOS
+`dev build` links it into `build/jarvis` and runs `build/jarvis gusset-check`
+(parity and the panic firewall) before the build counts. A Windows build, or
+`--engine=false`, is cgo-off: `gusset-check` exits non-zero with "engine is not
+linked", and `doctor` reports `"gusset": "not_linked"`. To run the FFI runtime
+self-tests with the race detector:
 
 ```sh
 go run ./cmd/dev gusset --manvi /path/to/Manvi --devcouncil /path/to/DevCouncil
