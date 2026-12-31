@@ -63,6 +63,22 @@ func bindFile(path string) (fileBinding, error) {
 	}
 	return fileBinding{absolute, resolved, hex.EncodeToString(hash.Sum(nil)), size}, nil
 }
+func scenarioArtifacts(scenario string) (capability, contract string) {
+	switch scenario {
+	case "balance":
+		return "examples/balance.json", "scenarios/balance-m1001.contract.json"
+	case "gemini-live":
+		// The run discovers its own capability, so there is none to bind.
+		return "", "scenarios/balance-m1001.contract.json"
+	case "session-expired":
+		return "examples/create-subaccount.json", "scenarios/subaccount-session-expired.contract.json"
+	case "visual-click":
+		return "examples/visual-click.json", "scenarios/visual-click.contract.json"
+	default:
+		return "examples/create-subaccount.json", "scenarios/subaccount.contract.json"
+	}
+}
+
 func bindCampaign(ctx context.Context, root, broker, bank, verifier, scenario string) (provenance, error) {
 	root, err := filepath.Abs(root)
 	if err != nil {
@@ -81,12 +97,16 @@ func bindCampaign(ctx context.Context, root, broker, bank, verifier, scenario st
 	if verifier == "" {
 		verifier = filepath.Join(root, "build", "dcverify"+suffix)
 	}
-	capability, contract := "examples/balance.json", "scenarios/balance-m1001.contract.json"
-	if scenario != "balance" {
-		capability, contract = "examples/create-subaccount.json", "scenarios/subaccount.contract.json"
-	}
 	p := provenance{Files: map[string]fileBinding{}, SourceStatus: "unavailable"}
-	paths := map[string]string{"capability": filepath.Join(root, capability), "contract": filepath.Join(root, contract), "broker": broker, "bank": bank, "verifier": verifier}
+	paths := map[string]string{"broker": broker, "bank": bank, "verifier": verifier}
+	capability, contract := scenarioArtifacts(scenario)
+	paths["contract"] = filepath.Join(root, contract)
+	if capability != "" {
+		paths["capability"] = filepath.Join(root, capability)
+	}
+	if isGeminiScenario(scenario) {
+		paths["inputs"] = filepath.Join(root, "scenarios/m1001.inputs.json")
+	}
 	for _, name := range []string{"broker", "bank", "verifier"} {
 		resolved, err := exec.LookPath(paths[name])
 		if err != nil {

@@ -148,6 +148,9 @@ func checkPins(ctx context.Context, manvi, dc, gusset string) error {
 	if err := checkUpstreamPinsAgree(manvi, dc, pins); err != nil {
 		return err
 	}
+	if err := checkCompatDigest(".", dc); err != nil {
+		return err
+	}
 	return checkGoModuleMatchesPin(ctx, manvi, pins.Manvi)
 }
 
@@ -178,7 +181,7 @@ func checkUpstreamPinsAgree(manvi, dc string, pins lock) error {
 	if err != nil {
 		return fmt.Errorf("DevCouncil setup-gusset action: %w", err)
 	}
-	if !strings.Contains(string(action), "ref: "+pins.Gusset.Revision+"\n") {
+	if !strings.Contains(normalizeNewlines(action), "ref: "+pins.Gusset.Revision+"\n") {
 		return fmt.Errorf("DevCouncil's setup-gusset action does not pin gusset %s, which upstream.lock.json pins", pins.Gusset.Revision)
 	}
 	return nil
@@ -219,7 +222,10 @@ func bootstrap(ctx context.Context, manvi, dc, gusset, bundles string) error {
 			return err
 		}
 		defer os.RemoveAll(tmp)
-		if _, err := git(ctx, ".", "clone", "--no-checkout", origin, tmp); err != nil {
+		// The pin is bytes, and some of them are embedded and hashed
+		// (dc-compat's schema manifest), so Git for Windows' default
+		// line-ending conversion is turned off for these checkouts.
+		if _, err := git(ctx, ".", "clone", "--no-checkout", "-c", "core.autocrlf=false", origin, tmp); err != nil {
 			return err
 		}
 		if _, err := git(ctx, tmp, "checkout", "--detach", p.pin.Revision); err != nil {
@@ -314,12 +320,39 @@ func bundleSources(ctx context.Context, manvi, dc, gusset, bundles string) error
 }
 
 func bundleMacApp(root, version string) error {
+	return bundleMacAppWithSigner(root, version, os.Getenv, os.Stderr, runCodesign)
+}
+
+func runCodesign(args ...string) error {
+	cmd := exec.Command("codesign", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("codesign %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		return fmt.Errorf("codesign %s: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func bundleMacAppWithSigner(root, version string, getenv func(string) string, warn io.Writer, codesign func(args ...string) error) error {
 	if version != "" {
 		if err := validateReleaseVersion(version); err != nil {
 			return err
 		}
 	}
-	contents := filepath.Join(root, "build", "JarvisWorkbench.app", "Contents")
+	appDir := filepath.Join(root, "build", "JarvisWorkbench.app")
+	contents := filepath.Join(appDir, "Contents")
 	if err := os.MkdirAll(filepath.Join(contents, "MacOS"), 0755); err != nil {
 		return err
 	}
@@ -337,7 +370,32 @@ func bundleMacApp(root, version string) error {
 		}
 		plist = plistShortVersionPattern.ReplaceAll(plist, []byte("${1}"+shortVersion+"${3}"))
 	}
-	return os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644)
+	if err := os.WriteFile(filepath.Join(contents, "Info.plist"), plist, 0644); err != nil {
+		return err
+	}
+	// A signature from an earlier signed build does not cover the files just
+	// written: left behind, an unsigned rebuild would ship a bundle macOS
+	// reports as damaged rather than unsigned.
+	if err := os.RemoveAll(filepath.Join(contents, "_CodeSignature")); err != nil {
+		return err
+	}
+	identity := strings.TrimSpace(getenv("JARVIS_MACOS_SIGN_IDENTITY"))
+	if identity == "" {
+		if isTruthyEnv(getenv("JARVIS_MACOS_SIGN_REQUIRED")) {
+			return errors.New("JARVIS_MACOS_SIGN_IDENTITY must be set when JARVIS_MACOS_SIGN_REQUIRED is enabled")
+		}
+		if warn != nil {
+			fmt.Fprintln(warn, "warning: JARVIS_MACOS_SIGN_IDENTITY is unset; build/JarvisWorkbench.app is unsigned and macOS Accessibility/Screen Recording TCC grants will not persist across rebuilds")
+		}
+		return nil
+	}
+	if identity == "-" && warn != nil {
+		fmt.Fprintln(warn, "warning: signing build/JarvisWorkbench.app with ad-hoc identity '-'; configure a stable keychain identity in JARVIS_MACOS_SIGN_IDENTITY so macOS TCC grants persist across rebuilds")
+	}
+	if err := codesign("--force", "--deep", "--sign", identity, appDir); err != nil {
+		return err
+	}
+	return codesign("--verify", "--deep", "--strict", appDir)
 }
 
 type packageFile struct {
@@ -417,7 +475,7 @@ func packageBuild(root, version string) (err error) {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, name := range shippedBinaries {
 		if err := add(filepath.Join(root, "build", name+suffix), filepath.Join("build", name+suffix)); err != nil {
 			return err
 		}
@@ -495,6 +553,14 @@ func packageBuild(root, version string) (err error) {
 			if err := add(filepath.Join(root, rel), rel); err != nil {
 				return err
 			}
+		}
+		codeResources := filepath.Join("build", "JarvisWorkbench.app", "Contents", "_CodeSignature", "CodeResources")
+		if _, err := os.Lstat(filepath.Join(root, codeResources)); err == nil {
+			if err := add(filepath.Join(root, codeResources), codeResources); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	w, err := z.Create("artifact-manifest.json")
@@ -613,7 +679,7 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 		suffix = ".exe"
 	}
 	var inputs []string
-	for _, name := range []string{"jarvis", "jarvis-bank", "jarvis-workbench", "manvi-desktop", "dcverify"} {
+	for _, name := range shippedBinaries {
 		inputs = append(inputs, filepath.Join(root, "build", name+suffix))
 	}
 	for _, p := range pins.checkouts("", "", "") {
@@ -674,6 +740,62 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 		if err := os.WriteFile(outPath+".sha256", []byte(sumLine), 0644); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkBuildVerificationFreshness validates that evidence/build-verification.json
+// matches upstream.lock.json (Manvi, DevCouncil, and Gusset revisions plus the
+// lockfile's SHA-256) without requiring full release archive generation.
+func checkBuildVerificationFreshness(root string) error {
+	pins, err := readPinsFrom(root)
+	if err != nil {
+		return fmt.Errorf("read upstream.lock.json: %w", err)
+	}
+	lockSHA, _, err := hashRegularFile(filepath.Join(root, "upstream.lock.json"))
+	if err != nil {
+		return fmt.Errorf("hash upstream.lock.json: %w", err)
+	}
+	manifestPath := filepath.Join(root, "evidence", "build-verification.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read evidence/build-verification.json: %w", err)
+	}
+	var manifest buildVerification
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("parse evidence/build-verification.json: %w", err)
+	}
+	if manifest.SchemaVersion != 1 {
+		return fmt.Errorf("evidence/build-verification.json schema_version=%d, want 1", manifest.SchemaVersion)
+	}
+	for _, check := range []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"manvi", manifest.Upstream.Manvi, pins.Manvi.Revision},
+		{"devcouncil", manifest.Upstream.DevCouncil, pins.DevCouncil.Revision},
+		{"gusset", manifest.Upstream.Gusset, pins.Gusset.Revision},
+	} {
+		if check.got == "" {
+			return fmt.Errorf("evidence/build-verification.json missing upstream.%s revision (want %s)", check.name, check.want)
+		}
+		if check.got != check.want {
+			return fmt.Errorf("evidence/build-verification.json upstream.%s=%s disagrees with upstream.lock.json=%s", check.name, check.got, check.want)
+		}
+	}
+	lockEntryFound := false
+	for _, f := range manifest.Files {
+		if f.Path == "upstream.lock.json" {
+			lockEntryFound = true
+			if f.SHA256 != lockSHA {
+				return fmt.Errorf("evidence/build-verification.json upstream.lock.json sha256=%s disagrees with on-disk sha256=%s", f.SHA256, lockSHA)
+			}
+			break
+		}
+	}
+	if !lockEntryFound {
+		return errors.New("evidence/build-verification.json missing files entry for upstream.lock.json")
 	}
 	return nil
 }

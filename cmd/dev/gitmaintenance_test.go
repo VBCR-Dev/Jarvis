@@ -12,6 +12,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(fakeStepEnv); mode != "" {
+		os.Exit(fakeStep(mode, os.Args[1:]))
+	}
 	if err := disableGitAutoMaintenance(); err != nil {
 		os.Stderr.WriteString("cmd/dev tests: " + err.Error() + "\n")
 		os.Exit(2)

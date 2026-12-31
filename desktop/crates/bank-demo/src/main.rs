@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--version"] || args == ["-V"] {
+    if matches!(
+        args.as_slice(),
+        [only] if matches!(only.as_str(), "--version" | "-V" | "-v" | "version")
+    ) {
         println!(
             r#"{{"ok":true,"id":"jarvis-bank","component":"jarvis-bank","version":{:?},"schema_version":{}}}"#,
             env!("CARGO_PKG_VERSION"),
@@ -16,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args == ["--help"] {
         println!(
-            "jarvis-bank --tenant north|south --state PATH [--fault none|overlay|delay|missing-control|duplicate-control|commit-noop|false-ack|crash-after-commit|permission-denied|session-expired] [--variant none|renamed-controls]"
+            "jarvis-bank --tenant north|south --state PATH [--fault none|overlay|delay|missing-control|duplicate-control|commit-noop|false-ack|crash-after-commit|uncertain-delivery|permission-denied|session-expired] [--variant none|renamed-controls]"
         );
         return Ok(());
     }

@@ -2,7 +2,7 @@
 
 ## Architecture
 
-Three owners keep reusable behavior upstream: Manvi controls discovery, deterministic execution, journal privacy and the native broker; DevCouncil independently evaluates evidence; Jarvis composes the bank, tenant profiles, scenarios and native workbench. On Linux and macOS, the Go host links DevCouncil's dc-glob Gusset policy engine via cgo (with panics caught at the boundary and the panic firewall proven before the build counts); on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. A separate Rust workspace confines platform FFI to macOS/Windows/Linux adapters. Each interactive desktop has one input owner; independent guest desktops may run concurrently.
+Three owners keep reusable behavior upstream: Manvi controls discovery, deterministic execution, journal privacy and the native broker; DevCouncil independently evaluates evidence; Jarvis composes the bank, tenant profiles, scenarios and native workbench. Policy matching runs in pure Go `fnmatch` on every platform. On Linux and macOS, the Go host also links the Gusset Go-Rust FFI runtime layer (with DevCouncil's `dc-glob` self-test) via cgo, catching panics at the boundary and proving the panic firewall before the build counts; on Windows, or with `--engine=false`, it builds with `CGO_ENABLED=0`. A separate Rust workspace confines platform FFI to macOS/Windows/Linux adapters. Each interactive desktop has one input owner; independent guest desktops may run concurrently.
 
 ## Artifact schema
 
@@ -56,10 +56,19 @@ still revalidated before dispatch — while coordinate-addressed input keeps the
 contract. The campaign that followed passed 35/40 with all 40 saved-state checks
 unchanged; its four input refusals are attributed by input category and a fifth run
 stopped on an unsatisfied wait predicate. It does not pass clean stability
-qualification.
+qualification. Since then macOS attach
+readiness waits until two accessibility-tree reads 150 ms apart are equal (`ATTACH_SETTLE`
+in Manvi's `desktop-macos`), `desktop/packaging/macos/Info.plist` declares usage strings,
+`cmd/dev` signs and verifies the app bundle when `JARVIS_MACOS_SIGN_IDENTITY` is set, and
+`cmd/qualify` checks for an idle desktop first on macOS. None of this has been measured by
+a campaign. Re-running the 40-run
+macOS idle-desktop campaign and packaged `JarvisWorkbench.app` TCC doctor check on a
+macOS host with a configured signing identity remains required to mark those live
+gates verified.
 The Linux refresh is blocked before guest startup by a UTM crash. Earlier 40/40
 campaigns remain valid for their recorded binaries. The stable workbench still
-reports Accessibility and Screen Recording denied under its own application identity.
+reports Accessibility and Screen Recording denied under its own application identity
+until rebuilt with `JARVIS_MACOS_SIGN_IDENTITY` and re-verified on macOS.
 
 Wayland unattended input, arbitrary inaccessible-canvas text extraction, distributed orchestration and extra runtime frameworks are excluded. All six optional features have implemented surfaces; qualification status is tracked in [the requirement matrix](docs/requirements-evidence.md). Live Gemini discovery/save-restore and assisted recovery require a locally supplied credential. Successful creation, false acknowledgment, uncertain post-commit delivery, completed takeover and approved visual clicks still require genuine native qualification. macOS has a bounded HID-counter guard, but hardware-versus-injected classification is unqualified; continuous monitoring and Windows/X11 external-input listeners are not implemented. Packaging does not complete those acceptance gates. Fixtures and semantic UI tests do not replace these checks.
 

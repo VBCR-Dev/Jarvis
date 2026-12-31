@@ -33,26 +33,112 @@ func runCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, 
 	return cmd.Run()
 }
 
+// stopGrace is how long a stopped step may take to go away before the plan
+// goes on without it. exec already stops waiting for output 2 s after a stop;
+// this covers a process the system never finishes ending.
+const stopGrace = 15 * time.Second
+
 // execTestStep runs one step of the test plan. Steps never read stdin: more
-// than one runs at once, and none of them asks a question. Each runs in its own
-// process group, so cancelling it stops everything it started.
+// than one runs at once, and none of them asks a question. Each runs as a
+// process tree of its own, so stopping it stops everything it started. A step
+// with a limit is stopped when the limit passes, and one with a beat is a
+// `go test -json` whose events runGoTest turns back into text.
 func execTestStep(ctx context.Context, s testStep, w io.Writer) error {
-	if s.run != nil {
-		return s.run(ctx, w)
+	var overran error
+	if s.limit > 0 {
+		overran = fmt.Errorf("stopped at its %s limit", s.limit)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, s.limit, overran)
+		defer cancel()
 	}
-	cmd := newCommand(ctx, s.env, s.dir, s.name, s.args...)
-	cmd.Stdout, cmd.Stderr = w, w
-	ownProcessGroup(cmd)
-	err := cmd.Run()
-	// exec fails a command that exited 0 when something it started still holds
-	// its output pipe after WaitDelay. The step's own result was a pass, so it
-	// stays one, but the leftover is named and stopped, not orphaned.
-	if errors.Is(err, exec.ErrWaitDelay) {
-		_, _ = io.WriteString(w, "dev: the step exited 0 but left a process holding its output; stopped it\n")
-		err = nil
+	out := &gate{w: w}
+	defer out.close()
+	var err error
+	switch {
+	case s.run != nil:
+		err = s.run(ctx, out)
+	case s.beat > 0:
+		err = runGoTest(ctx, s, out)
+	default:
+		cmd := newCommand(ctx, s.env, s.dir, s.name, s.args...)
+		cmd.Stdout, cmd.Stderr = out, out
+		err = runTree(ctx, cmd, out, nil)
 	}
-	stopProcessGroup(cmd)
+	if err != nil && overran != nil && context.Cause(ctx) == overran {
+		return fmt.Errorf("%w: %w", overran, err)
+	}
 	return err
+}
+
+// runTree runs cmd, whose context is ctx, as a process tree. When ctx is done
+// it calls onStop, if set, while the tree is still there, and then stops all of
+// it. A command that will not go away is left behind after stopGrace with an
+// error, so the plan can still report.
+func runTree(ctx context.Context, cmd *exec.Cmd, w io.Writer, onStop func(*processTree)) error {
+	tree, err := ownTree(cmd)
+	if err != nil {
+		return err
+	}
+	cmd.Cancel = func() error {
+		if onStop != nil {
+			onStop(tree)
+		}
+		return tree.stop()
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := cmd.Start()
+		if err == nil {
+			if err = tree.adopt(); err != nil {
+				_ = cmd.Process.Kill()
+			}
+			err = errors.Join(err, cmd.Wait())
+		}
+		// exec fails a command that exited 0 when something it started still
+		// holds its output pipe after WaitDelay. The step's own result was a
+		// pass, so it stays one, but the leftover is named and stopped, not
+		// orphaned.
+		if errors.Is(err, exec.ErrWaitDelay) {
+			_, _ = io.WriteString(w, "dev: the step exited 0 but left a process holding its output; stopped it\n")
+			err = nil
+		}
+		tree.release()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(stopGrace):
+		return fmt.Errorf("%s was stopped and had not ended %s later; left it behind", filepath.Base(cmd.Path), stopGrace)
+	}
+}
+
+// gate passes writes on, one at a time, until it is closed. A step writes
+// through one because a process left behind may write after its step is over.
+type gate struct {
+	mu     sync.Mutex
+	w      io.Writer
+	closed bool
+}
+
+func (g *gate) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return len(p), nil
+	}
+	return g.w.Write(p)
+}
+
+func (g *gate) close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
 }
 
 // discoverGoFiles returns sorted repo-relative paths of the .go files Git knows
@@ -94,13 +180,7 @@ func checkGofmt(ctx context.Context, dir string, paths []string, w io.Writer) er
 	cmd := newCommand(ctx, nil, dir, "gofmt", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	ownProcessGroup(cmd)
-	err := cmd.Run()
-	if errors.Is(err, exec.ErrWaitDelay) {
-		_, _ = io.WriteString(w, "dev: the step exited 0 but left a process holding its output; stopped it\n")
-		err = nil
-	}
-	stopProcessGroup(cmd)
+	err := runTree(ctx, cmd, w, nil)
 	if stdout.Len() > 0 {
 		_, _ = w.Write(stdout.Bytes())
 	}

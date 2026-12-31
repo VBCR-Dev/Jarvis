@@ -71,6 +71,9 @@ func captureStdout(t *testing.T, fn func() error) ([]byte, error) {
 		t.Fatal(err)
 	}
 	original := os.Stdout
+	// Deferred as well as done below: fn may panic by design, and Windows
+	// cannot remove a temporary directory holding an open file.
+	defer func() { os.Stdout = original; _ = output.Close() }()
 	os.Stdout = output
 	runErr := fn()
 	closeErr := output.Close()
@@ -259,6 +262,36 @@ func TestRunVerifyEnforcesHeldOutLockComparatorFromCLI(t *testing.T) {
 	}
 	if _, err := captureStdout(t, run); err == nil || !strings.Contains(err.Error(), "verifier binary sha256") {
 		t.Fatalf("expected tampered verifier binary to be rejected by held-out lock CLI, got %v", err)
+	}
+
+	// Restore clean verifier binary for unlocked flag tests.
+	if err := os.WriteFile(verifierPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Omitting --verifier-sha256 without --allow-unlocked fails closed with guidance.
+	unlockedArgs := []string{
+		"jarvis", "verify",
+		"--root", dir,
+		"--verifier", verifierPath,
+		"--contract", contractPath,
+		"--contract-sha256", contractSHA,
+		"--capability-sha256", capSHA,
+		"--bundle", bundlePath,
+		"--artifacts-root", artRoot,
+		"--run-id", "run-cli-1",
+		"--session-id", "sess-cli-1",
+		"--epoch", "2",
+	}
+	os.Args = unlockedArgs
+	if _, err := captureStdout(t, run); err == nil || !strings.Contains(err.Error(), "--verifier-sha256") || !strings.Contains(err.Error(), "--allow-unlocked") {
+		t.Fatalf("expected verify without --verifier-sha256 to fail with guidance, got %v", err)
+	}
+
+	// 4. Passing --allow-unlocked explicitly permits plain evidence.Verify.
+	os.Args = append(append([]string(nil), unlockedArgs...), "--allow-unlocked")
+	if out, err := captureStdout(t, run); err != nil {
+		t.Fatalf("expected verify with --allow-unlocked to pass, got err=%v out=%s", err, string(out))
 	}
 }
 

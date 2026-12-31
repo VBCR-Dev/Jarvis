@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Deserialize)]
 pub struct Entry {
@@ -116,7 +117,8 @@ pub struct Node {
     pub editable: bool,
     #[serde(default, deserialize_with = "null_vec")]
     pub actions: Vec<String>,
-    #[serde(default, deserialize_with = "null_vec")]
+    /// The accessibility tree path. A node of another surface kind has none.
+    #[serde(default, alias = "handle", deserialize_with = "tree_path")]
     pub native_path: Vec<u32>,
     #[serde(default)]
     pub identifier: Option<String>,
@@ -142,6 +144,29 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Reads a node's tagged `handle`, or the bare `native_path` list of evidence
+/// recorded before handles.
+fn tree_path<'de, D>(deserializer: D) -> Result<Vec<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Path(Vec<u32>),
+        Handle {
+            kind: String,
+            #[serde(default)]
+            path: Vec<u32>,
+        },
+    }
+    Ok(match Option::<Wire>::deserialize(deserializer)? {
+        Some(Wire::Path(path)) => path,
+        Some(Wire::Handle { kind, path }) if kind == "os_path" => path,
+        Some(Wire::Handle { .. }) | None => Vec::new(),
+    })
+}
+
 fn null_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -158,7 +183,8 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.map(Arc::new))
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+/// The image of an observation. A surface without pixels has a zero-sized one.
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Screenshot {
     pub mime_type: String,
     #[serde(default)]
@@ -167,8 +193,13 @@ pub struct Screenshot {
     pub height: u32,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+/// What an observation shows. A frame in a page or a script context is not a
+/// window: it has a `surface_id` and no process or window number.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(try_from = "SurfaceWire")]
 pub struct Window {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub surface_id: String,
     pub pid: u32,
     pub window_id: u64,
     pub title: String,
@@ -179,6 +210,73 @@ pub struct Window {
     pub scale: Option<f64>,
 }
 
+impl Window {
+    /// Names the surface for a person.
+    pub fn identity(&self) -> String {
+        if self.surface_id.is_empty() {
+            format!("PID {} · window {}", self.pid, self.window_id)
+        } else {
+            self.surface_id.clone()
+        }
+    }
+}
+
+/// The tagged `surface` of an observation, or the untagged `window` of evidence
+/// recorded before surfaces. Zero values are left out of a tagged surface.
+#[derive(Deserialize)]
+struct SurfaceWire {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    window_id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    foreground: bool,
+    #[serde(default)]
+    bounds: Option<Bounds>,
+    #[serde(default)]
+    scale: Option<f64>,
+    #[serde(default)]
+    surface_id: String,
+    #[serde(default)]
+    origin: String,
+    #[serde(default)]
+    frame_id: String,
+    #[serde(default)]
+    runtime: String,
+    #[serde(default)]
+    context_id: String,
+}
+
+impl TryFrom<SurfaceWire> for Window {
+    type Error = String;
+
+    fn try_from(wire: SurfaceWire) -> Result<Self, String> {
+        let surface_id = match wire.kind.as_str() {
+            "" => wire.surface_id,
+            "os_window" => String::new(),
+            "dom_frame" => format!("page {} · frame {}", wire.origin, wire.frame_id),
+            "script_context" => format!("{} · context {}", wire.runtime, wire.context_id),
+            other => return Err(format!("unknown surface kind {other:?}")),
+        };
+        if surface_id.is_empty() && (wire.pid == 0 || wire.window_id == 0) {
+            return Err("an observed window must name its process and window".into());
+        }
+        Ok(Self {
+            surface_id,
+            pid: wire.pid,
+            window_id: wire.window_id,
+            title: wire.title,
+            foreground: wire.foreground,
+            bounds: wire.bounds,
+            scale: wire.scale,
+        })
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Observation {
     pub observation_id: String,
@@ -186,8 +284,11 @@ pub struct Observation {
     pub complete: bool,
     #[serde(default)]
     pub truncated_reason: String,
+    #[serde(alias = "surface")]
     pub window: Window,
+    #[serde(default, deserialize_with = "null_vec")]
     pub nodes: Vec<Node>,
+    #[serde(default)]
     pub screenshot: Screenshot,
 }
 
@@ -265,6 +366,9 @@ pub struct RunSnapshot {
     pub offset: Option<usize>,
     #[serde(default)]
     pub pending_action_id: String,
+    /// What the step that waits for approval will do, one line each.
+    #[serde(default, deserialize_with = "null_vec")]
+    pub pending_detail: Vec<String>,
     pub capability: Option<Capability>,
     pub matching: Option<MatchDiagnostics>,
     #[serde(default)]
@@ -374,16 +478,41 @@ impl RunSnapshot {
             && self.state.epoch > 0
     }
 
+    /// Whether the pending step runs on the host: a command, a script or a
+    /// request. Its gate is bound to the step itself, because no control on the
+    /// screen stands for it.
+    fn pending_host_step(&self) -> bool {
+        self.capability
+            .as_ref()
+            .and_then(|capability| capability.steps.get(self.state.step_index))
+            .is_some_and(|step| {
+                matches!(
+                    step.kind.as_str(),
+                    "run_command"
+                        | "run_applescript"
+                        | "run_browser_script"
+                        | "exec_script"
+                        | "http_request"
+                )
+            })
+    }
+
     pub fn approval(&self, kind: &str) -> Result<Control, String> {
         let o = &self.state.observation;
+        let targeted = if self.pending_host_step() {
+            // Approving is for a person who was shown what would run.
+            o.matches == 0
+                && o.target_id.is_empty()
+                && (kind != "approve" || !self.pending_detail.is_empty())
+        } else {
+            o.actionable && o.matches == 1 && !o.target_id.is_empty()
+        };
         if !self.bound()
             || self.state.phase != "awaiting_approval"
             || self.pending_action_id.is_empty()
             || !o.complete
-            || !o.actionable
-            || o.matches != 1
+            || !targeted
             || o.id.is_empty()
-            || o.target_id.is_empty()
             || !matches!(kind, "approve" | "deny")
         {
             return Err("The current snapshot does not contain a bound approval request.".into());
@@ -527,11 +656,14 @@ pub struct DiagnosticCheck {
     pub remediation: String,
 }
 
+static NEXT_PAYLOAD_REVISION: AtomicU64 = AtomicU64::new(1);
+
 /// Wraps a decoded domain view model alongside the original wire payload so
 /// additive fields are ignored cleanly and unexpected shapes still degrade to
 /// a partial-summary card plus the collapsed raw JSON disclosure.
 #[derive(Clone)]
 pub struct Payload<T> {
+    pub revision: u64,
     pub parsed: Option<T>,
     pub raw: Value,
     pub parse_error: Option<String>,
@@ -539,8 +671,10 @@ pub struct Payload<T> {
 
 impl<T: serde::de::DeserializeOwned> Payload<T> {
     pub fn from_value(value: Value) -> Self {
+        let revision = NEXT_PAYLOAD_REVISION.fetch_add(1, Ordering::Relaxed);
         if !value.is_object() {
             return Self {
+                revision,
                 parsed: None,
                 raw: value,
                 parse_error: Some("expected a JSON object".into()),
@@ -548,11 +682,13 @@ impl<T: serde::de::DeserializeOwned> Payload<T> {
         }
         match serde_json::from_value::<T>(value.clone()) {
             Ok(parsed) => Self {
+                revision,
                 parsed: Some(parsed),
                 raw: value,
                 parse_error: None,
             },
             Err(error) => Self {
+                revision,
                 parsed: None,
                 raw: value,
                 parse_error: Some(error.to_string()),
@@ -877,4 +1013,57 @@ pub fn revision_diff(before: &str, after: &str) -> Vec<String> {
         out.push("Comparison truncated after 4096 lines per revision.".into());
     }
     out
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::Observation;
+    use serde_json::json;
+
+    #[test]
+    fn reads_a_tagged_window_that_leaves_out_zero_values() {
+        let o: Observation = serde_json::from_value(json!({
+            "observation_id":"a","epoch":1,"complete":true,
+            "surface":{"kind":"os_window","pid":7,"window_id":9,"title":"Bank","bounds":{"x":0,"y":0,"width":10,"height":20},"scale":2},
+            "nodes":[{"id":"n","role":"button","name":"Back","enabled":true,"editable":false,"actions":null,"handle":{"kind":"os_path","path":[0,2]}}],
+            "screenshot":{"mime_type":"image/png","base64":"","width":10,"height":20}
+        }))
+        .unwrap();
+        assert_eq!((o.window.pid, o.window.window_id), (7, 9));
+        assert!(!o.window.foreground);
+        assert_eq!(o.window.scale, Some(2.0));
+        assert_eq!(o.nodes[0].native_path, [0, 2]);
+    }
+
+    #[test]
+    fn reads_a_page_without_a_screenshot_and_keeps_its_identity() {
+        let page = |frame: &str| -> Observation {
+            let o: Observation = serde_json::from_value(json!({
+                "observation_id":"a","epoch":1,"complete":true,
+                "surface":{"kind":"dom_frame","origin":"https://bank.example","frame_id":frame},
+                "nodes":[{"id":"n","role":"button","name":"Back","enabled":true,"editable":false,"actions":null,"handle":{"kind":"dom_backend_id","backend_id":4}}]
+            }))
+            .unwrap();
+            // The technical details view writes an observation back out.
+            serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap()
+        };
+        let (a, b) = (page("a"), page("b"));
+        assert_eq!(a.screenshot.width, 0);
+        assert!(a.nodes[0].native_path.is_empty());
+        assert_eq!(a.window.identity(), "page https://bank.example · frame a");
+        assert!(crate::changes::accessibility(&a, &a).is_ok());
+        assert!(crate::changes::accessibility(&a, &b).is_err());
+    }
+
+    #[test]
+    fn refuses_a_surface_it_cannot_identify() {
+        for surface in [
+            json!({"kind":"hologram"}),
+            json!({"kind":"os_window","title":"Bank"}),
+            json!({"title":"Bank"}),
+        ] {
+            let o = json!({"observation_id":"a","epoch":1,"complete":true,"surface":surface,"nodes":[]});
+            assert!(serde_json::from_value::<Observation>(o).is_err());
+        }
+    }
 }

@@ -95,6 +95,28 @@ func TestOwnedBankStopKillsProcessWithoutExitSignal(t *testing.T) {
 	}
 }
 
+// A person can close the bank's window before the run cleans up.
+func TestOwnedBankThatAlreadyExitedStopsCleanly(t *testing.T) {
+	t.Setenv("JARVIS_OWNED_BANK_FIXTURE", "1")
+	t.Setenv("JARVIS_OWNED_BANK_EXIT_FAST", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := startOwnedBank(context.Background(), exe, "bank-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the bank did not exit")
+	}
+	if err := b.stop(); err != nil {
+		t.Fatalf("stopping a bank that had exited: %v", err)
+	}
+}
+
 func TestOwnedBankStopAndAdmissionRace(t *testing.T) {
 	t.Setenv("JARVIS_OWNED_BANK_FIXTURE", "1")
 	exe, err := os.Executable()

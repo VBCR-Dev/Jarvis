@@ -292,3 +292,85 @@ func TestCatalogPromoteInteractiveTTYFallback(t *testing.T) {
 		t.Fatalf("unexpected interactive promotion record: %+v", rec)
 	}
 }
+
+// taskRoot is a product root with the bank profile and one registered,
+// unapproved capability that changes the account.
+func taskRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, rel := range []string{
+		"policies/jarvis-bank.json", "profiles/north.json", "examples/create-subaccount.json",
+		"scenarios/subaccount.inputs.json", "scenarios/subaccount.contract.json",
+	} {
+		raw, err := os.ReadFile(filepath.Join(sourceRoot(t), filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runArgs([]string{"compile", "--root", root, "--capability", "examples/create-subaccount.json", "--register"}, strings.NewReader(""), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// An approval token promotes and starts the run in one command, so only a person
+// at a terminal may present one, and never with a trust store of their choice.
+func TestRunTakesAnApprovalTokenOnlyFromAPersonAtATerminal(t *testing.T) {
+	root := taskRoot(t)
+	args := func(extra ...string) []string {
+		return append([]string{"run", "--root", root, "--task", "x", "--capability-id", "bank.create-subaccount",
+			"--inputs", "scenarios/subaccount.inputs.json", "--unattended", "--approval-token", "keys/token.json"}, extra...)
+	}
+	origTTY := stdinIsTerminal
+	t.Cleanup(func() { stdinIsTerminal = origTTY })
+	for name, tc := range map[string]struct {
+		tty   bool
+		extra []string
+	}{
+		"no terminal": {false, nil},
+		"events":      {true, []string{"--events"}},
+		"yolo":        {true, []string{"--yolo"}},
+	} {
+		stdinIsTerminal = func(io.Reader) bool { return tc.tty }
+		var stdout, stderr bytes.Buffer
+		err := runArgs(args(tc.extra...), strings.NewReader(""), &stdout, &stderr)
+		if exitCode(err) != exitRefused || !strings.Contains(stderr.String(), "terminal_required") {
+			t.Errorf("%s: %v (stderr=%s)", name, err, stderr.String())
+		}
+	}
+	stdinIsTerminal = func(io.Reader) bool { return true }
+	if err := runArgs(args("--approvers", "mine.json"), strings.NewReader(""), io.Discard, io.Discard); exitCode(err) != exitUsage {
+		t.Errorf("run accepted a trust store named by its caller: %v", err)
+	}
+	// At a terminal the token is read, relative to --root like every other path.
+	err := runArgs(args(), strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), filepath.Join(root, "keys", "token.json")) {
+		t.Errorf("the token was not looked up under the root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".local", "promotions")); !os.IsNotExist(err) {
+		t.Errorf("something was promoted: %v", err)
+	}
+}
+
+func TestCatalogPromoteInYoloModeIsRecordedAsTheAgents(t *testing.T) {
+	root := taskRoot(t)
+	t.Setenv("JARVIS_AGENT_MODE", "yolo")
+	origTTY := stdinIsTerminal
+	stdinIsTerminal = func(io.Reader) bool { return true }
+	t.Cleanup(func() { stdinIsTerminal = origTTY })
+	var stdout bytes.Buffer
+	if err := runArgs([]string{"catalog", "promote", "--root", root, "--id", "bank.create-subaccount", "--revision", "1"}, strings.NewReader("y\n"), &stdout, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var rec app.Promotion
+	if err := json.Unmarshal(stdout.Bytes(), &rec); err != nil || rec.PromotedBy != app.OperatorAgent {
+		t.Fatalf("record %+v, %v", rec, err)
+	}
+}

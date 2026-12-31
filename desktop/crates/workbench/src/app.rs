@@ -23,9 +23,10 @@ use crate::present::{
     verdict_label,
 };
 use crate::session::EditorSession;
+use crate::timeline_cache::{AccessibilityDiffCache, LiveTimelineViewModel, OfflineTraceViewModel};
 use crate::timeline_stepper::{
-    FrameSlot, TimelineStepper, default_frame_slot, facet_combo_box, facets_from_event_kinds,
-    fallback_facets_from_records, frame_slot_switcher_ui, resolve_frame_id, state_diff_ui,
+    FrameSlot, TimelineStepper, default_frame_slot, facet_combo_box, frame_slot_switcher_ui,
+    resolve_frame_id, state_diff_ui,
 };
 use crate::transport::{
     Backend, Frame, MAX_PENDING, Message, Request, Response, StderrBuffer, redact_stderr_line,
@@ -407,6 +408,8 @@ pub struct Workbench {
     snapshot_valid: bool,
     records: Vec<Record>,
     timeline_facets: Option<TimelineFacets>,
+    live_timeline: LiveTimelineViewModel,
+    diff_cache: AccessibilityDiffCache,
     total_records: usize,
     matched_records: usize,
     records_offset: usize,
@@ -444,10 +447,13 @@ pub struct Workbench {
     trace_selected_step: Option<usize>,
     trace_filter_kind: String,
     trace_filter_query: String,
+    offline_timeline: OfflineTraceViewModel,
     generated: String,
     package_name: String,
     key: String,
     discovery_task: String,
+    /// Lets a discovery act on the desktop. Off, it only records a plan.
+    discovery_live: bool,
     discovery_member: String,
     discovery_subaccount: String,
     discovery_id: String,
@@ -522,6 +528,8 @@ impl Workbench {
             snapshot_valid: false,
             records: Vec::new(),
             timeline_facets: None,
+            live_timeline: LiveTimelineViewModel::default(),
+            diff_cache: AccessibilityDiffCache::default(),
             total_records: 0,
             matched_records: 0,
             records_offset: 0,
@@ -569,10 +577,12 @@ impl Workbench {
             trace_selected_step: None,
             trace_filter_kind: String::new(),
             trace_filter_query: String::new(),
+            offline_timeline: OfflineTraceViewModel::default(),
             generated: String::new(),
             package_name: "capability".into(),
             key: String::new(),
             discovery_task: String::new(),
+            discovery_live: false,
             discovery_member: "M-1001".into(),
             discovery_subaccount: String::new(),
             discovery_id: String::new(),
@@ -848,6 +858,8 @@ impl Workbench {
         self.snapshot_valid = false;
         self.records.clear();
         self.timeline_facets = None;
+        self.live_timeline.clear();
+        self.diff_cache.clear();
         self.total_records = 0;
         self.selected_record = None;
         self.frame_slot = FrameSlot::Current;
@@ -2139,6 +2151,7 @@ impl Workbench {
                     self.records_offset = offset;
                     self.timeline_paged = true;
                     self.records = std::mem::take(&mut snapshot.records);
+                    self.live_timeline.invalidate();
                     if self
                         .selected_record
                         .is_some_and(|idx| idx >= self.records.len())
@@ -2170,9 +2183,12 @@ impl Workbench {
                             o.screenshot.base64.clear();
                         }
                     }
+                    let prev_len = self.records.len();
                     self.records.append(&mut snapshot.records);
                     self.matched_records = self.total_records;
                     self.records_offset = 0;
+                    self.live_timeline
+                        .append_records(&self.records, prev_len, self.records_offset);
                     if self.total_records > MAX_RECORDS {
                         self.timeline_paged = true;
                     }
@@ -3900,7 +3916,7 @@ impl Workbench {
                     ui.heading("Human control of this session");
                     ui.label("Each press sends one broker action, bound to this session and fresh observation.");
                     let readiness = &run.assistance_readiness;
-                    ui.label("Assisted recovery can only press one unique enabled Back or Dismiss button from a fresh paused capture in the current epoch.");
+                    ui.label("Assisted recovery can only press one unique enabled button that the policy reviews as read-only, such as Back or Dismiss, from a fresh paused capture in the current epoch.");
                     if !readiness.eligible_targets.is_empty() {
                         ui.label(format!(
                             "Eligible recovery targets: {}",
@@ -3954,7 +3970,7 @@ impl Workbench {
                     });
                     let observation = run.observation.as_ref().filter(|o| o.complete && o.epoch == run.state.epoch);
                     if let Some(observation) = observation {
-                        ui.label(format!("{} · PID {} · window {}", observation.window.title, observation.window.pid, observation.window.window_id));
+                        ui.label(format!("{} · {}", observation.window.title, observation.window.identity()));
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.human_kind, "press".into(), "Press control");
                             ui.selectable_value(&mut self.human_kind, "set_value".into(), "Set value");
@@ -4099,10 +4115,11 @@ impl Workbench {
             ));
         }
         let mut query_timeline = false;
+        self.live_timeline.sync(&self.records, self.records_offset);
         let facets = self
             .timeline_facets
-            .clone()
-            .unwrap_or_else(|| fallback_facets_from_records(&self.records));
+            .as_ref()
+            .unwrap_or_else(|| self.live_timeline.fallback_facets());
         ui.group(|ui| {
             ui.horizontal_wrapped(|ui| {
                 editable_text(
@@ -4216,39 +4233,17 @@ impl Workbench {
         if ui.button("Show latest captured frame").clicked() {
             self.show_latest_frame();
         }
-        let row_labels: Vec<String> = self
-            .records
-            .iter()
-            .enumerate()
-            .map(|(index, record)| {
-                let stage = record_stage_label(&record.stage);
-                let kind_and_stage = if stage.is_empty() {
-                    record_kind_label(&record.kind)
-                } else {
-                    format!("{} · {stage}", record_kind_label(&record.kind))
-                };
-                let action_part = if record.action_id.is_empty() {
-                    "—"
-                } else {
-                    record.action_id.as_str()
-                };
-                format!(
-                    "{} · {} · {} · {} · epoch {}",
-                    self.records_offset + index + 1,
-                    kind_and_stage,
-                    action_part,
-                    actor_label(&record.actor),
-                    record.epoch
-                )
-            })
-            .collect();
         let stepper = TimelineStepper {
             id_salt: "timeline",
             max_height: 260.0,
             empty_message: "No timeline records match the active filters.",
             keyboard_enabled: self.anchor_studio.is_none(),
         };
-        let step_resp = stepper.show(ui, &row_labels, &mut self.selected_record);
+        let step_resp = stepper.show(
+            ui,
+            self.live_timeline.row_labels(),
+            &mut self.selected_record,
+        );
         if step_resp.selection_changed
             && let Some(index) = self.selected_record
         {
@@ -4260,17 +4255,18 @@ impl Workbench {
             ui.heading("Selected record / refusal inspector");
             selected_record_summary_ui(ui, record);
             if let Some(after) = &record.observation {
-                if let Some(before) = self.records[..index]
-                    .iter()
-                    .rev()
-                    .find_map(|r| r.observation.as_ref())
+                if let Some(before) = self
+                    .live_timeline
+                    .preceding_observation_index(index)
+                    .and_then(|prev_idx| self.records.get(prev_idx))
+                    .and_then(|r| r.observation.as_ref())
                 {
                     ui.heading("Accessibility changes since the preceding capture");
                     ui.small(format!(
                         "{} → {}",
                         before.observation_id, after.observation_id
                     ));
-                    match crate::changes::accessibility(before, after) {
+                    match self.diff_cache.get_or_compute(before, after) {
                         Ok(changes) => {
                             ui.label(format!(
                                 "{} of {} changes shown",
@@ -4280,7 +4276,7 @@ impl Workbench {
                             if changes.total == 0 {
                                 ui.label("No changes in the compared accessibility fields.");
                             }
-                            for row in changes.rows {
+                            for row in &changes.rows {
                                 ui.label(row);
                             }
                         }
@@ -4397,6 +4393,8 @@ impl Workbench {
         self.snapshot_valid = false;
         self.records.clear();
         self.timeline_facets = None;
+        self.live_timeline.clear();
+        self.diff_cache.clear();
         self.total_records = 0;
         self.matched_records = 0;
         self.records_offset = 0;
@@ -4447,7 +4445,11 @@ impl Workbench {
                 if let Some(capability) = &run.capability
                     && let Some(step) = capability.steps.get(run.state.step_index)
                 {
-                    ui.strong(format!("{} → {}", step.kind, step.target));
+                    if step.target.is_empty() {
+                        ui.strong(&step.kind);
+                    } else {
+                        ui.strong(format!("{} → {}", step.kind, step.target));
+                    }
                     if !step.effect.is_empty() {
                         let (fill, text) = if step.effect == "change" {
                             (
@@ -4476,6 +4478,10 @@ impl Workbench {
                     ui.strong("Pending action approval");
                 }
             });
+            // The effect label is the capability's own claim; this is what would run.
+            for line in &run.pending_detail {
+                ui.monospace(line);
+            }
             ui.small("Review the target and captured state before approving this one action.");
             if let Some(observation) = &run.observation {
                 ui.separator();
@@ -5315,6 +5321,13 @@ impl Workbench {
             64,
             false,
         );
+        ui.checkbox(
+            &mut self.discovery_live,
+            "Let the discovery act on the desktop",
+        );
+        if !self.discovery_live {
+            ui.small("Dry run: the steps are checked and recorded as a plan. No input is sent and nothing is published.");
+        }
         let discovery_gate = gates::start_discovery(StartDiscoveryGateInput {
             gemini_configured,
             task_empty: self.discovery_task.trim().is_empty(),
@@ -5390,7 +5403,12 @@ impl Workbench {
         if self.discovery_member.trim().is_empty() {
             return Err("A member ID is required for bank discovery.".into());
         }
-        let mut params = json!({"tenant":self.tenant,"inputs":{"member_id":{"type":"string","text":self.discovery_member}}});
+        let mode = if self.discovery_live {
+            "drive"
+        } else {
+            "dry_run"
+        };
+        let mut params = json!({"tenant":self.tenant,"mode":mode,"inputs":{"member_id":{"type":"string","text":self.discovery_member}}});
         if !self.discovery_subaccount.is_empty() {
             params["inputs"]["subaccount_name"] =
                 json!({"type":"string","text":self.discovery_subaccount});
@@ -5804,6 +5822,7 @@ impl Workbench {
             &mut self.trace_selected_step,
             &mut self.trace_filter_kind,
             &mut self.trace_filter_query,
+            &mut self.offline_timeline,
         );
     }
 }
@@ -6108,7 +6127,7 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
     let Some(payload) = payload else {
         ui.group(|ui| {
             ui.strong("Permissions & Environment");
-            ui.label("Click Run doctor to verify OS permissions, local binaries, policy engine, and Gemini credential readiness.");
+            ui.label("Click Run doctor to verify OS permissions, local binaries, FFI runtime, and Gemini credential readiness.");
         });
         return;
     };
@@ -6209,35 +6228,34 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
             };
             checklist_row(ui, "Local Binaries", &bin_detail, bin_badge, bin_tone);
 
-            let (policy_badge, policy_tone, policy_detail) = match report.gusset.as_str() {
+            let (ffi_badge, ffi_tone, ffi_detail) = match report.gusset.as_str() {
                 "ok" => (
                     "Ready",
                     BadgeTone::Ready,
-                    "Embedded Rust policy engine (gusset) passed self-test.".into(),
+                    "Go-Rust FFI runtime (gusset) passed self-test.".into(),
+                ),
+                "not_linked" if matches!(report.platform.as_str(), "darwin" | "linux") => (
+                    "Not Linked",
+                    BadgeTone::Error,
+                    "This build does not link the Go-Rust FFI runtime, so typed text is refused. Build with `go run ./cmd/dev build`.".into(),
                 ),
                 "not_linked" => (
                     "Not Linked",
                     BadgeTone::Neutral,
-                    "Standard build without embedded Rust policy engine.".into(),
+                    "Standard cgo-off build without linked Go-Rust FFI runtime.".into(),
                 ),
                 "" => (
                     "Unknown",
                     BadgeTone::Neutral,
-                    "Policy engine status was not reported.".into(),
+                    "FFI runtime status was not reported.".into(),
                 ),
                 other => (
                     "Blocked",
                     BadgeTone::Error,
-                    format!("Policy engine self-test failed ({other})."),
+                    format!("FFI runtime self-test failed ({other})."),
                 ),
             };
-            checklist_row(
-                ui,
-                "Policy Engine",
-                &policy_detail,
-                policy_badge,
-                policy_tone,
-            );
+            checklist_row(ui, "FFI Runtime (gusset)", &ffi_detail, ffi_badge, ffi_tone);
 
             let (gemini_badge, gemini_tone, gemini_detail) = if report.gemini_configured {
                 (
@@ -6501,8 +6519,10 @@ fn trace_summary_ui(
     selected_step: &mut Option<usize>,
     filter_kind: &mut String,
     filter_query: &mut String,
+    offline_timeline: &mut OfflineTraceViewModel,
 ) {
     if journal.is_none() && replay.is_none() {
+        offline_timeline.clear();
         ui.label("Load an offline trace or replay it against a compiled capability to compare reconstructed state.");
         return;
     }
@@ -6518,21 +6538,11 @@ fn trace_summary_ui(
         .map(|j| j.events.as_slice())
         .filter(|events| !events.is_empty());
 
-    if replay_steps.is_some() || journal_events.is_some() {
+    offline_timeline.sync_payload(journal, replay);
+
+    if offline_timeline.has_events() {
         ui.group(|ui| {
             ui.strong("Offline trace timeline");
-            let event_values: Vec<&Value> = if let Some(steps) = replay_steps {
-                steps.iter().map(|s| &s.event).collect()
-            } else if let Some(events) = journal_events {
-                events.iter().collect()
-            } else {
-                Vec::new()
-            };
-            let facets = facets_from_event_kinds(
-                event_values
-                    .iter()
-                    .filter_map(|ev| ev.get("kind").and_then(Value::as_str)),
-            );
             ui.horizontal_wrapped(|ui| {
                 editable_text(
                     ui,
@@ -6547,7 +6557,7 @@ fn trace_summary_ui(
                     "offline-trace-kind",
                     "Kind",
                     filter_kind,
-                    &facets.kinds,
+                    &offline_timeline.facets().kinds,
                 ) {
                     *selected_step = None;
                 }
@@ -6560,54 +6570,7 @@ fn trace_summary_ui(
                 }
             });
 
-            let query_lower = filter_query.trim().to_lowercase();
-            let mut visible_indices: Vec<usize> = Vec::new();
-            let mut row_labels: Vec<String> = Vec::new();
-            for (idx, ev) in event_values.iter().enumerate() {
-                let kind_raw = ev.get("kind").and_then(Value::as_str).unwrap_or("");
-                let kind_label = if kind_raw.is_empty() {
-                    "Event".to_owned()
-                } else {
-                    humanize_token(kind_raw)
-                };
-                if !filter_kind.is_empty() && kind_raw != filter_kind.as_str() {
-                    continue;
-                }
-                let seq = ev.get("sequence").and_then(Value::as_u64).unwrap_or(0);
-                let epoch = ev.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-                let action_id = ev.get("action_id").and_then(Value::as_str).unwrap_or("");
-                let reason = ev.get("reason").and_then(Value::as_str).unwrap_or("");
-                if !query_lower.is_empty() {
-                    let matches_query = kind_raw.to_lowercase().contains(&query_lower)
-                        || kind_label.to_lowercase().contains(&query_lower)
-                        || action_id.to_lowercase().contains(&query_lower)
-                        || reason.to_lowercase().contains(&query_lower);
-                    if !matches_query {
-                        continue;
-                    }
-                }
-                let phase_suffix = replay_data
-                    .and_then(|r| Some((r.step_before(idx)?, r.steps.get(idx)?)))
-                    .map(|(before, step)| {
-                        format!(
-                            " · {} → {}",
-                            phase_label(&before.phase),
-                            phase_label(&step.after.phase)
-                        )
-                    })
-                    .unwrap_or_default();
-                let action_part = if action_id.is_empty() { "—" } else { action_id };
-                row_labels.push(format!(
-                    "{} · {} · seq {} · {} · epoch {}{}",
-                    idx + 1,
-                    kind_label,
-                    seq,
-                    action_part,
-                    epoch,
-                    phase_suffix
-                ));
-                visible_indices.push(idx);
-            }
+            offline_timeline.sync_filters(filter_kind, filter_query);
 
             let stepper = TimelineStepper {
                 id_salt: "offline-trace-timeline",
@@ -6615,10 +6578,10 @@ fn trace_summary_ui(
                 empty_message: "No offline trace events match the active filters.",
                 keyboard_enabled: true,
             };
-            stepper.show(ui, &row_labels, selected_step);
+            stepper.show(ui, offline_timeline.row_labels(), selected_step);
 
             if let Some(visible_pos) = *selected_step
-                && let Some(&orig_idx) = visible_indices.get(visible_pos)
+                && let Some(orig_idx) = offline_timeline.original_index(visible_pos)
             {
                 ui.separator();
                 if let Some(step) = replay_steps.and_then(|steps| steps.get(orig_idx)) {
@@ -6638,7 +6601,7 @@ fn trace_summary_ui(
                         .unwrap_or_default();
                     state_diff_ui(ui, "offline-trace-step-diff", &before, &step.after);
                     technical_details_json(ui, "offline-trace-step-event-json", &step.event);
-                } else if let Some(ev) = event_values.get(orig_idx) {
+                } else if let Some(ev) = journal_events.and_then(|events| events.get(orig_idx)) {
                     let ev_kind = ev.get("kind").and_then(Value::as_str).unwrap_or("event");
                     ui.strong(format!("Event {} · {}", orig_idx + 1, humanize_token(ev_kind)));
                     ui.small("Replay this trace against a compiled capability to inspect per-step reconstructed state diffs.");
@@ -7697,6 +7660,41 @@ mod tests {
     }
 
     #[test]
+    fn a_host_step_can_be_approved_or_denied_without_a_target() {
+        // The gates a Go run raises: a script decision, and the preflight of a
+        // request, which is not even marked actionable.
+        for (kind, id, actionable) in [
+            ("run_command", "script-decision:0123456789abcdef", true),
+            ("exec_script", "run-1:s1:dispatch:1:preflight", false),
+            ("http_request", "run-1:s1:dispatch:1:preflight", false),
+        ] {
+            let gate = json!({
+                "run_id":"run-1","finished":false,"pending_action_id":"run-1:s1:dispatch:1","records":[],
+                "pending_detail":["command: [\"git\" \"push\"]"],
+                "state":{"run_id":"run-1","session_id":"run-1:headless","epoch":1,"sequence":2,"phase":"awaiting_approval","step_index":0,
+                    "observation":{"id":id,"target_id":"","matches":0,"complete":true,"actionable":actionable}},
+                "capability":{"schema_version":2,"id":"x","revision":"1","description":"","parameters":null,"targets":{},
+                    "steps":[{"id":"s1","kind":kind,"effect":"read"}]}
+            });
+            let run: RunSnapshot = serde_json::from_value(gate.clone()).unwrap();
+            for answer in ["approve", "deny"] {
+                let control = run.approval(answer).unwrap();
+                assert_eq!(control.observation_id, id);
+                assert_eq!(control.action_id, "run-1:s1:dispatch:1");
+            }
+            let mut unseen: RunSnapshot = serde_json::from_value(gate.clone()).unwrap();
+            unseen.pending_detail.clear();
+            assert!(unseen.approval("approve").is_err());
+            assert!(unseen.approval("deny").is_ok());
+            // A step on the screen still needs its one control.
+            let mut pressed: RunSnapshot = serde_json::from_value(gate).unwrap();
+            pressed.capability.as_mut().unwrap().steps[0].kind = "press".into();
+            assert!(pressed.approval("approve").is_err());
+            assert!(pressed.approval("deny").is_err());
+        }
+    }
+
+    #[test]
     fn missing_or_ambiguous_approval_evidence_never_enables_approval() {
         for case in 0..5 {
             let mut run = snapshot();
@@ -8313,10 +8311,10 @@ mod tests {
                 },
                 {
                     "id": "gusset",
-                    "label": "Policy engine (gusset)",
+                    "label": "FFI runtime (gusset)",
                     "scope": "core",
                     "status": "warn",
-                    "detail": "In-process policy engine is not linked in this cgo-off build.",
+                    "detail": "Go-Rust FFI runtime is not linked in this cgo-off build.",
                     "remediation": "This is expected for standard cgo-off builds."
                 },
                 {
@@ -8568,6 +8566,10 @@ mod tests {
             json!({"job_id":"job-cancel-1","status":"pending"}),
         )
         .unwrap();
+        // The periodic poll is due after 600 ms, which a loaded machine can
+        // spend before the click; it would then be the first request read.
+        app.jobs.get_mut("job-cancel-1").unwrap().next_poll =
+            Instant::now() + Duration::from_secs(600);
         let mut harness = harness(app);
         harness
             .get_by_role_and_label(Role::Button, "Cancel")
@@ -8773,6 +8775,15 @@ mod tests {
                 .query_by_label("Technical details (JSON) · 128 KiB preview limit")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn discovery_acts_only_when_asked_to() {
+        let (mut app, _input, _output) = app();
+        app.discovery_member = "M-1001".into();
+        assert_eq!(app.discovery_inputs().unwrap()["mode"], "dry_run");
+        app.discovery_live = true;
+        assert_eq!(app.discovery_inputs().unwrap()["mode"], "drive");
     }
 
     #[test]
@@ -9433,7 +9444,7 @@ mod tests {
         assert!(harness.query_by_label("Screen Recording").is_some());
         assert!(harness.query_by_label("Accessibility").is_some());
         assert!(harness.query_by_label("Local Binaries").is_some());
-        assert!(harness.query_by_label("Policy Engine").is_some());
+        assert!(harness.query_by_label("FFI Runtime (gusset)").is_some());
         assert!(harness.query_by_label("Gemini Credential").is_some());
         assert!(harness.query_by_label("Qualification").is_some());
         assert!(harness.query_by_label("macOS arm64").is_some());
@@ -12478,5 +12489,370 @@ mod tests {
         assert_eq!(harness.state().frame_cache.tree_build_count(), 2);
         harness.state_mut().select_run_in_place("run-other".into());
         assert!(harness.state().frame_cache.is_empty());
+    }
+
+    #[test]
+    #[ignore = "headless timing benchmark; run with --ignored --nocapture"]
+    fn bench_timeline_headless() {
+        use std::time::Instant;
+
+        fn median_us(mut samples: Vec<u128>) -> u128 {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        fn make_observation(id: &str, node_count: usize, value_suffix: &str) -> Observation {
+            let mut nodes = Vec::with_capacity(node_count);
+            for i in 0..node_count {
+                nodes.push(crate::model::Node {
+                    id: format!("n-{i}"),
+                    role: if i == 0 {
+                        "window".into()
+                    } else {
+                        "text_field".into()
+                    },
+                    name: format!("Field {i}"),
+                    value: Some(if i % 25 == 0 {
+                        format!("val-{i}-{value_suffix}")
+                    } else {
+                        format!("val-{i}")
+                    }),
+                    enabled: true,
+                    editable: i % 2 == 0,
+                    actions: vec!["press".into()],
+                    native_path: vec![0, i as u32],
+                    identifier: Some(format!("id-{i}")),
+                    parent: if i == 0 { None } else { Some("n-0".into()) },
+                    bounds: Some(crate::model::Bounds {
+                        x: 0.0,
+                        y: (i as f64) * 10.0,
+                        width: 100.0,
+                        height: 20.0,
+                    }),
+                });
+            }
+            Observation {
+                observation_id: id.into(),
+                epoch: 1,
+                complete: true,
+                truncated_reason: String::new(),
+                window: crate::model::Window {
+                    surface_id: String::new(),
+                    pid: 42,
+                    window_id: 7,
+                    title: "Bench App".into(),
+                    foreground: true,
+                    bounds: None,
+                    scale: Some(1.0),
+                },
+                nodes,
+                screenshot: crate::model::Screenshot {
+                    mime_type: "image/png".into(),
+                    base64: String::new(),
+                    width: 800,
+                    height: 600,
+                },
+            }
+        }
+
+        const FRAMES: usize = 200;
+
+        // 1. 4,096 live records repaints
+        {
+            let (mut app, _input, _output) = app();
+            app.tab = Tab::Run;
+            app.run_id = "run-bench-live".into();
+            app.run = Some(snapshot());
+            let mut records = Vec::with_capacity(4096);
+            for i in 0..4096 {
+                let mut r = record_with_observation(&format!("act-{i}"), None);
+                r.epoch = (i / 100) as u64 + 1;
+                r.stage = match i % 3 {
+                    0 => "before".into(),
+                    1 => "action".into(),
+                    _ => "after".into(),
+                };
+                records.push(r);
+            }
+            app.records = records;
+            app.total_records = 4096;
+            app.matched_records = 4096;
+
+            let mut harness = harness(app);
+            // Warm up 2 frames
+            harness.run_steps(2);
+            let mut times = Vec::with_capacity(FRAMES);
+            for _ in 0..FRAMES {
+                let t0 = Instant::now();
+                harness.step();
+                times.push(t0.elapsed().as_micros());
+            }
+            eprintln!(
+                "[BENCH] live_4096_records: median={} us (min={} us, max={} us), cache_bytes={}, sync_hits={}, full_rebuilds={}",
+                median_us(times.clone()),
+                times.iter().min().copied().unwrap_or(0),
+                times.iter().max().copied().unwrap_or(0),
+                harness.state().live_timeline.estimated_bytes(),
+                harness.state().live_timeline.sync_hits,
+                harness.state().live_timeline.full_rebuilds,
+            );
+        }
+
+        // 2. 4,096 offline trace events repaints
+        {
+            let (mut app, _input, _output) = app();
+            app.tab = Tab::Evidence;
+            let mut events = Vec::with_capacity(4096);
+            for i in 0..4096 {
+                events.push(json!({
+                    "sequence": i + 1,
+                    "epoch": (i / 100) + 1,
+                    "kind": match i % 4 {
+                        0 => "observe",
+                        1 => "action_dispatch",
+                        2 => "verify",
+                        _ => "pause",
+                    },
+                    "action_id": format!("act-{i}"),
+                    "reason": if i % 20 == 0 { "timeout_retry" } else { "" },
+                }));
+            }
+            app.trace_journal.set_loaded(Payload::from_value(json!({
+                "initial": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+                "state": {"run_id": "r", "session_id": "s", "epoch": 41, "sequence": 4096, "phase": "completed", "step_index": 4096},
+                "events": events,
+            })));
+
+            let mut harness = harness(app);
+            harness.run_steps(2);
+            let mut times = Vec::with_capacity(FRAMES);
+            for _ in 0..FRAMES {
+                let t0 = Instant::now();
+                harness.step();
+                times.push(t0.elapsed().as_micros());
+            }
+            eprintln!(
+                "[BENCH] offline_4096_events: median={} us (min={} us, max={} us), cache_bytes={}, payload_hits={}, filter_hits={}",
+                median_us(times.clone()),
+                times.iter().min().copied().unwrap_or(0),
+                times.iter().max().copied().unwrap_or(0),
+                harness.state().offline_timeline.estimated_bytes(),
+                harness.state().offline_timeline.payload_hits,
+                harness.state().offline_timeline.filter_hits,
+            );
+        }
+
+        // 3. Repeated stepping across 2,000-node observations
+        {
+            let (mut app, _input, _output) = app();
+            app.tab = Tab::Run;
+            app.run_id = "run-bench-diff".into();
+            app.run = Some(snapshot());
+            let mut r0 = record_with_observation("obs-0", None);
+            r0.observation = Some(make_observation("obs-0", 2000, "v0"));
+            let mut r1 = record_with_observation("obs-1", None);
+            r1.observation = Some(make_observation("obs-1", 2000, "v1"));
+            let mut r2 = record_with_observation("obs-2", None);
+            r2.observation = Some(make_observation("obs-2", 2000, "v2"));
+            app.records = vec![r0, r1, r2];
+            app.total_records = 3;
+            app.matched_records = 3;
+            app.selected_record = Some(1);
+
+            let mut harness = harness(app);
+            // Prime both pairs (0->1 and 1->2)
+            harness.state_mut().selected_record = Some(1);
+            harness.step();
+            harness.state_mut().selected_record = Some(2);
+            harness.step();
+
+            let mut times = Vec::with_capacity(FRAMES);
+            for i in 0..FRAMES {
+                harness.state_mut().selected_record = Some(if i % 2 == 0 { 1 } else { 2 });
+                let t0 = Instant::now();
+                harness.step();
+                times.push(t0.elapsed().as_micros());
+            }
+            eprintln!(
+                "[BENCH] diff_2000_nodes_stepping: median={} us (min={} us, max={} us), cache_bytes={}, hits={}, misses={}",
+                median_us(times.clone()),
+                times.iter().min().copied().unwrap_or(0),
+                times.iter().max().copied().unwrap_or(0),
+                harness.state().diff_cache.estimated_bytes(),
+                harness.state().diff_cache.hits,
+                harness.state().diff_cache.misses,
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_run_ui_and_trace_summary_repaints_hit_view_model_caches() {
+        // Live run timeline: repeated repaints with unchanged records hit cache.
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-cache-test".into();
+        app.run = Some(snapshot());
+        app.records = vec![
+            record_with_observation("act-1", None),
+            record_with_observation("act-2", None),
+        ];
+        app.total_records = 2;
+        app.matched_records = 2;
+
+        let mut harness = harness(app);
+        harness.step();
+        let rebuilds_after_first = harness.state().live_timeline.full_rebuilds;
+        let facet_rebuilds_after_first = harness.state().live_timeline.facet_rebuilds;
+        let rows_formatted_after_first = harness.state().live_timeline.rows_formatted;
+        assert_eq!(rebuilds_after_first, 1);
+        assert_eq!(facet_rebuilds_after_first, 1);
+        assert_eq!(rows_formatted_after_first, 2);
+
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(
+            harness.state().live_timeline.full_rebuilds,
+            rebuilds_after_first
+        );
+        assert_eq!(
+            harness.state().live_timeline.facet_rebuilds,
+            facet_rebuilds_after_first
+        );
+        assert_eq!(
+            harness.state().live_timeline.rows_formatted,
+            rows_formatted_after_first
+        );
+        assert!(harness.state().live_timeline.sync_hits >= 5);
+
+        // Direct mutation to app.records must automatically trigger a rebuild.
+        harness.state_mut().records[0].action_id = "act-direct-mutation".into();
+        harness.step();
+        assert_eq!(
+            harness.state().live_timeline.full_rebuilds,
+            rebuilds_after_first + 1
+        );
+        assert!(harness.state().live_timeline.row_labels()[0].contains("act-direct-mutation"));
+
+        // Offline trace timeline: repeated repaints with unchanged payload & filters hit cache.
+        harness.state_mut().tab = Tab::Evidence;
+        harness
+            .state_mut()
+            .trace_journal
+            .set_loaded(Payload::from_value(json!({
+                "initial": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+                "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 2, "phase": "completed", "step_index": 2},
+                "events": [
+                    {"sequence": 1, "epoch": 1, "kind": "observe", "action_id": "act-a", "reason": ""},
+                    {"sequence": 2, "epoch": 1, "kind": "verify", "action_id": "act-b", "reason": ""}
+                ]
+            })));
+        harness.step();
+        assert_eq!(harness.state().offline_timeline.payload_rebuilds, 1);
+        assert_eq!(harness.state().offline_timeline.facet_rebuilds, 1);
+        assert_eq!(harness.state().offline_timeline.filter_rebuilds, 1);
+
+        for _ in 0..5 {
+            harness.step();
+        }
+        assert_eq!(harness.state().offline_timeline.payload_rebuilds, 1);
+        assert_eq!(harness.state().offline_timeline.facet_rebuilds, 1);
+        assert_eq!(harness.state().offline_timeline.filter_rebuilds, 1);
+        assert!(harness.state().offline_timeline.payload_hits >= 5);
+        assert!(harness.state().offline_timeline.filter_hits >= 5);
+
+        // Direct mutation to app.trace_replay must trigger a cache rebuild with matching labels.
+        harness
+            .state_mut()
+            .trace_replay
+            .set_loaded(Payload::from_value(json!({
+                "initial": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 0, "phase": "admitted", "step_index": 0},
+                "state": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 1, "phase": "completed", "step_index": 1},
+                "steps": [
+                    {
+                        "event": {"sequence": 1, "epoch": 1, "kind": "observe", "action_id": "act-replay", "reason": ""},
+                        "after": {"run_id": "r", "session_id": "s", "epoch": 1, "sequence": 1, "phase": "completed", "step_index": 1}
+                    }
+                ]
+            })));
+        harness.step();
+        assert_eq!(harness.state().offline_timeline.payload_rebuilds, 2);
+        assert!(harness.state().offline_timeline.row_labels()[0].contains("act-replay"));
+    }
+
+    #[test]
+    fn stepping_across_observations_reuses_accessibility_diff_cache() {
+        let make_obs = |id: &str, value: &str| Observation {
+            observation_id: id.into(),
+            epoch: 1,
+            complete: true,
+            truncated_reason: String::new(),
+            window: crate::model::Window {
+                surface_id: String::new(),
+                pid: 1,
+                window_id: 2,
+                title: "Bank".into(),
+                foreground: true,
+                bounds: None,
+                scale: Some(1.0),
+            },
+            nodes: vec![crate::model::Node {
+                id: "n-1".into(),
+                role: "text_field".into(),
+                name: "Status".into(),
+                value: Some(value.into()),
+                enabled: true,
+                editable: false,
+                actions: vec![],
+                native_path: vec![0, 1],
+                identifier: None,
+                parent: None,
+                bounds: None,
+            }],
+            screenshot: crate::model::Screenshot {
+                mime_type: "image/png".into(),
+                base64: String::new(),
+                width: 100,
+                height: 100,
+            },
+        };
+
+        let (mut app, _input, _output) = app();
+        app.tab = Tab::Run;
+        app.run_id = "run-diff-cache".into();
+        app.run = Some(snapshot());
+        let mut r0 = record_with_observation("obs-0", None);
+        r0.observation = Some(make_obs("obs-0", "v0"));
+        let mut r1 = record_with_observation("obs-1", None);
+        r1.observation = Some(make_obs("obs-1", "v1"));
+        let mut r2 = record_with_observation("obs-2", None);
+        r2.observation = Some(make_obs("obs-2", "v2"));
+        app.records = vec![r0, r1, r2];
+        app.total_records = 3;
+        app.matched_records = 3;
+        app.selected_record = Some(1);
+
+        let mut harness = harness(app);
+        // Visit pair (obs-0 -> obs-1)
+        harness.step();
+        assert_eq!(harness.state().diff_cache.misses, 1);
+
+        // Step to (obs-1 -> obs-2)
+        harness.state_mut().selected_record = Some(2);
+        harness.step();
+        assert_eq!(harness.state().diff_cache.misses, 2);
+
+        // Step back to (obs-0 -> obs-1) and back to (obs-1 -> obs-2): must hit cache!
+        harness.state_mut().selected_record = Some(1);
+        harness.step();
+        harness.state_mut().selected_record = Some(2);
+        harness.step();
+        assert_eq!(harness.state().diff_cache.misses, 2);
+        assert!(harness.state().diff_cache.hits >= 2);
+
+        // Switching runs clears both live timeline and diff cache.
+        harness.state_mut().select_run_in_place("run-other".into());
+        assert_eq!(harness.state().diff_cache.len(), 0);
+        assert!(harness.state().live_timeline.row_labels().is_empty());
     }
 }

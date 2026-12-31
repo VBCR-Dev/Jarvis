@@ -17,9 +17,25 @@ import (
 
 func call(t *testing.T, stdin string, command string, args ...string) ([]byte, int) {
 	t.Helper()
+	return callFrom(t, strings.NewReader(stdin), command, args...)
+}
+
+func callFrom(t *testing.T, stdin io.Reader, command string, args ...string) ([]byte, int) {
+	t.Helper()
 	var stdout bytes.Buffer
-	err := agentCommand(context.Background(), command, args, strings.NewReader(stdin), &stdout)
+	err := agentCommand(context.Background(), command, args, stdin, &stdout)
 	return stdout.Bytes(), exitCode(err)
+}
+
+// lateReader is a stdin whose writer takes delay to answer.
+type lateReader struct {
+	io.Reader
+	delay time.Duration
+}
+
+func (r lateReader) Read(p []byte) (int, error) {
+	time.Sleep(r.delay)
+	return r.Reader.Read(p)
 }
 
 func envelopeOf(t *testing.T, raw []byte) serve.Response {
@@ -191,15 +207,18 @@ func TestCallUsageAndTimeoutExits(t *testing.T) {
 		code int
 		err  string
 	}{
-		"no op":         {[]string{"--root", root}, exitUsage, serve.ErrBadRequest},
-		"two ops":       {[]string{"--root", root, "a", "b"}, exitUsage, serve.ErrBadRequest},
-		"array params":  {[]string{"--root", root, "jarvis.catalog.list", "--params", "[1]"}, exitUsage, serve.ErrBadRequest},
-		"missing file":  {[]string{"--root", root, "jarvis.catalog.list", "--params", "@" + filepath.Join(root, "nope")}, exitUsage, serve.ErrBadRequest},
-		"zero timeout":  {[]string{"--root", root, "--timeout", "0s", "jarvis.catalog.list"}, exitUsage, serve.ErrBadRequest},
-		"expired timer": {[]string{"--root", root, "--timeout", "1ns", "jarvis.catalog.list"}, exitTimeout, errTimeout},
+		"no op":        {[]string{"--root", root}, exitUsage, serve.ErrBadRequest},
+		"two ops":      {[]string{"--root", root, "a", "b"}, exitUsage, serve.ErrBadRequest},
+		"array params": {[]string{"--root", root, "jarvis.catalog.list", "--params", "[1]"}, exitUsage, serve.ErrBadRequest},
+		"missing file": {[]string{"--root", root, "jarvis.catalog.list", "--params", "@" + filepath.Join(root, "nope")}, exitUsage, serve.ErrBadRequest},
+		"zero timeout": {[]string{"--root", root, "--timeout", "0s", "jarvis.catalog.list"}, exitUsage, serve.ErrBadRequest},
+		// The call is held past its timeout by its own params. A tiny timeout
+		// alone does not expire: the Windows clock moves in steps of up to 16 ms
+		// and the whole call can finish inside one.
+		"expired timer": {[]string{"--root", root, "--timeout", "1ms", "jarvis.catalog.list", "--params", "-"}, exitTimeout, errTimeout},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, code := call(t, "", "call", tc.args...)
+			got, code := callFrom(t, lateReader{strings.NewReader("{}"), 100 * time.Millisecond}, "call", tc.args...)
 			if r := envelopeOf(t, got); code != tc.code || r.Error == nil || r.Error.Code != tc.err {
 				t.Fatalf("exit %d: %s", code, got)
 			}
