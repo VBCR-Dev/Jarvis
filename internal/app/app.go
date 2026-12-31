@@ -61,7 +61,12 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
-	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
+	// AssistProvider, AssistModel and AssistBaseURL replace the profile's
+	// decider for this run. Assisted is required with them.
+	AssistProvider string `json:"assist_provider,omitempty"`
+	AssistModel    string `json:"assist_model,omitempty"`
+	AssistBaseURL  string `json:"assist_base_url,omitempty"`
+	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -240,6 +245,7 @@ type runEntry struct {
 	expected          evidence.Request
 	done              chan struct{}
 	assisted          bool
+	assistOptions     AssistOptions
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
@@ -418,6 +424,7 @@ type runAdmission struct {
 	timeout           time.Duration
 	program           *workflow.Program
 	assisted          bool
+	assistOptions     AssistOptions
 	programGeneration uint64
 	inputs            map[string]workflow.Value
 }
@@ -448,13 +455,14 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		view.Capability = spec.program.Capability()
 	}
 	entry := &runEntry{
-		startedAt: time.Now().UTC(),
-		timeout:   spec.timeout,
-		program:   spec.program,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		assisted:  spec.assisted,
-		view:      view,
+		startedAt:     time.Now().UTC(),
+		timeout:       spec.timeout,
+		program:       spec.program,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		assisted:      spec.assisted,
+		assistOptions: spec.assistOptions,
+		view:          view,
 	}
 	inputs := make(map[string]workflow.Value, len(spec.inputs))
 	for k, v := range spec.inputs {
@@ -577,11 +585,21 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	assistOptions := AssistOptions{Provider: req.AssistProvider, Model: req.AssistModel, BaseURL: req.AssistBaseURL}
+	if assistOptions != (AssistOptions{}) {
+		if !req.Assisted {
+			return "", errors.New("assist_provider, assist_model and assist_base_url require assisted")
+		}
+		if _, err := a.deciderFor(assistOptions); err != nil {
+			return "", err
+		}
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
 		program:           p,
 		assisted:          req.Assisted,
+		assistOptions:     assistOptions,
 		programGeneration: 1,
 		inputs:            req.Inputs,
 	})
@@ -843,7 +861,7 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if err != nil {
 		return RunView{}, err
 	}
-	deciderOK, missingReason := a.deciderConfigured()
+	deciderOK, missingReason := a.deciderReady(e.assistOptions)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cursor < 0 || cursor > len(e.view.Records) {

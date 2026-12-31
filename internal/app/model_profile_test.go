@@ -282,12 +282,12 @@ func TestIndependentPlannerAndDeciderResolution(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = a.Close() })
 
-	// Decider is local (no key required), so deciderConfigured must be true
+	// Decider is local (no key required), so the decider must be ready
 	// even though planner's Anthropic key is not configured.
-	if ok, reason := a.deciderConfigured(); !ok {
-		t.Fatalf("deciderConfigured() = false (%s) for local decider, want true", reason)
+	if ok, reason := a.deciderReady(AssistOptions{}); !ok {
+		t.Fatalf("deciderReady() = false (%s) for local decider, want true", reason)
 	}
-	router, err := a.buildAssistRouter(context.Background(), nil)
+	router, err := a.buildAssistRouter(context.Background(), a.ModelProfile().Decider, nil)
 	if err != nil {
 		t.Fatalf("buildAssistRouter: %v", err)
 	}

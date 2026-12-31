@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
@@ -109,12 +110,62 @@ func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *
 	return r
 }
 
-// deciderConfigured reports whether at least one backend in the active decider
-// chain can be asked: it has the key bound to its host, or needs none, and its
+// AssistOptions replaces the profile's decider for one run or one recovery.
+type AssistOptions struct {
+	Provider string
+	Model    string
+	BaseURL  string
+}
+
+// deciderFor is the decider one recovery uses: the profile's, or the single LLM
+// the options name. An explicit choice has no fallback and no shadow, so the
+// observation goes to the named model and to nobody else.
+func (a *App) deciderFor(opts AssistOptions) (DeciderConfig, error) {
+	cfg := a.ModelProfile().Decider
+	if opts == (AssistOptions{}) {
+		return cfg, nil
+	}
+	base := DeciderBackendConfig{}
+	for _, b := range cfg.EffectiveBackends() {
+		if b.Kind == DeciderKindLLM {
+			base = b
+			break
+		}
+	}
+	target, err := overrideTarget(base.target(), opts.Provider, opts.Model, opts.BaseURL)
+	if err != nil {
+		return DeciderConfig{}, err
+	}
+	if target, err = target.Normalize(); err != nil {
+		return DeciderConfig{}, fmt.Errorf("assisted recovery: %w", err)
+	}
+	chosen := base.withTarget(target)
+	chosen.Kind = DeciderKindLLM
+	if target.Provider != base.Provider || strings.TrimSpace(opts.BaseURL) != "" {
+		chosen.Name = target.Provider
+		if u, err := llmrouter.ParseEndpoint(opts.BaseURL); err == nil {
+			chosen.Name += "@" + u.Host
+		}
+	}
+	if llmrouter.PriceOf(target).ZeroCost {
+		chosen.DailyCapUSD = 0 // the profile's cap was for the model this replaces
+	}
+	if chosen, err = chosen.normalizeAndValidate("assist"); err != nil {
+		return DeciderConfig{}, err
+	}
+	return DeciderConfig{DeciderBackendConfig: chosen, TimeoutMS: cfg.TimeoutMS}, nil
+}
+
+// deciderReady reports whether at least one backend of the decider these options
+// select can be asked: it has the key bound to its host, or needs none, and its
 // provider has not rejected that key.
-func (a *App) deciderConfigured() (bool, string) {
+func (a *App) deciderReady(opts AssistOptions) (bool, string) {
+	cfg, err := a.deciderFor(opts)
+	if err != nil {
+		return false, err.Error()
+	}
 	missing := ""
-	for _, b := range a.ModelProfile().Decider.EffectiveBackends() {
+	for _, b := range cfg.EffectiveBackends() {
 		reason := ""
 		switch {
 		case b.Kind == DeciderKindLappi:
@@ -135,12 +186,23 @@ func (a *App) deciderConfigured() (bool, string) {
 	return false, missing
 }
 
-func (a *App) Assist(id string) error {
+// Assist runs one recovery with the decider chosen when the run started.
+func (a *App) Assist(id string) error { return a.AssistWithOptions(id, AssistOptions{}) }
+
+// AssistWithOptions is Assist with the decider replaced for this recovery.
+func (a *App) AssistWithOptions(id string, opts AssistOptions) error {
 	e, err := a.entry(id)
 	if err != nil {
 		return err
 	}
-	deciderOK, missingReason := a.deciderConfigured()
+	if opts == (AssistOptions{}) {
+		opts = e.assistOptions
+	}
+	decider, err := a.deciderFor(opts)
+	if err != nil {
+		return err
+	}
+	deciderOK, missingReason := a.deciderReady(opts)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	run := e.assistRun()
@@ -158,7 +220,7 @@ func (a *App) Assist(id string) error {
 	e.assistCancel = childCancel
 	e.assistanceRunning = true
 	e.view.Assistance = "running"
-	go a.assist(e, childCtx, childCancel)
+	go a.assist(e, decider, childCtx, childCancel)
 	return nil
 }
 
@@ -179,11 +241,10 @@ func (a *App) CancelAssist(id string) error {
 	return nil
 }
 
-func (a *App) buildAssistRouter(ctx context.Context, scrubber *credentials.Scrubber) (*DeciderRouter, error) {
+func (a *App) buildAssistRouter(ctx context.Context, cfg DeciderConfig, scrubber *credentials.Scrubber) (*DeciderRouter, error) {
 	if a.assistDecider != nil {
 		return a.assistDecider(), nil
 	}
-	cfg := a.ModelProfile().Decider
 	var primaries []DeciderBackend
 	if a.assistProvider != nil {
 		p := a.assistProvider()
@@ -232,7 +293,7 @@ func (b *failedDeciderBackend) Decide(context.Context, DeciderQuestion) (Decider
 	return DeciderBackendResult{Reading: DeciderSlotReading{Reading: DeciderUnavailable, Detail: "config"}}, b.err
 }
 
-func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.CancelFunc) {
+func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Context, childCancel context.CancelFunc) {
 	var failure error
 	admitted := false
 	clean := func(s string) string { return s }
@@ -292,7 +353,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(a.credentials)
 	clean = scrubber.Clean
-	router, err := a.buildAssistRouter(ctx, scrubber)
+	router, err := a.buildAssistRouter(ctx, decider, scrubber)
 	if err != nil {
 		failure = err
 		return

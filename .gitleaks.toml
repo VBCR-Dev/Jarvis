@@ -9,7 +9,7 @@ paths = [
   '''^internal/app/assist_gateway_test\.go$''',
   '''^internal/app/key_set_test\.go$''',
   '''^internal/app/model_profile_test\.go$''',
-  '''^internal/llmrouter/router_test\.go$''',
+  '''^internal/llmrouter/(router|vision)_test\.go$''',
 ]
 regexes = [
   '''sk-test-0123456789abcdef''',

@@ -154,10 +154,15 @@ func (a *App) Configure(r *serve.Router) error {
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
-		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
+		"jarvis.run.assist": handler(func(_ context.Context, p struct {
+			RunID    string `json:"run_id"`
+			Provider string `json:"provider,omitempty"`
+			Model    string `json:"model,omitempty"`
+			BaseURL  string `json:"base_url,omitempty"`
+		}) (struct {
 			Admitted bool `json:"admitted"`
 		}, error) {
-			err := a.Assist(p.RunID)
+			err := a.AssistWithOptions(p.RunID, AssistOptions{Provider: p.Provider, Model: p.Model, BaseURL: p.BaseURL})
 			return struct {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
