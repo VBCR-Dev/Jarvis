@@ -670,20 +670,31 @@ func summarize(r *report) {
 	r.LatencyPercentiles = summarizeLatencyPercentiles(r.Results)
 }
 
+// summarizeLatencyPercentiles covers the trials that ran. A trial refused at
+// Start took no time worth counting, and a phase that never ran took none at all:
+// their zeros would make the campaign look fast. A trial that passed went through
+// every phase, so a zero there is a phase of less than a millisecond.
 func summarizeLatencyPercentiles(results []result) *phasePercentiles {
 	var total, startup, observation, resolution, dispatch, verification, teardown []int64
 	for _, item := range results {
-		if !item.Attempted {
+		if !item.Attempted || item.RunID == "" {
 			continue
 		}
 		total = append(total, item.LatencyMillis)
-		if item.Timings != nil {
-			startup = append(startup, item.Timings.StartupMillis)
-			observation = append(observation, item.Timings.ObservationMillis)
-			resolution = append(resolution, item.Timings.ResolutionMillis)
-			dispatch = append(dispatch, item.Timings.DispatchMillis)
-			verification = append(verification, item.Timings.VerificationMillis)
-			teardown = append(teardown, item.Timings.TeardownMillis)
+		if item.Timings == nil {
+			continue
+		}
+		for phase, took := range map[*[]int64]int64{
+			&startup:      item.Timings.StartupMillis,
+			&observation:  item.Timings.ObservationMillis,
+			&resolution:   item.Timings.ResolutionMillis,
+			&dispatch:     item.Timings.DispatchMillis,
+			&verification: item.Timings.VerificationMillis,
+			&teardown:     item.Timings.TeardownMillis,
+		} {
+			if took > 0 || item.Outcome == "passed" {
+				*phase = append(*phase, took)
+			}
 		}
 	}
 	if len(total) == 0 {
@@ -889,7 +900,3 @@ func refuseAgentEnvironment(getenv func(string) string) error {
 	}
 	return nil
 }
-
-// trialMetricsFromRecords extracts per-trial locator rung indexes and applied
-// recovery count so catalog.Store.ApplyQualifyReport computes MeanRungIndex and
-// RecoveriesPerRun.

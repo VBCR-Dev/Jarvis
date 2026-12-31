@@ -286,14 +286,42 @@ func checkCampaignBudgetPreflight(ctx context.Context, host geminiHost) (app.Cam
 	return b, nil
 }
 
-func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts geminiLiveOptions) geminiLiveReport {
+func (r *geminiLiveReport) meter(ctx context.Context, host geminiHost, before app.CampaignBudget) {
+	meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
+}
+
+func (r *geminiAssistReport) meter(ctx context.Context, host geminiHost, before app.CampaignBudget) {
+	meterCampaign(ctx, host, before, &r.ModelRequests, &r.CostNanoUSD, r.Stages)
+}
+
+// meterCampaign fills in what a campaign cost, however it ended: a failed one was
+// paid for too. The cost is what the ledger committed, which counts an attempt
+// whose charge is not settled. requests is left as it is when the evidence
+// already gave it.
+func meterCampaign(ctx context.Context, host geminiHost, before app.CampaignBudget, requests *int, cost *int64, stages []stageOutcome) {
+	after, err := host.CampaignBudget(context.WithoutCancel(ctx))
+	if err != nil {
+		last := &stages[len(stages)-1]
+		last.Error = strings.TrimPrefix(last.Error+"; the cost is not known: "+err.Error(), "; ")
+		return
+	}
+	*cost = max(after.CommittedNanoUSD-before.CommittedNanoUSD, 0)
+	if *requests == 0 {
+		attempts := func(b app.CampaignBudget) int64 {
+			return b.SettledAttempts + b.RetainedAttempts + int64(b.InFlightAttempts)
+		}
+		*requests = int(max(attempts(after)-attempts(before), 0))
+	}
+}
+
+func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts geminiLiveOptions) (rep geminiLiveReport) {
 	if opts.Tenant == "" {
 		opts.Tenant = "north"
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 2 * time.Minute
 	}
-	rep := geminiLiveReport{Tenant: opts.Tenant, Status: "failed"}
+	rep = geminiLiveReport{Tenant: opts.Tenant, Status: "failed"}
 	watched := []string{"M-1001", "Alex Morgan"}
 	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
 
@@ -340,6 +368,7 @@ func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts gemin
 		return recordIncomplete("stage0_doctor", "", "", err.Error())
 	}
 	rep.Stages = append(rep.Stages, stageOutcome{Stage: "stage0_doctor", Status: "passed"})
+	defer func() { rep.meter(ctx, host, beforeBudget) }()
 
 	// Stage 2 — Live Gemini discovery.
 	stage2ID, err := host.Discover(app.DiscoveryRequest{
@@ -523,22 +552,19 @@ func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts gemin
 	})
 
 	rep.ModelRequests = stage2Meta.Steps + stage3Meta.Steps
-	if afterReplayBudget.CommittedNanoUSD >= beforeBudget.CommittedNanoUSD {
-		rep.CostNanoUSD = afterReplayBudget.CommittedNanoUSD - beforeBudget.CommittedNanoUSD
-	}
 	rep.Status = "qualified"
 	rep.Qualified = true
 	return rep
 }
 
-func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts geminiAssistOptions) geminiAssistReport {
+func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts geminiAssistOptions) (rep geminiAssistReport) {
 	if opts.Tenant == "" {
 		opts.Tenant = "north"
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 2 * time.Minute
 	}
-	rep := geminiAssistReport{Tenant: opts.Tenant, Status: "failed"}
+	rep = geminiAssistReport{Tenant: opts.Tenant, Status: "failed"}
 	watched := []string{"M-1001", "Alex Morgan", "Qualification"}
 	inputs := map[string]workflow.Value{
 		"member_id":       {Type: "string", Text: "M-1001"},
@@ -588,6 +614,7 @@ func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts gem
 		return recordIncomplete("assist_preflight", "", "", err.Error())
 	}
 	rep.Stages = append(rep.Stages, stageOutcome{Stage: "assist_preflight", Status: "passed"})
+	defer func() { rep.meter(ctx, host, beforeBudget) }()
 
 	// Start overlay-paused assisted run.
 	runID, err := host.Start(app.StartRequest{
@@ -688,9 +715,6 @@ func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts gem
 	rep.Stages = append(rep.Stages, stageOutcome{Stage: "assist_verify", Status: "passed", RunID: runID, EvidenceDir: finalView.EvidenceDir})
 
 	rep.ModelRequests = rec.Steps
-	if afterBudget.SpentNanoUSD >= beforeBudget.SpentNanoUSD {
-		rep.CostNanoUSD = afterBudget.SpentNanoUSD - beforeBudget.SpentNanoUSD
-	}
 	rep.Status = "qualified"
 	rep.Qualified = true
 	return rep

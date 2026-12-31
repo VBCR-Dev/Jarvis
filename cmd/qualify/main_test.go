@@ -382,6 +382,22 @@ func TestSummarizeLatencyPercentilesDeterministic(t *testing.T) {
 	check("teardown", lp.Teardown, 8)
 }
 
+// Zeros of trials and phases that never ran would make a failing campaign look
+// fast.
+func TestLatencyPercentilesLeaveOutWhatNeverRan(t *testing.T) {
+	lp := summarizeLatencyPercentiles([]result{
+		{Attempted: true, Outcome: "blocked", LatencyMillis: 1, Timings: &trialTimings{StartupMillis: 1}}, // refused at Start
+		{RunID: "a", Attempted: true, Outcome: "failed", LatencyMillis: 500, Timings: &trialTimings{StartupMillis: 100}},
+		{RunID: "b", Attempted: true, Outcome: "passed", LatencyMillis: 1000, Timings: &trialTimings{StartupMillis: 200, ObservationMillis: 600, VerificationMillis: 90}},
+	})
+	if lp == nil || lp.Total.P50Millis != 500 || lp.Startup.P50Millis != 100 || lp.Observation.P50Millis != 600 || lp.Verification.P50Millis != 90 || lp.Dispatch.P50Millis != 0 {
+		t.Fatalf("%+v", lp)
+	}
+	if lp = summarizeLatencyPercentiles([]result{{Attempted: true, LatencyMillis: 1}}); lp != nil {
+		t.Fatalf("no trial ran: %+v", lp)
+	}
+}
+
 func TestQualificationReportBackwardCompatibleWithSchemaV3(t *testing.T) {
 	raw, err := os.ReadFile("../../evidence/macos-guard-partition-40.json")
 	if err != nil {

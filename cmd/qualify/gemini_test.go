@@ -413,6 +413,10 @@ func TestGeminiLiveFailsOnMissingLiveContinuationRequest(t *testing.T) {
 	if last.Stage != "stage3_continuation" {
 		t.Fatalf("expected failure at stage3_continuation, got %+v", last)
 	}
+	// Both discoveries were paid for although the campaign failed.
+	if rep.CostNanoUSD != 2_700_000 || rep.ModelRequests == 0 {
+		t.Fatalf("a failed campaign reports cost=%d requests=%d", rep.CostNanoUSD, rep.ModelRequests)
+	}
 }
 
 func TestGeminiLiveFailsOnLeakedWatchedValuesAndThoughtSignatures(t *testing.T) {
@@ -551,6 +555,9 @@ func TestGeminiAssistQualificationPassesAndEnforcesGuardrails(t *testing.T) {
 		})
 		if rep.Qualified || rep.Status != "failed" {
 			t.Fatalf("expected failure on under-metered assisted recovery, got %+v", rep)
+		}
+		if rep.CostNanoUSD != 315_000 || rep.ModelRequests != 1 {
+			t.Fatalf("a failed assist reports cost=%d requests=%d", rep.CostNanoUSD, rep.ModelRequests)
 		}
 	})
 
