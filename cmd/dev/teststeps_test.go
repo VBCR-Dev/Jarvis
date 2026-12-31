@@ -331,3 +331,30 @@ func TestTestStepsConditionalCgoGussetSteps(t *testing.T) {
 		}
 	}
 }
+
+func TestTestStepsIncludeSafeFileRuntimeTests(t *testing.T) {
+	root, manvi, dc := "/j", "/j/.local/upstream/Manvi", "/j/.local/upstream/DevCouncil"
+	steps := testSteps(root, manvi, dc, "/tmp/h/devcouncil", nil)
+	for _, serial := range []bool{false, true} {
+		if err := validateSteps(steps, serial); err != nil {
+			t.Fatalf("validateSteps(serial=%v): %v", serial, err)
+		}
+	}
+	manviIdx := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "go-manvi" })
+	if manviIdx < 0 {
+		t.Fatal("testSteps missing go-manvi")
+	}
+	for _, pkg := range []string{"./internal/treefile", "./internal/winpath"} {
+		if !slices.Contains(steps[manviIdx].args, pkg) {
+			t.Fatalf("go-manvi args %q missing %q", steps[manviIdx].args, pkg)
+		}
+	}
+	safeIdx := slices.IndexFunc(steps, func(s testStep) bool { return s.id == "go-safefile" })
+	if safeIdx < 0 {
+		t.Fatal("testSteps missing go-safefile")
+	}
+	safe := steps[safeIdx]
+	if safe.dir != filepath.Join(dc, "backend", "go_orchestrator") || !slices.Equal(safe.args, []string{"test", "./safefile"}) || !slices.Contains(safe.env, "GOWORK=off") {
+		t.Fatalf("go-safefile step = %+v", safe)
+	}
+}

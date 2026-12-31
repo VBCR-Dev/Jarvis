@@ -1,5 +1,5 @@
 name: Set up Jarvis build environment
-description: Configure Go, Rust, pinned upstreams, Go/Rust caches, and Linux desktop libraries for Jarvis CI and release jobs.
+description: Configure Go, Rust (including MSVC on Windows), pinned upstreams, Go/Rust caches, and Linux desktop libraries for Jarvis CI and release jobs.
 
 inputs:
   rust-toolchain:
@@ -34,16 +34,22 @@ runs:
         go-version-file: go.mod
         cache: false
 
-    # No marketplace action for Rust: both runner images ship rustup, and an
-    # action here would be a supply-chain dependency bought for two lines.
+    # No marketplace action for Rust: all runner images ship rustup, and an
+    # action here would be a supply-chain dependency bought for a few lines.
+    # On Windows, explicitly select the MSVC host toolchain so rustup never
+    # drifts to a GNU default.
     - name: Rust toolchain
       shell: bash
       env:
         RUST_TOOLCHAIN: ${{ inputs.rust-toolchain }}
       run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
-        rustup default "$RUST_TOOLCHAIN"
-        rustc --version
+        TOOLCHAIN="$RUST_TOOLCHAIN"
+        if [ "${RUNNER_OS:-}" = "Windows" ] && [[ "$TOOLCHAIN" != *-* ]]; then
+          TOOLCHAIN="${TOOLCHAIN}-x86_64-pc-windows-msvc"
+        fi
+        rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
+        rustup default "$TOOLCHAIN"
+        rustc --version --verbose
         cargo --version
 
     # Clones Manvi, DevCouncil and gusset at their pins into

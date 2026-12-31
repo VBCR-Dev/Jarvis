@@ -324,7 +324,8 @@ func testSteps(root, manvi, dc, host string, hostEnv []string) []testStep {
 	steps = append(steps, earlyLint...)
 	steps = append(steps,
 		testStep{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
-		testStep{id: "go-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck"}},
+		testStep{id: "go-manvi", dir: filepath.Join(manvi, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}},
+		testStep{id: "go-safefile", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"test", "./safefile"}, env: []string{"GOWORK=off"}},
 		testStep{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
 		clippyStep,
 		testStep{id: "cargo-manvi-native", dir: filepath.Join(manvi, "native"), name: "cargo", args: []string{"test", "--locked", "--workspace"}},

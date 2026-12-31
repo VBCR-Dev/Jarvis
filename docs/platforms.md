@@ -22,11 +22,11 @@ remain bound to their original binary hashes.
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
 | Linux ARM64 X11 | ARM cross-check and real guest native/bank/verifier builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input in Ubuntu/Xfce | Retained campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior |
-| Windows ARM64 | Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Not executed | User explicitly deferred Windows qualification |
+| Windows (x64 CI / ARM64 cross-check) | Blocking `windows-latest` CI gate (`dev test` including `treefile`/`winpath`/`safefile` and `dev build --engine=false` with `CGO_ENABLED=0`) plus Rust `x86_64`/`aarch64-pc-windows-msvc` checks and unit tests pass | Implemented, unqualified (headless CI does not execute interactive desktop UIA/PrintWindow/SendInput) | Interactive 40-run `cmd/qualify` campaign, UIPI, `SetForegroundWindow`, and mixed-DPI qualification pending a real logged-in Windows user session |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
-The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. Counters remain private to the broker, and epoch transfer is explicit. Tests cover comparison/wrap refusal, privacy and pause/resume fencing, and use the real CoreGraphics API to verify a private event source differs from the HID source without posting any input. Actual hardware-versus-injected classification is not qualified. This guard is not continuous monitoring, does not classify other programs' synthetic input, and has no Windows/X11 listener implementation. Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
+The macOS hardware admission guard compares fifteen native HID event counters around observations and immediately before input, then suspends for reconciliation on a mismatch. Counters remain private to the broker, and epoch transfer is explicit. Tests cover comparison/wrap refusal, privacy and pause/resume fencing, and use the real CoreGraphics API to verify a private event source differs from the HID source without posting any input. Actual hardware-versus-injected classification is not qualified. On Windows, `desktop-windows` implements a bounded `GetLastInputInfo` tick admission guard (`InputStamp::WindowsLastInput`) that stores only the 32-bit `dwTime` tick (never keycodes, text, or pointer coordinates), refuses actions on any tick change including wraparound, and integrates with `settle_attach`, `observe_bracketed`, Z-order occlusion checks, and non-blank `PrintWindow` pixel checks. Neither guard is continuous monitoring, neither classifies other programs' synthetic input, and Linux X11 still has no external-input listener implementation. Those requirements remain explicit runtime/implementation gates; ordinary semantic replay still uses native state, recipient and foreground checks.
 
 The visual native probe created a protected-region-checked 120×30 PNG anchor from the Search label, resolved it uniquely inside the attached 1760×1464 bank frame, and received `approval_required/not_sent` for a visual read click without a grant. The native public target omitted the private frame digest, and the bank-state oracle remained unchanged. This proves observation, matching, privacy-boundary shape and approval refusal; no human grant or live visual click was exercised. Exact matching deliberately refuses changing pixels, hover effects, scale changes and ambiguity. See `evidence/examples/macos-visual-no-grant/` for the report, sanitized image and provenance.
 
@@ -108,18 +108,33 @@ After provisioning, build the Rust workspaces and Go host inside the guest, then
 
 The provisioned local guest is UUID `41990217-EBE5-483F-9821-056DF0FD571A`, in the ignored `tests/native-platform/local/Jarvis Linux X11 Network.utm` bundle. Its desktop user is UID 1000, with `DISPLAY=:0` and `XAUTHORITY=/home/jarvis/.Xauthority`. Transfer files through the guest agent using `utmctl file push VM-UUID /guest/path < /host/file` and `utmctl file pull VM-UUID /guest/path > /host/file`. An exit-zero guest command with empty output is insufficient evidence that a graphics or accessibility check passed.
 
-## Windows ARM64 execution, deferred
+## Windows CI and interactive qualification
 
-The user will run Windows qualification later. No Windows media was acquired and no license terms were accepted. Use the user's licensed ARM64 Windows installation, an interactive standard-user desktop, the built asInvoker/PerMonitorV2 native broker and software-compatible egui rendering. Build on Windows ARM64 with its supported Rust MSVC toolchain and Go, then use the same `cmd/dev` and `cmd/qualify` commands. VM graphics, UI Automation, HWND capture, foreground admission, UIPI and mixed-DPI behavior remain execution gates.
+GitHub Actions (`.github/workflows/ci.yml`) runs a blocking `windows-latest` matrix leg using MSVC Rust and Go (`CGO_ENABLED=0`) that executes `go run ./cmd/dev test` (including `internal/treefile`, `internal/winpath`, `safefile`, and `desktop-core`/`desktop-windows` unit tests) and `go run ./cmd/dev build --engine=false` (Gusset is unix-only). Headless CI does **not** claim interactive desktop qualification, which requires a real logged-in Windows user session.
+
+The `desktop-windows` adapter implements full safety-guard parity with macOS and Linux:
+- Bounded external-input admission via `InputStamp::WindowsLastInput` (`GetLastInputInfo` `dwTime` tick only — no keycodes, text, coordinates, or persistent hooks) reported by `probe`, emitted by `observe`, and enforced before `act` and `visual_act`.
+- `desktop_core::CaptureSource` integration calling `settle_attach` during `attach` and `observe_bracketed` during `observe`.
+- Z-order window occlusion checks (`window_occluded`) before and after `PrintWindow`, skipping hidden, iconic, and DWM-cloaked windows, plus non-blank RGBA pixel variance verification (`capture_blank`).
+
+Interactive Windows qualification remains **Implemented, unqualified** until executed on a real logged-in interactive Windows desktop session (standard user, asInvoker/PerMonitorV2 native broker, software-compatible egui rendering) using:
+
+```text
+go run ./cmd/dev build --engine=false
+go run ./cmd/qualify --n 20 --tenants north,south --scenario balance --out evidence/windows-fresh-40.json
+go run ./cmd/qualify --n 2 --tenants north,south --scenario denial --out evidence/windows-denial.json
+go run ./cmd/qualify --n 2 --tenants north,south --scenario overlay --out evidence/windows-overlay.json
+```
 
 Cross-check commands from the Manvi native workspace:
 
 ```text
-cargo check --locked -p manvi-desktop --target aarch64-pc-windows-msvc
+cargo check --locked -p desktop-core -p desktop-windows -p manvi-desktop --target x86_64-pc-windows-msvc
+cargo check --locked -p desktop-core -p desktop-windows -p manvi-desktop --target aarch64-pc-windows-msvc
 cargo check --locked -p manvi-desktop --target aarch64-unknown-linux-gnu
 ```
 
-From the Jarvis root, `GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/jarvis` also cross-builds the host. Manvi's shared `internal/safefile` uses kernel no-follow opens, rejects Windows reparse handles before content I/O, captures file identity before approval, and obtains hardlink counts from the open handle. macOS race tests pass; Windows test executables cross-compile, with Windows runtime validation deferred alongside the desktop campaign.
+From the Jarvis root, `GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/jarvis` also cross-builds the host. Manvi's `internal/treefile`, `internal/winpath`, and shared `safefile` packages use kernel no-follow opens, reject Windows reparse handles before content I/O, capture file identity before approval, and obtain hardlink counts from the open handle; their Windows runtime tests execute in the `windows-latest` CI leg. VM/host graphics, UI Automation, `PrintWindow` non-blank rendering, foreground admission (`SetForegroundWindow` restrictions), UIPI boundaries, and mixed-DPI behavior remain interactive execution gates to record with tested binary hashes.
 
 ## Additional platform cases
 
