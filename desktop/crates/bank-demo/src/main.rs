@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args == ["--help"] {
         println!(
-            "jarvis-bank --tenant north|south --state PATH [--fault none|overlay|delay|missing-control|duplicate-control|commit-noop|false-ack|crash-after-commit|permission-denied|session-expired] [--variant none|renamed-controls]"
+            "jarvis-bank --tenant north|south --state PATH [--fault none|overlay|delay|missing-control|duplicate-control|commit-noop|false-ack|crash-after-commit|uncertain-delivery|permission-denied|session-expired] [--variant none|renamed-controls]"
         );
         return Ok(());
     }

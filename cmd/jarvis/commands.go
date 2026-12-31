@@ -238,6 +238,7 @@ type codegenFlags struct {
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	qualifyBridge bool
 }
 
 type opsFlags struct {
@@ -492,6 +493,7 @@ var commandRegistry = []*commandSpec{
 			o := &serveFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.BoolVar(&o.qualifyBridge, "qualify-bridge", false, "expose loopback-only (127.0.0.1) qualification operator endpoint with a per-session random bearer token")
 			return o
 		},
 		run: runServe,

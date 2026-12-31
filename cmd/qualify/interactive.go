@@ -2,20 +2,17 @@ package main
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -24,70 +21,17 @@ type trialApprovals struct {
 	Denied  bool
 	Granted []string
 }
-type expectedForm struct{ Tenant, MemberID, SubaccountName string }
-type formField struct {
-	ID, Name, Value   string
-	Enabled, Editable bool
-}
-type approvalForm struct {
-	RunID, SessionID, ActionID, ObservationID, TargetID string
-	Epoch                                               uint64
-	Window                                              computer.Window
-	Expected                                            expectedForm
-	Captured                                            []formField
-}
-type approvalPrompt struct {
-	Form            approvalForm
-	Digest, Command string
-}
+type expectedForm = qualifybridge.ExpectedForm
+type formField = qualifybridge.FormField
+type approvalForm = qualifybridge.ApprovalForm
+type approvalPrompt = qualifybridge.ApprovalPrompt
+
 type approver interface {
 	Decide(context.Context, approvalPrompt) (bool, error)
 }
 
 func makeApprovalPrompt(view app.RunView, id string, expected expectedForm) (approvalPrompt, error) {
-	s, o := view.State, view.Observation
-	if view.Finished || view.RunID != id || s.RunID != id || s.SessionID == "" || s.Epoch == 0 || s.Phase != workflow.AwaitingApproval || view.PendingActionID == "" || s.Observation.ID == "" || s.Observation.TargetID == "" || !s.Observation.Complete || !s.Observation.Actionable || s.Observation.Matches != 1 || o == nil || !o.Complete || o.Window.PID == 0 || o.ID != s.Observation.ID || o.Epoch != s.Epoch || o.TruncatedReason != "" || len(o.Nodes) > 2000 {
-		return approvalPrompt{}, errors.New("approval requires a complete, current, uniquely bound native observation")
-	}
-	if s.StepIndex < 0 || s.StepIndex >= len(view.Capability.Steps) {
-		return approvalPrompt{}, errors.New("approval step is unavailable")
-	}
-	step := view.Capability.Steps[s.StepIndex]
-	// Confirm creation is the bank's change control. Other applications are not
-	// refused here for failing that bank rule. An inputs profile never reaches
-	// a run: qualify loads tenants through the desktop loader first.
-	if view.Capability.Application == app.BankApplication {
-		if step.Effect != "change" || step.Kind != "press" || view.Capability.Targets[step.Target].Name != "Confirm creation" {
-			return approvalPrompt{}, errors.New("qualification only admits explicit approval of the synthetic bank's Confirm creation action")
-		}
-	}
-	form := approvalForm{RunID: id, SessionID: s.SessionID, ActionID: view.PendingActionID, ObservationID: o.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch, Window: o.Window, Expected: expected, Captured: []formField{}}
-	targets := 0
-	for _, n := range o.Nodes {
-		if n.ID == form.TargetID && n.Role == "button" && n.Name == "Confirm creation" && n.Enabled {
-			targets++
-		}
-		if n.Role == "text_field" && n.Value != nil {
-			if len(n.ID)+len(n.Name)+len(*n.Value) > 8192 {
-				return approvalPrompt{}, errors.New("approval form field exceeds display bound")
-			}
-			form.Captured = append(form.Captured, formField{n.ID, n.Name, *n.Value, n.Enabled, n.Editable})
-		}
-	}
-	if targets != 1 || len(form.Captured) > 64 {
-		return approvalPrompt{}, errors.New("approval target or form is ambiguous")
-	}
-	slices.SortFunc(form.Captured, func(a, b formField) int { return cmp.Compare(a.ID, b.ID) })
-	raw, err := json.Marshal(form)
-	if err != nil {
-		return approvalPrompt{}, err
-	}
-	if len(raw) > 65536 {
-		return approvalPrompt{}, errors.New("approval form exceeds 64 KiB")
-	}
-	digest := sha256.Sum256(raw)
-	bound := hex.EncodeToString(digest[:])
-	return approvalPrompt{form, bound, fmt.Sprintf("approve %s %s %d %s %s", id, form.ActionID, form.Epoch, form.ObservationID, bound)}, nil
+	return qualifybridge.MakeApprovalPrompt(view, id, expected)
 }
 
 type inputLine struct {
@@ -131,6 +75,37 @@ func newTerminalApprover(ctx context.Context, input *os.File, output io.Writer) 
 	return &terminalApprover{lines, output}, nil
 }
 
+// confirmBridgeEnable requires explicit terminal confirmation before starting
+// the loopback workbench operator bridge.
+func (t *terminalApprover) confirmBridgeEnable(ctx context.Context) error {
+	if _, err := fmt.Fprint(t.output, "Enable local loopback (127.0.0.1) workbench session bridge for this campaign? Type 'enable' to continue or 'cancel' to abort.\n> "); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case line, ok := <-t.lines:
+			if !ok {
+				return io.EOF
+			}
+			if line.err != nil {
+				return line.err
+			}
+			switch strings.ToLower(strings.TrimSpace(line.text)) {
+			case "enable":
+				return nil
+			case "cancel":
+				return context.Canceled
+			default:
+				if _, err := fmt.Fprintln(t.output, "Type 'enable' to start the local workbench bridge or 'cancel' to abort."); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
 func (t *terminalApprover) Decide(ctx context.Context, prompt approvalPrompt) (bool, error) {
 	raw, err := json.MarshalIndent(prompt.Form, "", "  ")
 	if err != nil {
@@ -167,13 +142,33 @@ func (t *terminalApprover) Decide(ctx context.Context, prompt approvalPrompt) (b
 }
 
 func waitTrialWithApproval(ctx context.Context, host trialHost, id string, human approver, expected expectedForm) (app.RunView, trialApprovals, error) {
+	return waitTrialWithBridge(ctx, host, id, human, nil, expected)
+}
+
+func waitTrialWithBridge(ctx context.Context, host trialHost, id string, human approver, bridge *qualifybridge.Server, expected expectedForm) (app.RunView, trialApprovals, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	approvals := trialApprovals{Granted: []string{}}
 	lastSubmitted := ""
+	mergeBridgeDecisions := func() {
+		if bridge == nil {
+			return
+		}
+		granted, denied := bridge.TrialDecisions(id)
+		approvals.Granted = granted
+		if approvals.Granted == nil {
+			approvals.Granted = []string{}
+		}
+		approvals.Denied = denied
+	}
+	var bridgeEvents <-chan struct{}
+	if bridge != nil {
+		bridgeEvents = bridge.Events()
+	}
 	for {
 		view, err := host.Get(id)
 		if err != nil {
+			mergeBridgeDecisions()
 			return view, approvals, err
 		}
 		// A yolo-mode run is operated by an agent; nothing it records is a
@@ -187,11 +182,28 @@ func waitTrialWithApproval(ctx context.Context, host trialHost, id string, human
 			return v, approvals, e
 		}
 		if view.Finished {
+			mergeBridgeDecisions()
 			return view, approvals, nil
 		}
 		if err := ctx.Err(); err != nil {
+			mergeBridgeDecisions()
 			v, e := cancelTrial(host, id, view, err)
 			return v, approvals, e
+		}
+		if bridge != nil {
+			mergeBridgeDecisions()
+			// In interactive bridge mode, the attached local workbench operator
+			// session drives takeover, human_act, handback, and bound approval
+			// actions over the loopback bridge rather than canceling on pause.
+			select {
+			case <-ctx.Done():
+				mergeBridgeDecisions()
+				v, e := cancelTrial(host, id, view, ctx.Err())
+				return v, approvals, e
+			case <-bridgeEvents:
+			case <-ticker.C:
+			}
+			continue
 		}
 		if view.State.Phase == workflow.AwaitingApproval && !approvals.Denied {
 			kind := "deny"

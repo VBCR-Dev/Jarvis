@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -169,7 +170,7 @@ func runVerify(ctx context.Context, rawOpts any, _ []string, _ io.Reader, stdout
 	return nil
 }
 
-func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, _ io.Writer) error {
+func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts := rawOpts.(*serveFlags)
 	absRoot, _, err := resolveRoot(opts.root)
 	if err != nil {
@@ -180,6 +181,13 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 		return err
 	}
 	defer a.Close()
+	if opts.qualifyBridge {
+		_, stopBridge, err := startQualifyBridge(a, stderr, qualifybridge.Options{})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stopBridge() }()
+	}
 	err = serve.New(stdout, serve.Options{HardRules: true, Modules: []serve.Module{a}}).Serve(ctx, stdin)
 	// The policy plane's engine handle, when this build links one. Bounded,
 	// so a stuck engine is reported rather than hanging exit.

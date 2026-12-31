@@ -1,0 +1,35 @@
+{
+  "schema_version":1,
+  "id":"bank.visual-click",
+  "revision":"1",
+  "application":"jarvis-bank",
+  "description":"Create a simulated subaccount using a visual-anchor click on the reviewed confirmation control after explicit human approval.",
+  "parameters":[{"name":"member_id","type":"string","sensitive":true},{"name":"subaccount_name","type":"string","sensitive":true}],
+  "targets":{
+    "member":{"strategies":[{"role":"text_field","name":"Member ID"}],"rationale":"Member identifier field on the lookup form","stability":"semantic"},
+    "search":{"strategies":[{"role":"button","name":"Search"}],"rationale":"Search control that loads the member record","stability":"semantic"},
+    "new":{"strategies":[{"role":"button","name":"New subaccount"}],"rationale":"Starts subaccount creation for the loaded member","stability":"semantic"},
+    "name":{"strategies":[{"role":"text_field","name":"Subaccount name"}],"rationale":"Name field for the new subaccount","stability":"semantic"},
+    "review":{"strategies":[{"role":"button","name":"Review"}],"rationale":"Moves the draft into the review screen","stability":"semantic"},
+    "confirm":{"strategies":[{"visual":{"png_base64":"iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAABcElEQVR4nBXOIVJtIQAAUJfjAv4CXADByJjJDtFAMhGMjJnsEF8gmQhGxkx2G++fm049D4/Pt/u/53N/YmBkYmZhZWPn4OTi5uHD48u5/3u53Z8YGJmYWVjZ2Dk4ubh5+PCYDJIBAyMTMwsrGzsHJxc3T7oGrwavBgyMTMwsrGzsHJxc3Dyv1+DN4M2AgZGJmYWVjZ2Dk4ub5+0avBu8GzAwMjGzsLKxc3BycfO8X4MPgw8DBkYmZhZWNnYOTi5uno9r8GnwacDAyMTMwsrGzsHJxc3zeQ26QTdgYGRiZmFlY+fg5OLm6dfgy+DLgIGRiZmFlY2dg5OLm+frGtwMbgYMjEzMLKxs7BycXNw8t2vwbfBtwMDIxMzCysbOwcnFzfN9DX4MfgwYGJmYWVjZ2Dk4ubh5fq7Br8GvAQMjEzMLKxs7BycXN8/vNTgGx4CBkYmZhZWNnYOTi5vnXIM/gz8DBkYmZhZWNnYOTi5uHv4HtizkH5VvjogAAAAASUVORK5CYII=","sha256":"d27e3bbb6b3fbecc39c6e47883e7c4a467c76532c2e90e96c87d20bfee379510","width":16,"height":16,"frame_width":880,"frame_height":700,"window_width":880,"window_height":700,"scale":1,"search":{"x":0,"y":0,"width":880,"height":700},"click":{"x":8,"y":8}}}],"rationale":"Visual anchor for change-effect Confirm creation button after human approval","stability":"visual"},
+    "status":{"strategies":[{"role":"text_field","name":"Status"}],"rationale":"Status text confirms subaccount creation","stability":"semantic"}
+  },
+  "outputs":[
+    {"name":"status","type":"string","description":"Creation status text observed after visual confirm click"}
+  ],
+  "outcomes":[
+    {"id":"success","kind":"success","description":"Subaccount created after approved visual click","outputs":["status"]}
+  ],
+  "steps":[
+    {"id":"member","kind":"set_value","target":"member","effect":"read","input":{"source":"input","key":"member_id"}},
+    {"id":"search","kind":"press","target":"search","effect":"read"},
+    {"id":"new","kind":"press","target":"new","effect":"read"},
+    {"id":"name","kind":"set_value","target":"name","effect":"read","input":{"source":"input","key":"subaccount_name"}},
+    {"id":"review","kind":"press","target":"review","effect":"read"},
+    {"id":"confirm","kind":"click","target":"confirm","effect":"change"},
+    {"id":"created","kind":"wait","target":"status","effect":"read","predicate":{"op":"contains","expected":{"source":"literal","literal":{"type":"string","text":"created"}}}},
+    {"id":"capture","kind":"extract","target":"status","effect":"read","output":"status","output_type":"string","next":"ok"},
+    {"id":"ok","kind":"conclude","outcome":"success"}
+  ],
+  "limits":{"max_actions":40,"active_seconds":300,"observation_attempts":3,"intervention_seconds":600}
+}
