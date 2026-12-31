@@ -269,8 +269,9 @@ func (a *App) SwitchSessionMode(ctx context.Context, req SessionModeRequest) (Se
 	if err != nil {
 		return SessionStepResult{}, err
 	}
-	reason := s.clean(req.Reason)
 	return s.do(ctx, "mode", req.Epoch, func() { s.fenceLocked(mode) }, func(ctx context.Context) (string, error) {
+		// Here and not before: the session's own goroutine sets the scrubber.
+		reason := s.clean(req.Reason)
 		if err := s.reattach(ctx, mode); err != nil {
 			return "", err
 		}
@@ -504,8 +505,11 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 		recorder: recorder, record: a.discoverySink(recorder, e), frameGate: newLumaFrameGate(),
 		targets: map[string]workflow.Selector{}, session: computer.Session{RunID: s.id},
 	}
-	s.exec.clean = func(text string) string { return redactWatched(scrubber.Clean(text), s.exec.privacy.Watched) }
 	s.exec.privacy = bankPrivacy(binding.Policy, req.Inputs)
+	// The watched values are the session's inputs, which attach does not change.
+	// It does replace exec.privacy, and requests scrub on other goroutines.
+	watched := s.exec.privacy.Watched
+	s.exec.clean = func(text string) string { return redactWatched(scrubber.Clean(text), watched) }
 	recorder.setScrubber(s.exec.clean)
 	s.mu.Lock()
 	s.record, s.clean = s.exec.record, s.exec.clean

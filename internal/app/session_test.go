@@ -171,6 +171,47 @@ func TestSessionDefaultsToDryRunAndFencesModeChanges(t *testing.T) {
 	}
 }
 
+// A request can arrive while the session's own goroutine is still opening or
+// attaching. The race detector is what fails this one.
+func TestSessionRequestsDuringAttachDoNotRace(t *testing.T) {
+	a := diagnosticDiscoveryApp(t, "Diagnostic bank")
+	ctx := context.Background()
+	res, err := a.OpenSession(ctx, sessionRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Session.SessionID
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := a.SwitchSessionMode(ctx, SessionModeRequest{SessionID: id, Mode: computer.ModeGuide, Epoch: 99, Reason: sessionSecret}); err == nil {
+				t.Error("a request from another epoch was accepted")
+				return
+			}
+		}
+	}()
+	view := settle(t, a, id).Session
+	if _, err := a.SwitchSessionMode(ctx, SessionModeRequest{SessionID: id, Mode: computer.ModeGuide, Epoch: view.Epoch, Reason: "saw " + sessionSecret}); err != nil {
+		t.Error(err)
+	}
+	settle(t, a, id)
+	close(stop)
+	<-done
+	res, err = a.CloseSession(ctx, SessionCloseRequest{SessionID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := json.Marshal(res); err != nil || bytes.Contains(raw, []byte(sessionSecret)) {
+		t.Fatalf("a watched value reached the events (%v): %s", err, raw)
+	}
+}
+
 func TestSessionApprovalOfAPlanCarriesNothingOut(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "ops")
 	t.Setenv("JARVIS_DIAGNOSTIC_LOG", log)

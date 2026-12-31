@@ -124,12 +124,13 @@ func TestMain(m *testing.M) {
 				continue
 			}
 			var attachReq struct {
-				PID uint32 `json:"pid"`
+				PID  uint32               `json:"pid"`
+				Mode computer.SessionMode `json:"mode"`
 			}
 			if json.Unmarshal(r.Payload, &attachReq) == nil && attachReq.PID != 0 {
 				window.PID = attachReq.PID
 			}
-			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window})
+			result, encodeErr = json.Marshal(computer.Session{ID: "s", RunID: r.RunID, Epoch: 1, Window: window, Mode: attachReq.Mode})
 		case "observe":
 			if os.Getenv("JARVIS_DIAGNOSTIC_BLOCK") == "1" {
 				time.Sleep(10 * time.Second)
