@@ -342,8 +342,12 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 }
 
 // request sends one call and waits for its single response line, returning
-// the line's exact bytes alongside its decoded form.
+// the line's exact bytes alongside its decoded form. Once ctx is done nothing
+// is sent: a call whose --timeout passed while its params were read must not run.
 func (s *session) request(ctx context.Context, id, op string, params json.RawMessage) ([]byte, serve.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, serve.Response{}, err
+	}
 	line, err := jsonv2.Marshal(serve.Request{ID: id, Op: op, Params: params}, json.DefaultOptionsV1())
 	if err != nil {
 		return nil, serve.Response{}, err

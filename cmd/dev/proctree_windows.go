@@ -12,9 +12,68 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
+
+// cmd/dev imports the standard library only: `go run ./cmd/dev bootstrap` is
+// the first command on a new checkout, before any module has been downloaded,
+// and may be offline. The calls package syscall lacks are bound here instead of
+// taken from golang.org/x/sys/windows. Windows loads kernel32.dll from its
+// system directory whatever the search path is.
+var (
+	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
+	procCreateJobObject           = kernel32.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = kernel32.NewProc("SetInformationJobObject")
+	procQueryInformationJobObject = kernel32.NewProc("QueryInformationJobObject")
+	procAssignProcessToJobObject  = kernel32.NewProc("AssignProcessToJobObject")
+	procTerminateJobObject        = kernel32.NewProc("TerminateJobObject")
+	procThread32First             = kernel32.NewProc("Thread32First")
+	procThread32Next              = kernel32.NewProc("Thread32Next")
+	procOpenThread                = kernel32.NewProc("OpenThread")
+	procResumeThread              = kernel32.NewProc("ResumeThread")
+)
+
+const (
+	createSuspended              = 0x4    // CREATE_SUSPENDED
+	processSetQuota              = 0x100  // PROCESS_SET_QUOTA
+	processQueryLimited          = 0x1000 // PROCESS_QUERY_LIMITED_INFORMATION
+	threadSuspendResume          = 0x2    // THREAD_SUSPEND_RESUME
+	jobBasicProcessIDList        = 3      // JobObjectBasicProcessIdList
+	jobExtendedLimitInformation  = 9      // JobObjectExtendedLimitInformation
+	jobObjectLimitKillOnJobClose = 0x2000 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	resumeThreadFailed           = 1<<32 - 1
+)
+
+// jobExtendedLimits is JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+type jobExtendedLimits struct {
+	perProcessUserTime, perJobUserTime int64
+	limitFlags                         uint32
+	minWorkingSet, maxWorkingSet       uintptr
+	activeProcesses                    uint32
+	affinity                           uintptr
+	priorityClass, schedulingClass     uint32
+	_                                  [8 - unsafe.Sizeof(uintptr(0))]byte // C aligns what follows to 8 bytes on 32-bit too
+	io                                 [6]uint64                           // IO_COUNTERS
+	processMemory, jobMemory           uintptr
+	peakProcessMemory, peakJobMemory   uintptr
+}
+
+// threadEntry is THREADENTRY32.
+type threadEntry struct {
+	size, usage, threadID, ownerProcessID uint32
+	basePriority, deltaPriority           int32
+	flags                                 uint32
+}
+
+// callBool calls a function that returns a BOOL, zero for failure. The caller
+// must convert pointers to uintptr in the call itself, as for LazyProc.Call.
+//
+//go:uintptrescapes
+func callBool(proc *syscall.LazyProc, args ...uintptr) error {
+	if ok, _, err := proc.Call(args...); uint32(ok) == 0 {
+		return err
+	}
+	return nil
+}
 
 // processTree is a command inside a Windows job object. Everything the command
 // starts joins the job, so stopping the job stops the tree, which exec's own
@@ -27,7 +86,7 @@ type processTree struct {
 	cmd *exec.Cmd
 
 	mu      sync.Mutex // exec may cancel while adopt or release runs
-	job     windows.Handle
+	job     syscall.Handle
 	adopted bool
 	stopped bool
 }
@@ -35,18 +94,17 @@ type processTree struct {
 // ownTree prepares cmd, which has not started, to be stopped as a tree. The
 // command starts suspended, so it cannot start a child before it is in the job.
 func ownTree(cmd *exec.Cmd) (*processTree, error) {
-	job, err := windows.CreateJobObject(nil, nil)
-	if err != nil {
+	handle, _, err := procCreateJobObject.Call(0, 0)
+	if handle == 0 {
 		return nil, fmt.Errorf("create a job object: %w", err)
 	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
-		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
-	}
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		_ = windows.CloseHandle(job)
+	job := syscall.Handle(handle)
+	info := jobExtendedLimits{limitFlags: jobObjectLimitKillOnJobClose}
+	if err := callBool(procSetInformationJobObject, uintptr(job), jobExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info)); err != nil {
+		_ = syscall.CloseHandle(job)
 		return nil, fmt.Errorf("limit the job object: %w", err)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createSuspended}
 	return &processTree{cmd: cmd, job: job}, nil
 }
 
@@ -59,12 +117,12 @@ func (t *processTree) adopt() error {
 		return errors.New("stopped before it ran")
 	}
 	pid := uint32(t.cmd.Process.Pid)
-	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	process, err := syscall.OpenProcess(processSetQuota|syscall.PROCESS_TERMINATE, false, pid)
 	if err != nil {
 		return fmt.Errorf("open process %d: %w", pid, err)
 	}
-	defer windows.CloseHandle(process)
-	if err := windows.AssignProcessToJobObject(t.job, process); err != nil {
+	defer syscall.CloseHandle(process)
+	if err := callBool(procAssignProcessToJobObject, uintptr(t.job), uintptr(process)); err != nil {
 		return fmt.Errorf("put process %d in its job object: %w", pid, err)
 	}
 	t.adopted = true
@@ -74,24 +132,24 @@ func (t *processTree) adopt() error {
 // resumeProcess resumes a process created suspended, which has one thread. os
 // closes that thread's handle, so the thread is looked up by its owner.
 func resumeProcess(pid uint32) error {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	snapshot, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
 		return fmt.Errorf("list threads: %w", err)
 	}
-	defer windows.CloseHandle(snapshot)
+	defer syscall.CloseHandle(snapshot)
 	resumed := false
-	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
-	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
-		if entry.OwnerProcessID != pid {
+	entry := threadEntry{size: uint32(unsafe.Sizeof(threadEntry{}))}
+	for next := procThread32First; callBool(next, uintptr(snapshot), uintptr(unsafe.Pointer(&entry))) == nil; next = procThread32Next {
+		if entry.ownerProcessID != pid {
 			continue
 		}
-		thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
-		if err != nil {
+		thread, _, err := procOpenThread.Call(threadSuspendResume, 0, uintptr(entry.threadID))
+		if thread == 0 {
 			return fmt.Errorf("open the main thread of process %d: %w", pid, err)
 		}
-		_, err = windows.ResumeThread(thread)
-		_ = windows.CloseHandle(thread)
-		if err != nil {
+		suspended, _, err := procResumeThread.Call(thread)
+		_ = syscall.CloseHandle(syscall.Handle(thread))
+		if uint32(suspended) == resumeThreadFailed {
 			return fmt.Errorf("resume process %d: %w", pid, err)
 		}
 		resumed = true
@@ -112,7 +170,7 @@ func (t *processTree) stop() error {
 	if t.job == 0 {
 		return os.ErrProcessDone
 	}
-	return windows.TerminateJobObject(t.job, 1)
+	return callBool(procTerminateJobObject, uintptr(t.job), 1)
 }
 
 // release stops whatever is left of the tree once the command is done, which
@@ -123,8 +181,8 @@ func (t *processTree) release() {
 	if t.job == 0 {
 		return
 	}
-	_ = windows.TerminateJobObject(t.job, 1)
-	_ = windows.CloseHandle(t.job)
+	_ = callBool(procTerminateJobObject, uintptr(t.job), 1)
+	_ = syscall.CloseHandle(t.job)
 	t.job = 0
 }
 
@@ -141,25 +199,25 @@ func (t *processTree) processes() (string, error) {
 		assigned, listed uint32
 		pids             [4096]uintptr
 	}
-	if err := windows.QueryInformationJobObject(t.job, windows.JobObjectBasicProcessIdList, uintptr(unsafe.Pointer(&list)), uint32(unsafe.Sizeof(list)), nil); err != nil {
+	if err := callBool(procQueryInformationJobObject, uintptr(t.job), jobBasicProcessIDList, uintptr(unsafe.Pointer(&list)), unsafe.Sizeof(list), 0); err != nil {
 		return "", fmt.Errorf("list the job's processes: %w", err)
 	}
 	ours := map[uint32]bool{}
 	for _, pid := range list.pids[:min(int(list.listed), len(list.pids))] {
 		ours[uint32(pid)] = true
 	}
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	snapshot, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return "", fmt.Errorf("list processes: %w", err)
 	}
-	defer windows.CloseHandle(snapshot)
+	defer syscall.CloseHandle(snapshot)
 	var b strings.Builder
-	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+	entry := syscall.ProcessEntry32{Size: uint32(unsafe.Sizeof(syscall.ProcessEntry32{}))}
+	for err = syscall.Process32First(snapshot, &entry); err == nil; err = syscall.Process32Next(snapshot, &entry) {
 		if !ours[entry.ProcessID] {
 			continue
 		}
-		fmt.Fprintf(&b, "%s (pid %d, parent %d%s)\n", windows.UTF16ToString(entry.ExeFile[:]), entry.ProcessID, entry.ParentProcessID, processTimes(entry.ProcessID))
+		fmt.Fprintf(&b, "%s (pid %d, parent %d%s)\n", syscall.UTF16ToString(entry.ExeFile[:]), entry.ProcessID, entry.ParentProcessID, processTimes(entry.ProcessID))
 	}
 	return b.String(), nil
 }
@@ -167,17 +225,17 @@ func (t *processTree) processes() (string, error) {
 // processTimes describes a process's age and the CPU time it has used, which
 // tells a process that is working from one that is stuck.
 func processTimes(pid uint32) string {
-	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	process, err := syscall.OpenProcess(processQueryLimited, false, pid)
 	if err != nil {
 		return ""
 	}
-	defer windows.CloseHandle(process)
-	var created, exited, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(process, &created, &exited, &kernel, &user); err != nil {
+	defer syscall.CloseHandle(process)
+	var created, exited, kernel, user syscall.Filetime
+	if err := syscall.GetProcessTimes(process, &created, &exited, &kernel, &user); err != nil {
 		return ""
 	}
 	// Kernel and user times are durations in 100 ns units, not dates.
-	ticks := func(f windows.Filetime) time.Duration {
+	ticks := func(f syscall.Filetime) time.Duration {
 		return time.Duration(uint64(f.HighDateTime)<<32|uint64(f.LowDateTime)) * 100
 	}
 	return fmt.Sprintf(", age %s, CPU %s", time.Since(time.Unix(0, created.Nanoseconds())).Round(time.Second), (ticks(kernel) + ticks(user)).Round(10*time.Millisecond))

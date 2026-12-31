@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -328,6 +330,35 @@ func runBootstrap(ctx context.Context, root string) ([]byte, error) {
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
 	return cmd.CombinedOutput()
+}
+
+// The bootstrap tests below only build cmd/dev for the platform they run on, so
+// an import in a file for another one passes them. golang.org/x/sys/windows in
+// proctree_windows.go did, and broke an offline bootstrap on Windows alone.
+func TestDevImportsOnlyTheStandardLibraryOnEveryPlatform(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join(sourceRoot(t), "cmd/dev", "*.go"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no cmd/dev sources: %v", err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range parsed.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only a module path has a dot in its first element.
+			if first, _, _ := strings.Cut(path, "/"); strings.Contains(first, ".") {
+				t.Errorf("%s imports %s, which a new checkout has not downloaded; `dev bootstrap` must build from the standard library", filepath.Base(file), path)
+			}
+		}
+	}
 }
 
 func TestBootstrapRunsOfflineWithoutWorkspaceOrUpstreamModules(t *testing.T) {
