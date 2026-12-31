@@ -11,19 +11,24 @@ Jarvis separates model usage into two explicit roles configured in
 both roles when no custom profile is present):
 
 - **Planner (`planner`)**: Multimodal tool-calling models used for workflow
-  discovery (`App.Discover`) across Manvi's `llm.Provider` adapters (`gemini`,
-  `anthropic`, `bedrock`, `xai`, `local`, `openaicompat`, plus offline
-  `fixture`).
+  discovery (`App.Discover`): `gemini`, `anthropic`, `bedrock`, `openai`, `xai`,
+  `openrouter`, `openaicompat`, the servers on this computer (`local`,
+  `ollama`, `lmstudio`, `vllm`), and the offline `fixture`.
 - **Decider (`decider`)**: Bounded multiple-choice models or services used for
   assisted recovery (`App.Assist`) and bounded verification choices. Supports
-  any Manvi `llm.Provider` adapter as well as Vani `decide`-style HTTP (`jev`
+  the same live providers as well as Vani `decide`-style HTTP (`jev`
   via `/v1/systemone` or `/v1beta/decisions`) and Unix-socket (`lappi`)
   backends, with ordered fallback and optional non-acting shadow evaluation.
+  A backend's `kind` is `llm`, `jev` or `lappi`; an `openrouter` backend with no
+  `kind` uses the decisions API (`jev`), so set `"kind": "llm"` for a chat model.
 
-Spend is tracked per role and per backend under
-`.local/spend/<YYYY-MM-DD>/<role>-<backend>.json` using Manvi's
-`llm/budget` pricing catalog (with local models metered at zero cost) and
-enforces configurable daily caps before each HTTP attempt.
+Every charge from both roles is reserved, before each HTTP attempt, in one
+campaign ledger (`.local/gemini-campaign.json`, $25 in total). A backend with
+`daily_cap_usd` also reserves in `.local/spend/<role>-<backend>.json`, so its cap
+can only tighten the campaign limit. Known models use Manvi's price catalog, and
+an unknown one is charged a high ceiling unless the profile gives
+`input_usd_per_mtok` and `output_usd_per_mtok`. Servers on this computer are free
+unless the profile gives them rates.
 
 ---
 
@@ -42,7 +47,8 @@ and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)).
    `bedrock_credential`, `openaicompat_credential`). A credential-presence flag
    does not prove provider access.
 2. **Live multimodal discovery**: Run discovery against the synthetic bank
-   (using the active profile's `planner` or overriding with `--provider`):
+   (using the active profile's `planner`, or overriding it with `--provider`,
+   `--model` and `--base-url`):
 
    ```text
    ./build/jarvis discover --tenant north --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, and publish bank.balance at revision 1.'
@@ -51,7 +57,9 @@ and [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)).
 3. **Ordered observation/tool/result proof**: Inspect that run's desktop
    journal, masked frames, `discovery.json`, and public model session. Require:
    - `discovery.json` records exact `role: "planner"`, `provider`, `model`,
-     and `price_revision`.
+     and `price_revision`, with `live: true`. A run answered from the catalog
+     has `catalog_routed: true` and provider `catalog`; no model took part, so it
+     proves nothing about one.
    - In order: scoped screenshot; actual model tool decision; admitted and
      dispatched native execution; a fresh screenshot supplied as the tool
      result; and a subsequent actual model decision. An offered tool or a
@@ -90,7 +98,8 @@ or `lappi` Unix socket) before promoting it from shadow to primary.
    - Strict host-to-key binding: environment credentials (such as
      `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`,
      `OPENROUTER_API_KEY`) are only sent to their canonical provider hosts.
-     Custom endpoints require an explicit `key_env` or `jarvis.key.set`.
+     Custom endpoints require an explicit `key_env`, or `jarvis.key.set` with
+     that `endpoint`.
 2. **Rule-7 allowlist containment**: Verify under seeded UI faults that the
    decider can only select from the caller's allowlisted safe recovery targets
    (`Back`, `Dismiss`, or explicit decline). Any out-of-set choice, malformed

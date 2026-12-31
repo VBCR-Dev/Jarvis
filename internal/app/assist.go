@@ -132,6 +132,9 @@ func (a *App) deciderFor(opts AssistOptions) (DeciderConfig, error) {
 			break
 		}
 	}
+	if base.Provider == "" && strings.TrimSpace(opts.Provider) == "" {
+		return DeciderConfig{}, errors.New("the profile's decider is not a chat model; name an assist provider as well")
+	}
 	target, err := overrideTarget(base.target(), opts.Provider, opts.Model, opts.BaseURL)
 	if err != nil {
 		return DeciderConfig{}, err

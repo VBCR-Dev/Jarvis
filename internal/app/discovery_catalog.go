@@ -143,9 +143,9 @@ func (a *App) routeDiscoveryCatalog(application, task string, inputs map[string]
 	return res, nil
 }
 
-// findApprovedCapability returns the approved capability with this ID. Revisions
-// are free text with no order, so when several are approved the caller must name
-// one.
+// findApprovedCapability returns the approved revision of the capability with
+// this ID; the catalog keeps at most one approved at a time. A revision, when
+// given, must be that one.
 func (a *App) findApprovedCapability(application, id, revision string) (catalogRouteMatch, error) {
 	id = strings.TrimSpace(id)
 	revision = strings.TrimSpace(revision)
@@ -156,7 +156,6 @@ func (a *App) findApprovedCapability(application, id, revision string) (catalogR
 	if err != nil {
 		return catalogRouteMatch{}, err
 	}
-	var found []catalogRouteMatch
 	refusal := fmt.Errorf("capability %q not found in catalog", id)
 	for _, entry := range entries {
 		if entry.ID != id || (revision != "" && entry.Revision != revision) {
@@ -167,20 +166,9 @@ func (a *App) findApprovedCapability(application, id, revision string) (catalogR
 			refusal = err
 			continue
 		}
-		found = append(found, m)
+		return m, nil
 	}
-	switch len(found) {
-	case 0:
-		return catalogRouteMatch{}, refusal
-	case 1:
-		return found[0], nil
-	}
-	revisions := make([]string, len(found))
-	for i, m := range found {
-		revisions[i] = m.Entry.Revision
-	}
-	slices.Sort(revisions)
-	return catalogRouteMatch{}, fmt.Errorf("capability %q has several approved revisions (%s); name one", id, strings.Join(revisions, ", "))
+	return catalogRouteMatch{}, refusal
 }
 
 // reuseCatalogSteps prepares an approved capability's steps to be frozen into

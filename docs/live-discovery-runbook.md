@@ -56,6 +56,9 @@ leg below still needs a credential.
 
 ## Stage 2 — Live Gemini discovery
 
+This stage qualifies the default planner. For another one, pass its `--provider`
+and `--model`, set its key variable, and expect those names in `discovery.json`.
+
 ```sh
 ./build/jarvis discover --provider gemini --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes outputs and ladder rationale, and publish bank.balance at revision 1.'
