@@ -399,10 +399,11 @@ const manviTestTimeout = "-timeout=20m"
 //
 // The cache is also work no -timeout covers. With it on, the test binary logs
 // every file and variable it looks at, and once the tests have passed cmd/go
-// resolves each logged path again to key the result, printing nothing. ./serve
-// logs 2.8 million lines on Linux. That is the likely reason, not a proven one,
-// that this step was silent for 83 minutes after ./agent on a Windows runner,
-// where resolving a path costs far more, until the CI job's own limit.
+// resolves the logged paths again to key the result, printing nothing. ./serve
+// logs 2.5 million lines on Linux, and go test spent 13.6 s there between its
+// ok line and its end. That is the likely reason, not a proven one, that this
+// step was silent for 83 minutes after ./agent on a Windows runner, until the
+// CI job's own limit: it was not measured on Windows.
 const manviTestCount = "-count=1"
 
 // manviTestLimit bounds a whole step of Manvi's Go tests, because
