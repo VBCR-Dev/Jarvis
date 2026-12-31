@@ -41,6 +41,18 @@ func resolveIdleWait(flagValue time.Duration, goos string, interactive bool) (ti
 	return flagValue, nil
 }
 
+// validateIdleTimeout refuses a wait that ends before the idle time it waits
+// for could have passed.
+func validateIdleTimeout(timeout, idleWait time.Duration) error {
+	if timeout <= 0 || timeout > 5*time.Minute {
+		return errors.New("idle-timeout must be above 0 and at most 5m")
+	}
+	if timeout < idleWait {
+		return fmt.Errorf("idle-timeout %s is shorter than idle-wait %s", timeout, idleWait)
+	}
+	return nil
+}
+
 func parseDarwinHIDIdleTime(output string) (time.Duration, error) {
 	m := hidIdleTimePattern.FindStringSubmatch(output)
 	if len(m) != 2 {
@@ -54,6 +66,8 @@ func parseDarwinHIDIdleTime(output string) (time.Duration, error) {
 }
 
 func readDarwinHIDIdleTime(ctx context.Context) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	out, err := exec.CommandContext(ctx, "ioreg", "-c", "IOHIDSystem", "-d", "4").Output()
 	if err != nil {
 		return 0, err
@@ -66,10 +80,13 @@ func printOperatorChecklist(out io.Writer, goos string, interactive bool) {
 		return
 	}
 	fmt.Fprintln(out, "Pre-campaign qualification checklist:")
-	if !interactive {
-		fmt.Fprintln(out, "  1. Keep keyboard, mouse buttons, scroll wheel, and drags idle; the hardware input guard strictly refuses state-changing input.")
-	} else {
+	switch {
+	case interactive:
 		fmt.Fprintln(out, "  1. Interactive mode enabled: only interact with the terminal approval prompt when requested.")
+	case goos == "darwin":
+		fmt.Fprintln(out, "  1. Keep keyboard, mouse buttons, scroll wheel, and drags idle; the hardware input guard strictly refuses state-changing input.")
+	default:
+		fmt.Fprintln(out, "  1. Keep keyboard, mouse buttons, scroll wheel, and drags idle; nothing on this platform detects your input, so it would corrupt the run.")
 	}
 	fmt.Fprintln(out, "  2. Close or pause competing windows, notifications, and screen savers that could steal foreground focus.")
 	if goos == "darwin" {
@@ -98,6 +115,9 @@ func preCampaignIdleCheck(ctx context.Context, cfg idleCheckConfig, out io.Write
 		idle, err := readIdle(ctx)
 		if err != nil {
 			if errors.Is(err, errIdleProbeUnsupported) {
+				if out != nil {
+					fmt.Fprintf(out, "warning: desktop idle time cannot be read on %s; --idle-wait=%s was not enforced\n", cfg.GOOS, cfg.IdleWait)
+				}
 				return nil
 			}
 			if out != nil {

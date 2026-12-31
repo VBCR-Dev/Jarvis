@@ -85,3 +85,29 @@ func TestPreCampaignIdleCheckWaitsAndRefusesActiveDesktop(t *testing.T) {
 		}
 	})
 }
+
+func TestIdleTimeoutMustOutlastTheIdleWait(t *testing.T) {
+	for _, bad := range []time.Duration{-time.Second, 0, 2 * time.Second, 6 * time.Minute} {
+		if err := validateIdleTimeout(bad, 3*time.Second); err == nil {
+			t.Errorf("idle-timeout %s accepted for a 3s idle-wait", bad)
+		}
+	}
+	if err := validateIdleTimeout(15*time.Second, 3*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Only the macOS broker watches for a person's input; elsewhere the checklist
+// must not promise a guard, nor an explicit wait pass in silence.
+func TestIdleCheckSaysWhatThisPlatformDoesNotEnforce(t *testing.T) {
+	var out bytes.Buffer
+	err := preCampaignIdleCheck(context.Background(), idleCheckConfig{GOOS: "linux", IdleWait: 3 * time.Second}, &out, func(context.Context) (time.Duration, error) {
+		return 0, errIdleProbeUnsupported
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); strings.Contains(got, "guard strictly refuses") || !strings.Contains(got, "was not enforced") {
+		t.Fatalf("unexpected output on linux:\n%s", got)
+	}
+}

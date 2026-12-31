@@ -113,6 +113,9 @@ func run() (returnErr error) {
 	if err != nil {
 		return err
 	}
+	if err := validateIdleTimeout(*idleTimeout, resolvedIdleWait); err != nil {
+		return err
+	}
 	if flag.NArg() != 0 {
 		return errors.New("unexpected argument")
 	}
