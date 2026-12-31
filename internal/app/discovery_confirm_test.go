@@ -180,15 +180,17 @@ func TestUnprovenStepReachesTheModelAndClocksCountOnce(t *testing.T) {
 	if first.InferenceMS < 300 || first.Last.DispatchMS >= wait.Milliseconds() || first.Last.TotalMS < wait.Milliseconds() {
 		t.Fatalf("clocks after one step: %+v", first)
 	}
-	// Two more steps of the same answer.
+	// Two more steps of the same answer. They take as long as the machine needs,
+	// so the last one is held to the time that passed, which leaves out the wait.
+	began := time.Now()
 	for _, output := range []string{`"output":"balance"`, `"output":"again"`} {
 		if res := r.exec.execute(ctx, "desktop_step", json.RawMessage(strings.Replace(readBalanceStep, `"output":"balance"`, output, 1))); res.IsError {
 			t.Fatal(res.message())
 		}
 	}
 	last := r.entry.view.DiscoveryProgress.Clocks
-	if last.InferenceMS != first.InferenceMS || last.Last.TotalMS >= wait.Milliseconds() || last.Last.TransportMS >= wait.Milliseconds() {
-		t.Fatalf("one answer was counted again: %+v then %+v", first, last)
+	if passed := time.Since(began).Milliseconds(); last.InferenceMS != first.InferenceMS || last.Last.TotalMS > passed || last.Last.TransportMS > passed {
+		t.Fatalf("one answer was counted again: %+v then %+v in %d ms", first, last, passed)
 	}
 	// Nothing on the screen changed, so it is no proof.
 	if res := r.exec.execute(ctx, "capability_publish", json.RawMessage(publishBalance)); !res.IsError || !strings.Contains(res.Text, "do not repeat it") {
