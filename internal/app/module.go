@@ -241,12 +241,12 @@ func (a *App) Configure(r *serve.Router) error {
 				return evidence.Report{}, err
 			}
 			e.mu.Lock()
-			expected, finished := e.expected, e.view.Finished
+			expected, lock, finished := e.expected, e.lock, e.view.Finished
 			e.mu.Unlock()
 			if !finished {
 				return evidence.Report{}, errors.New("run is still active")
 			}
-			return evidence.Verify(ctx, expected)
+			return evidence.VerifyAgainstHeldOutLock(ctx, expected, lock)
 		}),
 		"jarvis.codegen": handler(func(_ context.Context, p struct {
 			CapabilityPath string `json:"capability_path"`

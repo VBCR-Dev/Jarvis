@@ -127,8 +127,8 @@ type Report struct {
 	Issues         []Issue           `json:"issues"`
 }
 type Request struct {
-	Binary, ContractPath, BundlePath, ArtifactsRoot, ContractSHA256, CapabilitySHA256, RunID, SessionID string
-	Epoch                                                                                               uint64
+	Binary, ContractPath, BundlePath, ArtifactsRoot, PolicyPath, ContractSHA256, CapabilitySHA256, RunID, SessionID string
+	Epoch                                                                                                           uint64
 }
 
 type boundedOutput struct {

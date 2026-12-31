@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Jarvis/internal/qualifybridge"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -95,6 +96,7 @@ func run() (returnErr error) {
 	tenants := flag.String("tenants", "north,south", "unique tenant list")
 	out := flag.String("out", "evidence/platform-stability.json", "new campaign report; existing path is refused")
 	boundaries := flag.Bool("check-boundaries", false, "check pure replay dependency boundary only")
+	compare := flag.String("compare", "", "comma-separated qualification report JSON paths to rank and filter via SelectAdmissibleFrontier")
 	scenario := flag.String("scenario", "balance", "balance, creation, denial, or injected fault")
 	interactive := flag.Bool("interactive", false, "request exact human approval from an attached terminal; default denies every risky action")
 	pid := flag.Uint("pid", 0, "attach to one existing synthetic bank; requires one explicit tenant and oracle-state")
@@ -103,6 +105,9 @@ func run() (returnErr error) {
 	flag.Parse()
 	if *boundaries {
 		return checkBoundaries()
+	}
+	if *compare != "" {
+		return compareReports(*compare, os.Stdout)
 	}
 	tenantNames, err := validateOptions(*count, *tenants, *scenario, *pid, *oracleState, *timeout)
 	if err != nil {
@@ -133,7 +138,7 @@ func run() (returnErr error) {
 	if err != nil {
 		return err
 	}
-	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank})
+	a, err := app.New(ctx, app.Config{Root: *root, Broker: *broker, Verifier: *verifier, Bank: *bank, VerifierSHA256: provenance.Files["verifier"].SHA256})
 	if err != nil {
 		return err
 	}
@@ -440,7 +445,8 @@ func summarize(r *report) {
 	for _, name := range r.Tenants {
 		r.MatrixComplete = r.MatrixComplete && len(seen[name]) == r.RequestedPerTenant && r.ByTenant[name].Attempted == r.RequestedPerTenant
 	}
-	r.Qualified = r.MatrixComplete && r.RequestedPerTenant >= 20 && len(r.Tenants) == 2 && r.Mode == "fresh_process" && r.Scenario == "balance" && r.Failed == 0 && r.Blocked == 0
+	candidate := dominanceTupleForReport("campaign", *r)
+	r.Qualified = len(evidence.SelectAdmissibleFrontier([]evidence.DominanceTuple{candidate})) == 1
 	r.OneSided95LowerBound = lowerBound(r.Passed, len(r.Results))
 	r.CampaignPassed = valid && len(r.Results) == len(r.Tenants)*r.RequestedPerTenant && r.ExpectedBehaviorPasses == len(r.Results)
 }
