@@ -1,2 +1,10 @@
+# Every text file is checked out with LF on every platform.
+#
+# Without this, a Windows checkout with core.autocrlf=true (the default of
+# Git for Windows, and so of the windows-latest runner) rewrites Go and text
+# files to CRLF, causing `gofmt -l` (the `go-fmt` step of `cmd/dev test`) and
+# LF-sensitive tooling to fail immediately.
+* text=auto eol=lf
+
 # Preserve exact terminal capture bytes, including CR and ANSI control codes.
 evidence/linux-*.txt -text -diff

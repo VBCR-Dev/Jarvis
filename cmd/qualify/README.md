@@ -14,6 +14,22 @@ Linux requires the logged-in X11 session. macOS permissions must belong to the
 actual process launch. Permission refusal, absent state, and unfinished bounded
 cancellation remain blocked; they do not count as success.
 
+## Idle-desktop operator checklist
+
+Before starting a campaign, `cmd/qualify` prints an operator checklist and, on
+macOS non-interactive runs, waits for at least 3 seconds of continuous HID idle
+time (`--idle-wait`, bounded by `--idle-timeout`, pass `--idle-wait=0` to skip):
+
+1. Keep keyboard, mouse buttons, scroll wheel, and drags idle during the run.
+   The macOS hardware input guard (`input_guard.rs`) strictly refuses
+   state-changing input (`keyboard`, `pointer_button`, `scroll`, `drag`) rather
+   than weakening safety to pass an active-desktop run.
+2. Close or pause competing windows, notifications, and screen savers that can
+   steal foreground focus.
+3. On macOS, verify Accessibility and Screen Recording permissions are granted
+   to the launching process or signed `JarvisWorkbench.app` (signed via
+   `JARVIS_MACOS_SIGN_IDENTITY` during `go run ./cmd/dev build`).
+
 ## Explicit human approval
 
 Creation and post-commit faults need a human at a terminal:
@@ -26,6 +42,17 @@ go run ./cmd/qualify --scenario commit-noop --interactive --n 1 --tenants north 
 go run ./cmd/qualify --scenario crash-after-commit --interactive --n 1 --tenants south \
   --run-timeout 3m --out evidence/crash-after-commit-south.json
 ```
+
+Before the first trial the command asks how approvals are given. Type `enable` to
+start an operator page on `127.0.0.1` behind a random bearer token printed to this
+terminal, `terminal` to type each approval here, or `cancel` to abort. The page
+also offers takeover, human acts and handback. A terminal campaign cancels a run
+that pauses, so `session-expired`, which needs a takeover, works only with
+`enable`.
+
+`--scenario visual-click` approves a click on a pixel anchor. The anchor in
+`examples/visual-click.json` is a generated placeholder; the scenario is refused
+until one captured on this host replaces it.
 
 The bank uses member `M-1001` and savings subaccount name `Qualification` in every
 fresh trial. The terminal prints the requested inputs, captured form, target,
@@ -50,6 +77,24 @@ creation/fault campaign. The `denial` scenario always denies. Overlay, missing
 and duplicate controls are observed and then safely cancelled; this command does
 not automatically dismiss overlays or resolve ambiguous targets.
 
+## Live Gemini scenarios
+
+`gemini-live` and `gemini-assist` need a Gemini credential in the environment and
+spend from the campaign ledger. Each is one staged run against the first tenant,
+not a stability matrix, and is never `qualified` as one.
+
+```sh
+go run ./cmd/qualify --scenario gemini-live --tenants north --run-timeout 5m --out evidence/gemini-live.json
+go run ./cmd/qualify --scenario gemini-assist --interactive --tenants north --run-timeout 5m --out evidence/gemini-assist.json
+```
+
+`gemini-live` discovers, continues the discovery, replays the published
+capability and verifies the replay. It asks nobody for approval. `gemini-assist`
+seeds an overlay and checks that a live model chose the recovery. A stage that
+could not be tried, for example without a credential, makes the report
+incomplete, not failed. Neither scenario has been run against the live service
+from this checkout.
+
 ## Independent outcomes
 
 The saved-state oracle is private to this executable and unavailable to discovery
@@ -66,10 +111,12 @@ Reports keep native workflow outcome separate from expected fault behavior:
 | `creation` | Explicit approval, completed/passed workflow and exactly one saved creation |
 | `denial` | Actual denial, cancelled workflow, no acceptance pass and unchanged saved seed |
 | `delay` | Delay actually observed, explicit approval, completed creation and exact saved state |
+| `session-expired` | Expired session actually observed, a person signs in again after takeover and hands back, explicit approval, completed creation and exact saved state |
+| `visual-click` | Explicit approval of the click on the captured anchor, completed/passed workflow and exactly one saved creation |
 | `overlay`, `missing-control`, `duplicate-control` | Fault visible in a complete observation, no approval, safe termination and unchanged seed |
 | `commit-noop` | Approved input was dispatched, the same action's post-observation shows no completion, no acceptance pass and no saved write |
-| `false-ack` | Approved input was dispatched, normal success UI acknowledgment observed, no acceptance pass and unchanged saved seed |
-| `crash-after-commit` | Approved input was dispatched, exactly one durable creation, and terminal `outcome_unknown` with no acceptance pass |
+| `false-ack` | Approved input was dispatched, normal success UI acknowledgment observed, the workflow and its evidence pass, and the saved-state oracle fails the trial because nothing was written |
+| `crash-after-commit`, `uncertain-delivery` | Approved input was dispatched, exactly one durable creation, terminal `outcome_unknown` with a matching `reconciliation.json`, and no acceptance pass |
 
 `expected_behavior_verified` can be true for a caught no-op or correctly unknown
 post-commit outcome; it never changes that run's failed/incomplete acceptance into
@@ -84,13 +131,23 @@ in this controlled setup do not establish independent production reliability.
 
 ## Reproducibility and checks
 
-Schema-3 reports include exact path, resolved path, size and SHA-256 bindings for
+Reports include exact path, resolved path, size and SHA-256 bindings for
 capability, acceptance contract, broker, bank, verifier and this executable.
 Bindings are checked before each trial; replacing an artifact stops later trials.
 Git revision and clean/dirty/unavailable source status are recorded when possible.
 A dirty source tree is allowed. Source revision is context; the executable hashes
 identify what was actually admitted. These hashes do not authenticate artifacts
 against a malicious writer racing the trusted local workspace.
+
+Schema 4 adds optional fields to schema 3, whose reports still load: per-trial
+phase `timings`, `rung_indexes` (which reviewed selector each target resolved on)
+and `recoveries`, and p50/p95/p99 `latency_percentiles`. A percentile is the nearest
+rank, so with 20 trials p95 and p99 are among the slowest one or two.
+
+A `balance` or `creation` campaign also updates the stability of the registered
+capability, which ranks it for `jarvis run`. When that cannot be stored, for
+example because the capability is not registered, the campaign only says so;
+`--apply-catalog` makes it an error.
 
 ```sh
 go test ./cmd/qualify

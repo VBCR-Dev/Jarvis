@@ -36,10 +36,11 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, _, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", nil, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := opened.Provider
 
 	e := &runEntry{
 		startedAt: time.Now().UTC(),
@@ -66,6 +67,16 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	registry := tools.NewRegistry(b)
+
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
 	params := []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}}
@@ -124,7 +135,7 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 		}
 		id := "step_" + string(rune('0'+actions))
 		target := "target_" + string(rune('0'+actions))
-		step, err := discoveryStepFromArgs(id, target, args, inputs)
+		step, err := discoveryStepFromArgs(id, target, args, ladder, binding.Profile, binding.Policy, inputs)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
@@ -368,5 +379,57 @@ func TestBudgetGetHostOpIsAdmittedAndServed(t *testing.T) {
 	}
 	if got.SoftCapNanoUSD != 25_000_000_000 || got.RemainingNanoUSD != 25_000_000_000 || got.PriceRevision != campaignPriceRevision {
 		t.Fatalf("unexpected budget response: %+v", got)
+	}
+}
+
+func TestDiscoveryTelemetryComputesCacheHitRateOnStepEndAndCompletion(t *testing.T) {
+	b := bus.New()
+	log := session.NewLog()
+	e := &runEntry{
+		startedAt: time.Now().UTC(),
+		view: RunView{
+			DiscoveryProgress: &DiscoveryProgress{
+				MaxModelSteps: discoveryMaxModelSteps,
+				MaxActions:    discoveryMaxActions,
+			},
+		},
+	}
+	if err := attachDiscoveryTelemetry(b, log, nil, e); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero denominator yields 0.
+	if got := discoveryUsageFromLLM(llm.Usage{}); got.CacheHitRate != 0 {
+		t.Fatalf("zero usage CacheHitRate = %v, want 0", got.CacheHitRate)
+	}
+
+	// Step 1: 1000 input, 0 cache read -> 0.0.
+	if _, err := log.Append(session.StepEnd, session.StepEndData{
+		Usage: llm.Usage{InputTokens: 1000, OutputTokens: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.view.DiscoveryProgress.Usage.CacheHitRate; got != 0 {
+		t.Fatalf("step 1 CacheHitRate = %v, want 0", got)
+	}
+
+	// Step 2: +200 input, +800 cache read -> cumulative 800 of 2000 = 0.4.
+	if _, err := log.Append(session.StepEnd, session.StepEndData{
+		Usage: llm.Usage{InputTokens: 1000, OutputTokens: 50, CacheReadTokens: 800},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.view.DiscoveryProgress.Usage
+	if got.InputTokens != 2000 || got.CacheReadTokens != 800 {
+		t.Fatalf("cumulative usage = %+v, want input=2000 cache_read=800", got)
+	}
+	if got.CacheHitRate < 0.3999 || got.CacheHitRate > 0.4001 {
+		t.Fatalf("step 2 CacheHitRate = %v, want 0.4", got.CacheHitRate)
+	}
+
+	// Final completion helper matches.
+	finalUsage := discoveryUsageFromLLM(llm.Usage{InputTokens: 2000, OutputTokens: 150, CacheReadTokens: 800})
+	if finalUsage.CacheHitRate < 0.3999 || finalUsage.CacheHitRate > 0.4001 {
+		t.Fatalf("final CacheHitRate = %v, want 0.4", finalUsage.CacheHitRate)
 	}
 }

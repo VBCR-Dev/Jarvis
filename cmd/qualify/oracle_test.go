@@ -143,7 +143,30 @@ func TestCommitNoopAndCrashRemainDistinctFromSuccessfulAcceptance(t *testing.T) 
 	if !expectedBehavior("commit-noop", noop, &item, faultErr, taskErr) || !item.FaultReached || item.Outcome != "failed" {
 		t.Fatal("expected no-op was converted into workflow success or lost")
 	}
-	crash := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Unknown}, Records: confirmedRecords()}
+	reconcileDir := t.TempDir()
+	rec := &app.Reconciliation{
+		Status:     "observed",
+		RunID:      "run-crash",
+		SessionID:  "sess-crash",
+		Epoch:      2,
+		ActionID:   "run:confirm",
+		Acceptance: "incomplete",
+	}
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reconcileDir, "reconciliation.json"), rawRec, 0600); err != nil {
+		t.Fatal(err)
+	}
+	crash := app.RunView{
+		RunID:          "run-crash",
+		Finished:       true,
+		EvidenceDir:    reconcileDir,
+		State:          workflow.State{RunID: "run-crash", SessionID: "sess-crash", Epoch: 2, Phase: workflow.Unknown},
+		Records:        confirmedRecords(),
+		Reconciliation: rec,
+	}
 	item = result{Verdict: "incomplete", Outcome: "blocked", ApprovedActionIDs: []string{"run:confirm"}}
 	faultErr, taskErr = scenarioOracles(writeOracle(t, independentState(true)), "north", "crash-after-commit", true)
 	if !expectedBehavior("crash-after-commit", crash, &item, faultErr, taskErr) || !item.FaultReached || item.Outcome != "blocked" {
@@ -157,6 +180,76 @@ func TestCommitNoopAndCrashRemainDistinctFromSuccessfulAcceptance(t *testing.T) 
 	item.ApprovedActionIDs = nil
 	if expectedBehavior("crash-after-commit", crash, &item, faultErr, taskErr) {
 		t.Fatal("crash flag substituted for actual approved input")
+	}
+}
+
+func TestUncertainCommitOracleRequiresPersistedIncompleteReconciliation(t *testing.T) {
+	for _, scenario := range []string{"crash-after-commit", "uncertain-delivery"} {
+		t.Run(scenario, func(t *testing.T) {
+			makeValid := func() (app.RunView, result) {
+				dir := t.TempDir()
+				rec := &app.Reconciliation{
+					Status:     "observed",
+					RunID:      "run-uncertain",
+					SessionID:  "sess-uncertain",
+					Epoch:      3,
+					ActionID:   "run:confirm",
+					Acceptance: "incomplete",
+				}
+				raw, err := json.Marshal(rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "reconciliation.json"), raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				v := app.RunView{
+					RunID:          "run-uncertain",
+					Finished:       true,
+					EvidenceDir:    dir,
+					State:          workflow.State{RunID: "run-uncertain", SessionID: "sess-uncertain", Epoch: 3, Phase: workflow.Unknown},
+					Records:        confirmedRecords(),
+					Reconciliation: rec,
+				}
+				i := result{Verdict: "incomplete", Outcome: "blocked", ApprovedActionIDs: []string{"run:confirm"}}
+				return v, i
+			}
+			faultErr, taskErr := scenarioOracles(writeOracle(t, independentState(true)), "north", scenario, true)
+			if faultErr != nil {
+				t.Fatal(faultErr)
+			}
+			v, i := makeValid()
+			if !expectedBehavior(scenario, v, &i, faultErr, taskErr) {
+				t.Fatalf("%s valid persisted reconciliation rejected", scenario)
+			}
+			cases := []struct {
+				name   string
+				mutate func(*app.RunView)
+			}{
+				{"missing reconciliation", func(v *app.RunView) { v.Reconciliation = nil }},
+				{"acceptance passed", func(v *app.RunView) { v.Reconciliation.Acceptance = "passed" }},
+				{"acceptance empty", func(v *app.RunView) { v.Reconciliation.Acceptance = "" }},
+				{"mismatched run_id", func(v *app.RunView) { v.Reconciliation.RunID = "other" }},
+				{"mismatched session_id", func(v *app.RunView) { v.Reconciliation.SessionID = "other" }},
+				{"mismatched epoch", func(v *app.RunView) { v.Reconciliation.Epoch++ }},
+				{"missing persisted file", func(v *app.RunView) { _ = os.Remove(filepath.Join(v.EvidenceDir, "reconciliation.json")) }},
+				{"persisted acceptance tampered", func(v *app.RunView) {
+					bad := *v.Reconciliation
+					bad.Acceptance = "passed"
+					raw, _ := json.Marshal(bad)
+					_ = os.WriteFile(filepath.Join(v.EvidenceDir, "reconciliation.json"), raw, 0600)
+				}},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					v, i := makeValid()
+					tc.mutate(&v)
+					if expectedBehavior(scenario, v, &i, faultErr, taskErr) {
+						t.Fatalf("%s accepted invalid reconciliation (%s)", scenario, tc.name)
+					}
+				})
+			}
+		})
 	}
 }
 func TestFaultObservationBeforeDispatchCannotQualifyCommitNoop(t *testing.T) {
@@ -173,7 +266,7 @@ func TestFaultObservationBeforeDispatchCannotQualifyCommitNoop(t *testing.T) {
 	}
 }
 func TestInputRetriesAreSeparateAndRemoveFirstAttemptSuccess(t *testing.T) {
-	obs, input := retryCounts([]computer.Record{{Event: &workflow.Event{Kind: "observe_failed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "window_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "unknown", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "accessibility_denied"}}})
+	obs, input := app.RetryCounts([]computer.Record{{Event: &workflow.Event{Kind: "observe_failed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "window_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "unknown", FailureCode: "state_changed"}}, {Event: &workflow.Event{Kind: "receipt", Delivery: "not_sent", FailureCode: "accessibility_denied"}}})
 	if obs != 1 || input != 2 {
 		t.Fatalf("retry counts: %d %d", obs, input)
 	}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func testFrameObservation(id, title string, pngBytes []byte) *computer.Observation {
@@ -19,8 +20,8 @@ func testFrameObservation(id, title string, pngBytes []byte) *computer.Observati
 		CapturedAtMillis: 1000,
 		TreeAtMillis:     900,
 		Complete:         true,
-		Window:           computer.Window{PID: 42, ID: 7, Title: title, ProcessIdentity: "bank", Foreground: true, Scale: 1},
-		Screenshot:       computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(pngBytes), Width: 100, Height: 80},
+		Surface:          computer.OSWindowSurface(computer.Window{PID: 42, ID: 7, Title: title, ProcessIdentity: "bank", Foreground: true, Scale: 1}),
+		Screenshot:       &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(pngBytes), Width: 100, Height: 80},
 	}
 }
 
@@ -91,9 +92,9 @@ func TestFrameLookupIndexedReplay(t *testing.T) {
 
 func TestFrameLookupIndexedDiscovery(t *testing.T) {
 	const totalFrames = 200
-	dir := t.TempDir()
-	journal := openTestJournal(t, dir)
-	journal.sync = func(*os.File) error { return nil }
+	rec := testRecorder(t)
+	rec.sync = func(*os.File) error { return nil }
+	dir := rec.dir
 
 	a, err := New(context.Background(), Config{Root: t.TempDir()})
 	if err != nil {
@@ -101,20 +102,20 @@ func TestFrameLookupIndexedDiscovery(t *testing.T) {
 	}
 	defer a.Close()
 
-	w := &discoveryWriter{journal: journal}
 	e := &runEntry{view: RunView{RunID: "discovery", EvidenceDir: dir}}
 	a.runs["discovery"] = e
+	sink := a.discoverySink(rec, e)
 
 	for i := range totalFrames {
 		obsID := fmt.Sprintf("disc-%04d", i)
 		png := []byte(fmt.Sprintf("disc-png-%04d", i))
-		rec := computer.Record{
+		record := computer.Record{
 			Kind:        "observation",
 			Stage:       "discovery_capture",
 			Epoch:       1,
 			Observation: testFrameObservation(obsID, fmt.Sprintf("Disc %d", i), png),
 		}
-		if err := w.record(e, rec); err != nil {
+		if err := sink(record); err != nil {
 			t.Fatalf("discovery record %d: %v", i, err)
 		}
 	}
@@ -214,9 +215,9 @@ func TestFrameLookupColdRunFallbackPopulatesIndex(t *testing.T) {
 
 func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 	t.Run("live_write", func(t *testing.T) {
-		dir := t.TempDir()
-		journal := openTestJournal(t, dir)
-		journal.sync = func(*os.File) error { return nil }
+		rec := testRecorder(t)
+		rec.sync = func(*os.File) error { return nil }
+		dir := rec.dir
 
 		a, err := New(context.Background(), Config{Root: t.TempDir()})
 		if err != nil {
@@ -224,14 +225,14 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		}
 		defer a.Close()
 
-		w := &discoveryWriter{journal: journal}
 		e := &runEntry{view: RunView{RunID: "dup-live", EvidenceDir: dir}}
 		a.runs["dup-live"] = e
+		sink := a.discoverySink(rec, e)
 
-		if err := w.record(e, computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "first", []byte("png-1"))}); err != nil {
+		if err := sink(computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "first", []byte("png-1"))}); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.record(e, computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "second", []byte("png-2"))}); err != nil {
+		if err := sink(computer.Record{Kind: "observation", Epoch: 1, Observation: testFrameObservation("dup", "second", []byte("png-2"))}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -239,8 +240,8 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Window.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
-			t.Fatalf("expected first duplicate frame, got title=%q", got.Window.Title)
+		if got.Surface.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
+			t.Fatalf("expected first duplicate frame, got title=%q", got.Surface.Title)
 		}
 	})
 
@@ -269,8 +270,8 @@ func TestFrameLookupDuplicateObservationIDTieBreaking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Window.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
-			t.Fatalf("expected first duplicate frame on cold scan, got title=%q", got.Window.Title)
+		if got.Surface.Title != "first" || got.Screenshot.Base64 != base64.StdEncoding.EncodeToString([]byte("png-1")) {
+			t.Fatalf("expected first duplicate frame on cold scan, got title=%q", got.Surface.Title)
 		}
 	})
 }
@@ -302,8 +303,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from missing file, got: %v", err)
 		}
-		if got.Window.Title != "recovered" {
-			t.Fatalf("got title %q, want recovered", got.Window.Title)
+		if got.Surface.Title != "recovered" {
+			t.Fatalf("got title %q, want recovered", got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-1"]
@@ -342,8 +343,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from corrupt file, got: %v", err)
 		}
-		if got.Window.Title != "good" {
-			t.Fatalf("got title %q, want good", got.Window.Title)
+		if got.Surface.Title != "good" {
+			t.Fatalf("got title %q, want good", got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-1"]
@@ -383,8 +384,8 @@ func TestFrameLookupRecoveryFromMissingCorruptOrMismatchedIndexedFile(t *testing
 		if err != nil {
 			t.Fatalf("expected recovery from mismatched observation ID, got: %v", err)
 		}
-		if got.ID != "obs-2" || got.Window.Title != "two" {
-			t.Fatalf("got (%q, %q), want (obs-2, two)", got.ID, got.Window.Title)
+		if got.ID != "obs-2" || got.Surface.Title != "two" {
+			t.Fatalf("got (%q, %q), want (obs-2, two)", got.ID, got.Surface.Title)
 		}
 		e.mu.Lock()
 		refreshed := e.frameIndex["obs-2"]
@@ -578,18 +579,17 @@ func TestFrameLookupFrameWrittenAfterScanIsFound(t *testing.T) {
 	})
 
 	t.Run("discovery_writer", func(t *testing.T) {
-		dir := t.TempDir()
-		journal := openTestJournal(t, dir)
-		journal.sync = func(*os.File) error { return nil }
+		recorder := testRecorder(t)
+		recorder.sync = func(*os.File) error { return nil }
 		a, err := New(context.Background(), Config{Root: t.TempDir()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer a.Close()
-		w := &discoveryWriter{journal: journal}
-		e := &runEntry{view: RunView{RunID: "disc-late", EvidenceDir: dir}}
+		e := &runEntry{view: RunView{RunID: "disc-late", EvidenceDir: recorder.dir}}
 		a.runs["disc-late"] = e
-		scanThenWrite(t, a, "disc-late", e, func(i int) error { return w.record(e, rec(i)) })
+		sink := a.discoverySink(recorder, e)
+		scanThenWrite(t, a, "disc-late", e, func(i int) error { return sink(rec(i)) })
 	})
 }
 
@@ -658,4 +658,47 @@ func BenchmarkFrameLookup(b *testing.B) {
 			}
 		}
 	})
+}
+
+// The view of a run that fell back keeps the first tier's records, so their
+// frames have to stay readable although the next tier has its own directory.
+func TestFramesOfAnEarlierTierStayReadable(t *testing.T) {
+	a, err := New(context.Background(), Config{Root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	first, second := testRecorder(t), testRecorder(t)
+	e := &runEntry{view: RunView{RunID: "tiers", EvidenceDir: first.dir}}
+	a.runs["tiers"] = e
+	observe := func(r *Recorder, id string) {
+		t.Helper()
+		if err := a.replaySink(r, e)(computer.Record{Kind: "observation", Stage: "observe", Epoch: 1, Observation: testFrameObservation(id, id, []byte("png-"+id))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(first, "obs-first")
+	raw, err := os.ReadFile("../../examples/balance.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := workflow.Compile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.startTier(tierPlan{name: "ui", program: program}, filepath.Join(a.cfg.Root, "not-made-yet"))
+	read := func(id string) {
+		t.Helper()
+		if o, err := a.frame(context.Background(), "tiers", id); err != nil || o.ID != id || o.Screenshot == nil {
+			t.Fatalf("frame %s: %+v, %v", id, o, err)
+		}
+	}
+	read("obs-first")
+	e.view.EvidenceDir = second.dir
+	observe(second, "obs-second")
+	read("obs-first")
+	read("obs-second")
+	if _, err := a.frame(context.Background(), "tiers", "obs-none"); !errors.Is(err, errFrameNotFound) {
+		t.Fatalf("unknown frame: %v", err)
+	}
 }

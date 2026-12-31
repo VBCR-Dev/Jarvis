@@ -8,12 +8,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 func TestExactReliabilityBound(t *testing.T) {
@@ -81,6 +84,11 @@ func TestValidateOptionsRejectsAmbiguousAttachmentAndDuplicateTenants(t *testing
 	if _, err := validateOptions(20, "north", "balance", 123, "state.json", time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	for _, scenario := range []string{"session-expired", "visual-click", "crash-after-commit", "uncertain-delivery"} {
+		if _, err := validateOptions(1, "north", scenario, 0, "", time.Minute); err != nil {
+			t.Fatalf("scenario %q was rejected: %v", scenario, err)
+		}
+	}
 }
 func TestUnexaminedOracleAndStatusCannotPass(t *testing.T) {
 	v := app.RunView{Finished: true, State: workflow.State{Phase: workflow.Completed}}
@@ -121,7 +129,8 @@ func TestReportPreservesFailureAndRefusesExistingPath(t *testing.T) {
 		t.Fatalf("failed record lost: %v", err)
 	}
 	info, err := os.Stat(p)
-	if err != nil || info.Mode().Perm() != 0600 {
+	// Windows has no owner-only mode bits: a writable file always reads 0666.
+	if err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("report mode: %v %v", info, err)
 	}
 }
@@ -180,5 +189,284 @@ func TestOracleDetectsSuccessfulUIWithChangedState(t *testing.T) {
 	}
 	if faultErr, _ := scenarioOracles(path, "north", "balance", false); faultErr == nil {
 		t.Fatal("changed backing state accepted independently of UI acknowledgment")
+	}
+}
+
+func TestValidateLinuxSessionAcceptsX11AndWaylandOnly(t *testing.T) {
+	for _, valid := range []string{"x11", "wayland", "Wayland", " X11 "} {
+		if err := validateLinuxSession("linux", valid); err != nil {
+			t.Fatalf("expected %q to be accepted on linux, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "tty", "mir", "headless"} {
+		if err := validateLinuxSession("linux", invalid); err == nil {
+			t.Fatalf("expected %q to be rejected on linux", invalid)
+		}
+	}
+	if err := validateLinuxSession("windows", ""); err != nil {
+		t.Fatalf("non-linux host should not require XDG_SESSION_TYPE: %v", err)
+	}
+	if err := validateLinuxSession("darwin", ""); err != nil {
+		t.Fatalf("darwin host should not require XDG_SESSION_TYPE: %v", err)
+	}
+}
+
+func TestQualificationBackendComesOnlyFromTheBrokerProbe(t *testing.T) {
+	probe := func(raw string) app.Diagnostic { return app.Diagnostic{Broker: json.RawMessage(raw)} }
+	for _, tc := range []struct {
+		name, raw, backend, state string
+	}{
+		{"wayland", `{"screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`, "xdg_portal_pipewire", "available"},
+		{"windows", `{"screen_capture":{"backend":"wgc_d3d11","state":"available"}}`, "wgc_d3d11", "available"},
+		{"pinned windows", `{"screen_capture":{"backend":"gdi_print_window","state":"not_tested"}}`, "gdi_print_window", "not_tested"},
+		{"no probe", "", "", ""},
+		{"malformed", "{", "", ""},
+	} {
+		if backend, state := brokerCapture(probe(tc.raw)); backend != tc.backend || state != tc.state {
+			t.Errorf("%s: brokerCapture = %q, %q; want %q, %q", tc.name, backend, state, tc.backend, tc.state)
+		}
+	}
+}
+
+func TestWaylandQualificationRequiresABrokerThatReportsThePortalBackend(t *testing.T) {
+	probe := func(raw string) app.Diagnostic { return app.Diagnostic{Broker: json.RawMessage(raw)} }
+	// What the pinned X11-only broker answers in a Wayland session.
+	pinned := probe(`{"session":"x11","screen_capture":{"backend":"x11_get_image","state":"unavailable"}}`)
+	portal := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"available"}}`)
+	portalDown := probe(`{"session":"wayland","screen_capture":{"backend":"xdg_portal_pipewire","state":"unavailable"}}`)
+	for name, diag := range map[string]app.Diagnostic{"pinned": pinned, "portal down": portalDown, "no probe": {}} {
+		if err := requireSessionBackend("linux", "wayland", diag); err == nil {
+			t.Errorf("%s: Wayland qualification was admitted without an available portal backend", name)
+		}
+	}
+	if err := requireSessionBackend("linux", " Wayland ", portal); err != nil {
+		t.Errorf("available portal backend was refused: %v", err)
+	}
+	if err := requireSessionBackend("linux", "x11", pinned); err != nil {
+		t.Errorf("X11 session was refused: %v", err)
+	}
+}
+
+func TestApplyStabilityToCatalogWiresQualifyReport(t *testing.T) {
+	root := t.TempDir()
+	rawCap, err := os.ReadFile(filepath.Join("..", "..", "examples", "balance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "examples"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	capPath := filepath.Join(root, "examples", "balance.json")
+	if err := os.WriteFile(capPath, rawCap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := app.New(context.Background(), app.Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	p, err := a.Compile(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := a.Catalog().Put(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	r := completeReport()
+	summarize(&r)
+	if err := applyStabilityToCatalog(a, "balance", r); err != nil {
+		t.Fatalf("applyStabilityToCatalog: %v", err)
+	}
+
+	got, err := a.Catalog().Get(e.ID, e.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Stability == nil || got.Stability.Runs != 40 || got.Stability.SuccessRate != 1.0 || got.Stability.FirstAttemptRate != 1.0 {
+		t.Fatalf("unexpected persisted qualify stability: %#v", got.Stability)
+	}
+}
+
+func TestSummarizeLatencyPercentilesDeterministic(t *testing.T) {
+	// Empty / unattempted report has nil LatencyPercentiles.
+	empty := report{Mode: "fresh_process", Scenario: "balance", RequestedPerTenant: 1, Tenants: []string{"north"}}
+	summarize(&empty)
+	if empty.LatencyPercentiles != nil {
+		t.Fatalf("expected nil percentiles for empty report, got %+v", empty.LatencyPercentiles)
+	}
+
+	// Single-trial report has identical p50/p95/p99 and >=95% phase attribution.
+	single := report{
+		Mode:               "fresh_process",
+		Scenario:           "balance",
+		RequestedPerTenant: 1,
+		Tenants:            []string{"north"},
+		Results: []result{
+			{
+				RunID:          "north-1",
+				Tenant:         "north",
+				Index:          1,
+				Attempted:      true,
+				Outcome:        "passed",
+				Phase:          workflow.Completed,
+				Verdict:        "passed",
+				OracleVerified: true,
+				LatencyMillis:  1000,
+				Timings: &trialTimings{
+					StartupMillis:                200,
+					WorkflowMillis:               620,
+					ObservationMillis:            500,
+					ResolutionMillis:             20,
+					DispatchMillis:               100,
+					DevCouncilVerificationMillis: 120,
+					OracleMillis:                 20,
+					VerificationMillis:           140,
+					TeardownMillis:               30,
+				},
+			},
+		},
+	}
+	summarize(&single)
+	if single.LatencyPercentiles == nil {
+		t.Fatal("expected percentiles for single-trial report")
+	}
+	wantSingle := latencyPercentiles{P50Millis: 1000, P95Millis: 1000, P99Millis: 1000}
+	if single.LatencyPercentiles.Total != wantSingle {
+		t.Fatalf("single total=%+v, want %+v", single.LatencyPercentiles.Total, wantSingle)
+	}
+	tm := single.Results[0].Timings
+	attributed := tm.StartupMillis + tm.ObservationMillis + tm.ResolutionMillis + tm.DispatchMillis + tm.VerificationMillis + tm.TeardownMillis
+	if float64(attributed)/float64(single.Results[0].LatencyMillis) < 0.95 {
+		t.Fatalf("phase attribution %d/%d < 95%%", attributed, single.Results[0].LatencyMillis)
+	}
+
+	// 40-trial report: nearest-rank indices for N=40 are p50=20th (idx 19), p95=38th (idx 37), p99=40th (idx 39).
+	r := completeReport()
+	for i := range r.Results {
+		v := int64(40 - i) // reverse order to verify sorting
+		r.Results[i].LatencyMillis = v * 100
+		r.Results[i].Timings = &trialTimings{
+			StartupMillis:      v * 10,
+			WorkflowMillis:     v * 65,
+			ObservationMillis:  v * 50,
+			ResolutionMillis:   v * 5,
+			DispatchMillis:     v * 10,
+			VerificationMillis: v * 15,
+			TeardownMillis:     v * 8,
+		}
+	}
+	summarize(&r)
+	lp := r.LatencyPercentiles
+	if lp == nil {
+		t.Fatal("expected percentiles for 40-trial report")
+	}
+	check := func(name string, got latencyPercentiles, mult int64) {
+		t.Helper()
+		want := latencyPercentiles{P50Millis: 20 * mult, P95Millis: 38 * mult, P99Millis: 40 * mult}
+		if got != want {
+			t.Fatalf("%s=%+v, want %+v", name, got, want)
+		}
+	}
+	check("total", lp.Total, 100)
+	check("startup", lp.Startup, 10)
+	check("observation", lp.Observation, 50)
+	check("resolution", lp.Resolution, 5)
+	check("dispatch", lp.Dispatch, 10)
+	check("verification", lp.Verification, 15)
+	check("teardown", lp.Teardown, 8)
+}
+
+// Zeros of trials and phases that never ran would make a failing campaign look
+// fast.
+func TestLatencyPercentilesLeaveOutWhatNeverRan(t *testing.T) {
+	lp := summarizeLatencyPercentiles([]result{
+		{Attempted: true, Outcome: "blocked", LatencyMillis: 1, Timings: &trialTimings{StartupMillis: 1}}, // refused at Start
+		{RunID: "a", Attempted: true, Outcome: "failed", LatencyMillis: 500, Timings: &trialTimings{StartupMillis: 100}},
+		{RunID: "b", Attempted: true, Outcome: "passed", LatencyMillis: 1000, Timings: &trialTimings{StartupMillis: 200, ObservationMillis: 600, VerificationMillis: 90}},
+	})
+	if lp == nil || lp.Total.P50Millis != 500 || lp.Startup.P50Millis != 100 || lp.Observation.P50Millis != 600 || lp.Verification.P50Millis != 90 || lp.Dispatch.P50Millis != 0 {
+		t.Fatalf("%+v", lp)
+	}
+	if lp = summarizeLatencyPercentiles([]result{{Attempted: true, LatencyMillis: 1}}); lp != nil {
+		t.Fatalf("no trial ran: %+v", lp)
+	}
+}
+
+func TestQualificationReportBackwardCompatibleWithSchemaV3(t *testing.T) {
+	raw, err := os.ReadFile("../../evidence/macos-guard-partition-40.json")
+	if err != nil {
+		t.Fatalf("read v3 fixture: %v", err)
+	}
+	var got report
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal v3 report: %v", err)
+	}
+	if got.SchemaVersion != 3 {
+		t.Fatalf("expected v3 fixture schema_version=3, got %d", got.SchemaVersion)
+	}
+	if len(got.Results) != 40 {
+		t.Fatalf("expected 40 results in v3 fixture, got %d", len(got.Results))
+	}
+	if got.Results[0].Timings != nil {
+		t.Fatalf("expected nil timings on v3 fixture result, got %+v", got.Results[0].Timings)
+	}
+	summarize(&got)
+	if got.LatencyPercentiles == nil || got.LatencyPercentiles.Total.P50Millis <= 0 {
+		t.Fatalf("expected total latency percentiles from v3 fixture, got %+v", got.LatencyPercentiles)
+	}
+}
+
+func TestTrialRungsAndRecoveriesReachTheCatalog(t *testing.T) {
+	observed := func(target string, tried int, rung *int) computer.Record {
+		return computer.Record{Kind: "event", Event: &workflow.Event{Kind: "observed", Observation: workflow.Observation{Complete: true, Matches: 1, Target: target, StrategyIndex: tried, LadderRung: rung}}}
+	}
+	compiled := 2
+	rungs, recoveries := app.RungCounts([]computer.Record{
+		observed("member_id", 0, nil),
+		{Kind: "action_started", ActionID: "r1:s1", RecoveryID: "dismiss_session_notice"},
+		// Learned hints tried the third reviewed rung first.
+		observed("balance_field", 0, &compiled),
+	})
+	if len(rungs) != 2 || rungs[0] != 0 || rungs[1] != 2 || recoveries != 1 {
+		t.Fatalf("RungCounts = %v, %d; want [0 2], 1", rungs, recoveries)
+	}
+	raw, err := json.Marshal(report{Passed: 2, FirstAttemptSuccesses: 2, Results: []result{
+		{Outcome: "passed", Recoveries: recoveries, RungIndexes: rungs},
+		{Outcome: "passed", RungIndexes: []int{0, 0}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stability, err := catalog.ParseQualifyReport(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stability.MeanRungIndex != 0.5 || stability.RecoveriesPerRun != 0.5 {
+		t.Fatalf("unexpected stability: %+v", stability)
+	}
+}
+
+func TestOnlyAnUnlinkedEngineDoesNotStopACampaign(t *testing.T) {
+	check := func(id, status string) app.DiagnosticCheck {
+		return app.DiagnosticCheck{ID: id, Label: id, Scope: app.DiagnosticScopeCore, Status: status}
+	}
+	unlinked := app.Diagnostic{Gusset: "not_linked", Checks: []app.DiagnosticCheck{check("gusset", app.DiagnosticStatusFail), check("binaries", app.DiagnosticStatusPass)}}
+	if err := hostReady(unlinked); err != nil {
+		t.Fatal(err)
+	}
+	broken := unlinked
+	broken.Checks = append([]app.DiagnosticCheck{check("broker_probe", app.DiagnosticStatusFail)}, broken.Checks...)
+	if err := hostReady(broken); err == nil || !strings.Contains(err.Error(), "broker_probe") {
+		t.Fatalf("a failed broker probe passed: %v", err)
+	}
+	faulty := app.Diagnostic{Gusset: "failed: panic", Checks: []app.DiagnosticCheck{check("gusset", app.DiagnosticStatusFail)}}
+	if hostReady(faulty) == nil || hostReady(app.Diagnostic{}) == nil {
+		t.Fatal("a failed self-test, or a report without checks, passed")
 	}
 }

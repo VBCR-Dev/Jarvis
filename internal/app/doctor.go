@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 )
 
 const (
@@ -14,6 +16,8 @@ const (
 
 	DiagnosticScopeCore      = "core"
 	DiagnosticScopeDiscovery = "discovery"
+
+	expectedBrokerProtocolVersion = 1
 )
 
 // DiagnosticCheck is one structured readiness check reported by App.Doctor.
@@ -27,9 +31,10 @@ type DiagnosticCheck struct {
 }
 
 type brokerProbePayload struct {
-	Platform      string `json:"platform"`
-	Session       string `json:"session"`
-	Accessibility struct {
+	ProtocolVersion *int   `json:"protocol_version,omitempty"`
+	Platform        string `json:"platform"`
+	Session         string `json:"session"`
+	Accessibility   struct {
 		Backend             string `json:"backend"`
 		State               string `json:"state"`
 		AccessKitActivation string `json:"accesskit_activation"`
@@ -51,7 +56,7 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, probeCheck)
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
-	checks = append(checks, checkGeminiCredential(d))
+	checks = append(checks, checkProfileCredentials(d)...)
 
 	ready := true
 	for _, c := range checks {
@@ -66,7 +71,52 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 }
 
 func checkBinaries(d Diagnostic) DiagnosticCheck {
+	if d.CompatError != "" {
+		return DiagnosticCheck{
+			ID:          "binaries",
+			Label:       "Native binaries",
+			Scope:       DiagnosticScopeCore,
+			Status:      DiagnosticStatusFail,
+			Detail:      fmt.Sprintf("Compatibility verifier failed closed: %s", d.CompatError),
+			Remediation: "Install or update `dc-compat` from the matching DevCouncil release, then re-run doctor.",
+		}
+	}
 	required := []string{"broker", "bank", "verifier"}
+	if len(d.BinaryCompat) > 0 {
+		var issues []string
+		var remediations []string
+		for _, name := range required {
+			res, ok := d.BinaryCompat[name]
+			if !ok {
+				issues = append(issues, fmt.Sprintf("%s: no compatibility result returned", name))
+				continue
+			}
+			if !res.OK {
+				msg := fmt.Sprintf("%s (%s): %s", name, res.Status, res.Detail)
+				for _, m := range res.Mismatches {
+					msg += fmt.Sprintf(" [%s: expected=%v reported=%v]", m.Field, m.Expected, m.Reported)
+				}
+				issues = append(issues, msg)
+				if res.Remediation != "" && !slices.Contains(remediations, res.Remediation) {
+					remediations = append(remediations, res.Remediation)
+				}
+			}
+		}
+		if len(issues) > 0 {
+			remediation := strings.Join(remediations, " ")
+			if remediation == "" {
+				remediation = "Rebuild the incompatible binaries from the Jarvis repository root with `go run ./cmd/dev build`."
+			}
+			return DiagnosticCheck{
+				ID:          "binaries",
+				Label:       "Native binaries",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusFail,
+				Detail:      strings.Join(issues, "; "),
+				Remediation: remediation,
+			}
+		}
+	}
 	var missing []string
 	for _, name := range required {
 		if !d.Binaries[name] {
@@ -79,7 +129,7 @@ func checkBinaries(d Diagnostic) DiagnosticCheck {
 			Label:  "Native binaries",
 			Scope:  DiagnosticScopeCore,
 			Status: DiagnosticStatusPass,
-			Detail: "broker, bank, and verifier binaries are present.",
+			Detail: "broker, bank, and verifier binaries are present and schema-compatible.",
 		}
 	}
 	return DiagnosticCheck{
@@ -97,32 +147,42 @@ func checkGusset(d Diagnostic) DiagnosticCheck {
 	case "ok":
 		return DiagnosticCheck{
 			ID:     "gusset",
-			Label:  "Policy engine (gusset)",
+			Label:  "FFI runtime (gusset)",
 			Scope:  DiagnosticScopeCore,
 			Status: DiagnosticStatusPass,
-			Detail: "In-process policy engine self-test passed.",
+			Detail: "Go-Rust FFI runtime self-test passed.",
 		}
 	case "not_linked":
+		if platform := normalizedPlatform(d.Platform); platform == "linux" || platform == "darwin" {
+			return DiagnosticCheck{
+				ID:          "gusset",
+				Label:       "FFI runtime (gusset)",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusFail,
+				Detail:      "Go-Rust FFI runtime is not linked in this Unix build, so text a person asks Jarvis to type cannot be scanned and is refused.",
+				Remediation: "Build the host with `go run ./cmd/dev build`, which links libgusset with CGO_ENABLED=1.",
+			}
+		}
 		return DiagnosticCheck{
 			ID:          "gusset",
-			Label:       "Policy engine (gusset)",
+			Label:       "FFI runtime (gusset)",
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusWarn,
-			Detail:      "In-process policy engine is not linked in this cgo-off build.",
-			Remediation: "This is expected for standard cgo-off builds. Build with CGO_ENABLED=1 and libgusset to enable the in-process engine.",
+			Detail:      "Go-Rust FFI runtime is not linked in this cgo-off build.",
+			Remediation: "This is expected on Windows, which Gusset does not support yet: live policy decisions run in Go fnmatch, and text a person asks Jarvis to type is refused.",
 		}
 	default:
 		detail := d.Gusset
 		if detail == "" {
-			detail = "Policy engine status unavailable."
+			detail = "FFI runtime status unavailable."
 		}
 		return DiagnosticCheck{
 			ID:          "gusset",
-			Label:       "Policy engine (gusset)",
+			Label:       "FFI runtime (gusset)",
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusFail,
 			Detail:      detail,
-			Remediation: "Rebuild the linked libgusset library and verify it with `jarvis gusset-check`.",
+			Remediation: "Rebuild the linked libgusset library and verify the Go-Rust FFI runtime self-test with `jarvis gusset-check`.",
 		}
 	}
 }
@@ -156,6 +216,16 @@ func checkBrokerProbe(d Diagnostic) (brokerProbePayload, DiagnosticCheck, bool) 
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusFail,
 			Detail:      fmt.Sprintf("Native broker probe returned invalid JSON: %v", err),
+			Remediation: "Rebuild the native broker binary with `go run ./cmd/dev build`.",
+		}, false
+	}
+	if probe.ProtocolVersion != nil && *probe.ProtocolVersion != expectedBrokerProtocolVersion {
+		return brokerProbePayload{}, DiagnosticCheck{
+			ID:          "broker_probe",
+			Label:       "Native broker probe",
+			Scope:       DiagnosticScopeCore,
+			Status:      DiagnosticStatusFail,
+			Detail:      fmt.Sprintf("Native broker protocol_version=%d (expected %d).", *probe.ProtocolVersion, expectedBrokerProtocolVersion),
 			Remediation: "Rebuild the native broker binary with `go run ./cmd/dev build`.",
 		}, false
 	}
@@ -346,15 +416,54 @@ func accessibilityRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Accessibility and enable JarvisWorkbench.app (or your terminal for CLI runs), then click Re-check."
 	case "linux":
-		return "Enable AT-SPI accessibility in your X11 session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
+		return "Enable AT-SPI accessibility in your desktop session (for example `gsettings set org.gnome.desktop.interface toolkit-accessibility true` and `GTK_MODULES=gail:atk-bridge`) and ensure the session D-Bus/AT-SPI bus is running."
 	case "windows":
-		return "Run Jarvis in an interactive Windows desktop session with UI Automation enabled."
+		return "Run Jarvis in an interactive Windows desktop session with Windows UI Automation (UIA) enabled."
 	default:
 		return "Enable host accessibility support for Jarvis and re-run doctor."
 	}
 }
 
+// checkScreenCapture words the check for the backend the broker reports. The
+// portal/PipeWire and WGC branches run only for a broker that names those
+// backends itself; the pinned Manvi broker reports x11_get_image and
+// gdi_print_window and gets the messages for those.
 func checkScreenCapture(platform string, probe brokerProbePayload, probeOK bool) DiagnosticCheck {
+	plat := normalizedPlatform(platform)
+	if probeOK {
+		session := strings.ToLower(strings.TrimSpace(probe.Session))
+		backend := strings.ToLower(strings.TrimSpace(probe.ScreenCapture.Backend))
+		if plat == "linux" && (session == "wayland" || backend == "xdg_portal_pipewire") {
+			waylandSpec := screenCaptureCheckSpec
+			waylandSpec.platforms = map[string]permissionPlatformRule{
+				"linux": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Wayland portal/PipeWire window capture is available.",
+					failDefault: "Wayland portal/PipeWire window capture is unavailable.",
+					failFormat:  "Wayland portal/PipeWire window capture state is %s.",
+				},
+			}
+			waylandSpec.remediation = func(string) string {
+				return "Ensure xdg-desktop-portal (ScreenCast and RemoteDesktop) and PipeWire are running in your Wayland desktop session, or run inside an X11 session with DISPLAY set."
+			}
+			return evaluatePermissionCheck(waylandSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+		if plat == "windows" && backend == "wgc_d3d11" {
+			wgcSpec := screenCaptureCheckSpec
+			wgcSpec.remediation = func(string) string {
+				return "Run Jarvis in an interactive Windows desktop session where Windows Graphics Capture (WGC/D3D11) is permitted."
+			}
+			wgcSpec.platforms = map[string]permissionPlatformRule{
+				"windows": {
+					readyStates: defaultReadyStates,
+					passDetail:  "Windows Graphics Capture (WGC/D3D11) is available.",
+					failDefault: "Windows Graphics Capture (WGC/D3D11) is unavailable.",
+					failFormat:  "Windows Graphics Capture (WGC/D3D11) state is %s.",
+				},
+			}
+			return evaluatePermissionCheck(wgcSpec, platform, probe.ScreenCapture.State, probeOK)
+		}
+	}
 	return evaluatePermissionCheck(screenCaptureCheckSpec, platform, probe.ScreenCapture.State, probeOK)
 }
 
@@ -363,12 +472,57 @@ func screenCaptureRemediation(platform string) string {
 	case "darwin":
 		return "Open System Settings > Privacy & Security > Screen & System Audio Recording and enable JarvisWorkbench.app (or your terminal for CLI runs), restart the app if prompted, then click Re-check."
 	case "linux":
-		return "Run Jarvis inside an X11 desktop session with DISPLAY set (Wayland sessions are not supported for native window capture)."
+		return "Run Jarvis inside an X11 desktop session with DISPLAY set (the pinned native broker does not support window capture in Wayland sessions)."
 	case "windows":
 		return "Run Jarvis in an interactive Windows desktop session where window capture is permitted."
 	default:
 		return "Grant screen capture permissions for Jarvis and re-run doctor."
 	}
+}
+
+func checkProfileCredentials(d Diagnostic) []DiagnosticCheck {
+	if len(d.ProviderCredentials) == 0 {
+		return []DiagnosticCheck{checkGeminiCredential(d)}
+	}
+	if len(d.ProviderCredentials) == 1 {
+		if _, onlyGemini := d.ProviderCredentials[ProviderGemini]; onlyGemini {
+			return []DiagnosticCheck{checkGeminiCredential(d)}
+		}
+	}
+	providers := make([]string, 0, len(d.ProviderCredentials))
+	for prov := range d.ProviderCredentials {
+		providers = append(providers, prov)
+	}
+	slices.Sort(providers)
+	checks := make([]DiagnosticCheck, 0, len(providers))
+	for _, prov := range providers {
+		if prov == ProviderGemini {
+			checks = append(checks, checkGeminiCredential(d))
+			continue
+		}
+		label := llmrouter.Label(prov)
+		check := DiagnosticCheck{
+			ID:     sanitizeLedgerKey(prov) + "_credential",
+			Label:  label + " credential",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
+		}
+		switch {
+		case !d.ProviderCredentials[prov]:
+			check.Status = DiagnosticStatusWarn
+			check.Detail = fmt.Sprintf("%s credential is not configured for the endpoint in the model profile.", label)
+			check.Remediation = fmt.Sprintf("Call jarvis.key.set with provider=%q (and endpoint, when it is not the vendor's own), or name a key_env in the profile.", prov)
+			if hint := llmrouter.EnvHint(prov); hint != "" {
+				check.Remediation += fmt.Sprintf(" The vendor's own host also accepts %s.", hint)
+			}
+		case llmrouter.IsLocal(prov) || prov == DeciderKindLappi:
+			check.Detail = fmt.Sprintf("%s runs on this machine and needs no credential.", label)
+		default:
+			check.Detail = fmt.Sprintf("%s credential is configured.", label)
+		}
+		checks = append(checks, check)
+	}
+	return checks
 }
 
 func checkGeminiCredential(d Diagnostic) DiagnosticCheck {

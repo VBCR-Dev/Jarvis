@@ -108,6 +108,13 @@ func TestUpstreamPinsMustAgree(t *testing.T) {
 	if err := checkUpstreamPinsAgree(manvi, dc, pins); err != nil {
 		t.Fatalf("agreeing pins refused: %v", err)
 	}
+	// A Windows clone made with core.autocrlf=true ends every line in CRLF.
+	write(manvi, "scripts/module-pins.txt", strings.ReplaceAll(modulePins(d, g), "\n", "\r\n"))
+	write(dc, ".github/actions/setup-gusset/action.yml", "      with:\r\n        ref: "+g+"\r\n")
+	if err := checkUpstreamPinsAgree(manvi, dc, pins); err != nil {
+		t.Fatalf("agreeing pins with CRLF line endings refused: %v", err)
+	}
+	write(dc, ".github/actions/setup-gusset/action.yml", "        ref: "+g+"\n")
 	stale := "b6f5200bfff4730e4e5268bead7e743d684cb67e"
 	write(manvi, "scripts/module-pins.txt", modulePins(d, stale))
 	if err := checkUpstreamPinsAgree(manvi, dc, pins); err == nil || !strings.Contains(err.Error(), "module-pins.txt pins gusset") {

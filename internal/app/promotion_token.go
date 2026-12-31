@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -13,9 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/filelock"
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -148,8 +152,8 @@ func refuseKeyInsideLocal(absKey, workspaceRoot string) error {
 	if isUnderLocal(absKey, absRoot) {
 		return errors.New("private signing keys must not be stored inside the workspace .local/ directory")
 	}
-	resolvedRoot, rootErr := filepath.EvalSymlinks(absRoot)
-	resolvedKey, keyErr := filepath.EvalSymlinks(absKey)
+	resolvedRoot, rootErr := realpath.Resolve(absRoot)
+	resolvedKey, keyErr := realpath.Resolve(absKey)
 	if rootErr == nil && keyErr == nil && isUnderLocal(resolvedKey, resolvedRoot) {
 		return errors.New("private signing keys must not be stored inside the workspace .local/ directory")
 	}
@@ -408,7 +412,8 @@ func (a *App) FindCatalogEntry(id, revision string) (catalog.Entry, error) {
 
 // PromoteCatalogWithToken verifies an offline human-signed approval token
 // against the workspace trust store and registered catalog entry, promotes
-// the entry, and atomically appends a human-authorized promotion record.
+// the entry, and atomically appends a promotion record. The record names this
+// App's operator, so a promotion made in yolo mode stays the agent's.
 // Any verification failure returns a *TokenVerificationError without modifying
 // the catalog or .local/promotions/<id>.json.
 func (a *App) PromoteCatalogWithToken(id, revision, tokenPath, approversPath string) (Promotion, error) {
@@ -434,23 +439,41 @@ func (a *App) PromoteCatalogWithToken(id, revision, tokenPath, approversPath str
 	if err != nil {
 		return Promotion{}, err
 	}
-	return a.recordPromotion(entry, "", tok.KeyID, tokenSHA)
+	return a.recordPromotion(a.ctx, entry, a.cfg.Operator, tok.KeyID, tokenSHA)
 }
 
 // PromoteCatalogInteractive promotes a registered catalog entry after
-// interactive human confirmation at a terminal, leaving promoted_by empty.
+// interactive human confirmation at a terminal.
 func (a *App) PromoteCatalogInteractive(id, revision string) (Promotion, error) {
 	entry, err := a.FindCatalogEntry(id, revision)
 	if err != nil {
 		return Promotion{}, err
 	}
-	return a.recordPromotion(entry, "", "", "")
+	return a.recordPromotion(a.ctx, entry, a.cfg.Operator, "", "")
 }
 
-func (a *App) recordPromotion(entry catalog.Entry, promotedBy, approverKeyID, tokenSHA string) (Promotion, error) {
-	if err := a.Catalog().Promote(entry.ID, entry.Revision, entry.SHA256); err != nil {
-		return Promotion{}, err
+const (
+	promotionLockWait = 10 * time.Second
+	// maxPromotionRecords keeps a history well inside the size history reads. A
+	// revision whose record is dropped has to be promoted again.
+	maxPromotionRecords = 1000
+)
+
+// recordPromotion promotes entry and records who did. It is the only way Jarvis
+// moves the catalog to approved.
+//
+// The record is written first, under a lock shared with every other Jarvis
+// process on this root. An approval without its record would leave nothing to say
+// that an agent made it; a record without its approval admits nothing.
+func (a *App) recordPromotion(ctx context.Context, entry catalog.Entry, promotedBy, approverKeyID, tokenSHA string) (Promotion, error) {
+	path := filepath.Join(a.cfg.Root, ".local", "promotions", entry.ID+".json")
+	lockCtx, cancel := context.WithTimeout(ctx, promotionLockWait)
+	defer cancel()
+	unlock, err := filelock.Lock(lockCtx, path+".lock")
+	if err != nil {
+		return Promotion{}, fmt.Errorf("promotion history of %s: %w", entry.ID, err)
 	}
+	defer unlock()
 	history, err := a.history(entry.ID)
 	if err != nil {
 		return Promotion{}, err
@@ -464,8 +487,16 @@ func (a *App) recordPromotion(entry catalog.Entry, promotedBy, approverKeyID, to
 		ApproverKeyID: approverKeyID,
 		TokenSHA256:   tokenSHA,
 	}
-	history = append(history, record)
-	if err := writeJSON(filepath.Join(a.cfg.Root, ".local", "promotions", entry.ID+".json"), history); err != nil {
+	updated := append(slices.Clone(history), record)
+	if err := writeJSON(path, updated[max(0, len(updated)-maxPromotionRecords):]); err != nil {
+		return Promotion{}, err
+	}
+	if err := a.Catalog().Promote(entry.ID, entry.Revision, entry.SHA256); err != nil {
+		if promotedBy == "" && !errors.Is(err, catalog.ErrPublishedUnsynced) {
+			// Nothing was promoted, so the history must not say a person did. An
+			// agent's record stays: it can only refuse.
+			err = errors.Join(err, writeJSON(path, history))
+		}
 		return Promotion{}, err
 	}
 	return record, nil

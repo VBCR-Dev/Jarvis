@@ -64,21 +64,23 @@ type watchOptions struct {
 
 // runEvent is one --events line.
 type runEvent struct {
-	Event         string                 `json:"event"`
-	RunID         string                 `json:"run_id"`
-	Phase         string                 `json:"phase,omitempty"`
-	Epoch         uint64                 `json:"epoch,omitempty"`
-	ActionID      string                 `json:"action_id,omitempty"`
-	ObservationID string                 `json:"observation_id,omitempty"`
-	Controller    string                 `json:"controller,omitempty"`
-	Reason        string                 `json:"reason,omitempty"`
-	Decision      string                 `json:"decision,omitempty"`
-	Code          string                 `json:"code,omitempty"`
-	Category      string                 `json:"category,omitempty"`
-	Answer        string                 `json:"answer,omitempty"`
-	Path          string                 `json:"path,omitempty"`
-	Progress      *app.DiscoveryProgress `json:"progress,omitempty"`
-	Run           *app.RunView           `json:"run,omitempty"`
+	Event         string `json:"event"`
+	RunID         string `json:"run_id"`
+	Phase         string `json:"phase,omitempty"`
+	Epoch         uint64 `json:"epoch,omitempty"`
+	ActionID      string `json:"action_id,omitempty"`
+	ObservationID string `json:"observation_id,omitempty"`
+	Controller    string `json:"controller,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	Code          string `json:"code,omitempty"`
+	Category      string `json:"category,omitempty"`
+	// Detail is what a step that waits for approval would do.
+	Detail   []string               `json:"detail,omitempty"`
+	Answer   string                 `json:"answer,omitempty"`
+	Path     string                 `json:"path,omitempty"`
+	Progress *app.DiscoveryProgress `json:"progress,omitempty"`
+	Run      *app.RunView           `json:"run,omitempty"`
 }
 
 // controlEvent acknowledges one answer line. Sent means the control reached
@@ -268,7 +270,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 					return err
 				}
 				if atHumanGate(v.State.Phase) {
-					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}
+					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Detail: v.PendingDetail}
 					if err := cancelAtGate(v.State.Epoch); err != nil {
 						return err
 					}
@@ -452,7 +454,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 			}
 			if !o.events {
 				if linesClosed {
-					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID}
+					gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Detail: v.PendingDetail}
 					if err := cancelAtGate(v.State.Epoch); err != nil {
 						return err
 					}
@@ -461,7 +463,7 @@ func watchRun(ctx context.Context, h runHost, id string, o watchOptions) error {
 				fmt.Fprint(o.stderr, formatGatePrompt(v))
 				continue
 			}
-			gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason}
+			gate = &runEvent{Event: "needs_human", RunID: id, Phase: string(v.State.Phase), Epoch: v.State.Epoch, ActionID: v.PendingActionID, ObservationID: v.State.Observation.ID, Controller: v.Controller, Reason: v.State.Reason, Detail: v.PendingDetail}
 			if answering && !stdinClosed {
 				gate.Answer = "stdin"
 			}
@@ -595,8 +597,9 @@ func operatorLine(ctx context.Context, h runHost, id, text string, o watchOption
 }
 
 // formatGatePrompt renders the interactive prompt shown on stderr at a human
-// gate, enriching the raw gate header with pending step, target selector, and
-// selector match diagnostics whenever available on the RunView.
+// gate, enriching the raw gate header with the pending step, what it will do,
+// its target selector, and selector match diagnostics whenever available on the
+// RunView.
 func formatGatePrompt(v app.RunView) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: action=%s observation=%s epoch=%d controller=%s reason=%s\n", v.State.Phase, v.PendingActionID, v.State.Observation.ID, v.State.Epoch, v.Controller, v.State.Reason)
@@ -618,6 +621,9 @@ func formatGatePrompt(v app.RunView) string {
 		}
 		if len(stepParts) > 0 {
 			fmt.Fprintf(&b, "  step: %s\n", strings.Join(stepParts, " "))
+		}
+		for _, line := range app.StepDetail(step) {
+			fmt.Fprintf(&b, "  %s\n", line)
 		}
 
 		if step.Target != "" {

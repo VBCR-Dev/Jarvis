@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/childenv"
+	"github.com/bharathvbcr/Jarvis/internal/procexit"
 )
 
 type ownedBank struct {
@@ -49,9 +49,6 @@ func (b *ownedBank) stop() error {
 		return nil
 	}
 	err := b.cmd.Process.Kill()
-	if errors.Is(err, os.ErrProcessDone) {
-		err = nil
-	}
 	if b.done == nil {
 		return errors.Join(err, errors.New("owned bank has no exit signal"))
 	}
@@ -59,7 +56,7 @@ func (b *ownedBank) stop() error {
 	defer timer.Stop()
 	select {
 	case <-b.done:
-		return err
+		return procexit.WithoutLateKill(err)
 	case <-timer.C:
 		return errors.Join(err, errors.New("owned bank did not exit within two-second cleanup deadline"))
 	}

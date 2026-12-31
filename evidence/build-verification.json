@@ -1,12 +1,13 @@
 {
   "schema_version": 1,
-  "recorded_date": "2026-09-09",
+  "recorded_date": "2026-12-31",
   "platform": "darwin/arm64",
   "jarvis_source_revision": "1eaf987dadafddba69aabab7178892c3d1082956",
-  "jarvis_source_scope": "Executable source is unchanged from this revision; documentation, pins and evidence are being completed.",
+  "jarvis_source_scope": "Only the upstream revisions and the upstream.lock.json entry are refreshed to match the current lockfile. The build/* digests and the checks below were recorded on 2026-09-09 at this source revision against earlier pins (Manvi 4818dc2, DevCouncil 4ccadc6) and have not been re-run; release archives are generated and attested per tag by release.yml.",
   "upstream": {
-    "manvi": "4818dc2081a53240eb8f4bde48026ad8d704e351",
-    "devcouncil": "4ccadc604f40e21a3a14471d0af3c7674265e15f"
+    "manvi": "ed7db3a0816791a066611cd3816a3cae0a93cc43",
+    "devcouncil": "14a8fe710f90b4392aa60ba48d9d58b49196d5c6",
+    "gusset": "4bf426aeaa18a3f70908b87f7385835be553bd9a"
   },
   "files": [
     {
@@ -43,7 +44,8 @@
     },
     {
       "path": "upstream.lock.json",
-      "sha256": "b5f4554d7edabd073825ec8b73d41239cdcfbf65041a2e1f4ce9ab4518e98595"
+      "sha256": "994ca07a79cefb3d2ab14555c36b4becea9180567d74a0782f8a3bc47de5475b",
+      "bytes": 434
     }
   ],
   "checks": [

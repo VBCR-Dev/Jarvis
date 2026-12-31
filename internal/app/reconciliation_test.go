@@ -42,7 +42,7 @@ func reconciliationFixture(t *testing.T) (computer.Session, computer.PrivacyPoli
 		t.Fatal(err)
 	}
 	secret, status := "synthetic-secret", "Created successfully"
-	o := computer.Observation{ID: "after", Epoch: 1, Complete: true, Window: window, Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}, Nodes: []computer.Node{{ID: "secret", Name: "Member ID", Role: "text_field", Value: &secret, Bounds: &computer.Bounds{X: 10, Y: 10, Width: 20, Height: 10}}, {ID: "status", Name: "Status", Role: "text_field", Value: &status}}}
+	o := computer.Observation{ID: "after", Epoch: 1, Complete: true, Surface: computer.OSWindowSurface(window), Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}, Nodes: []computer.Node{{ID: "secret", Name: "Member ID", Role: "text_field", Value: &secret, Bounds: &computer.Bounds{X: 10, Y: 10, Width: 20, Height: 10}}, {ID: "status", Name: "Status", Role: "text_field", Value: &status}}}
 	return s, p, state, o
 }
 
@@ -134,7 +134,7 @@ func TestUnknownReobservationRejectsStaleForeignIncompleteAndMissingCapture(t *t
 				case "old_capture":
 					o.TreeAtMillis = 0
 				case "wrong_surface":
-					o.Window.ID = 99
+					o.Surface.WindowID = 99
 				case "incomplete":
 					o.Complete = false
 				case "error":

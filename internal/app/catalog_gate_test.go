@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
 
 func TestRequireApprovedForUnattendedRefusesDraft(t *testing.T) {
@@ -35,7 +37,7 @@ func TestRequireApprovedForUnattendedRefusesDraft(t *testing.T) {
 	if err := a.RequireApprovedForUnattended(capPath); err == nil || !strings.Contains(err.Error(), "draft") {
 		t.Fatalf("draft: %v", err)
 	}
-	if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+	if _, err := a.PromoteCatalogInteractive(e.ID, e.Revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.RequireApprovedForUnattended(capPath); err != nil {
@@ -89,5 +91,65 @@ func TestRequireApprovedForUnattendedRefusesARevisionAnAgentPromoted(t *testing.
 	}
 	if err := person.RequireApprovedForUnattended(capPath); err != nil {
 		t.Fatalf("a revision a person promoted again is still refused: %v", err)
+	}
+}
+
+func TestRequireApprovedForUnattendedReadOnlyStabilityVsChangeEffect(t *testing.T) {
+	root, a := setupRouterWorkspace(t)
+	qualifying := &catalog.Stability{
+		SuccessRate:      1.0,
+		FirstAttemptRate: 0.95,
+		Runs:             5,
+		Source:           "qualify",
+	}
+
+	// 1. A good replay record is not an approval: the draft stays refused.
+	roEntry := registerExampleCapability(t, a, root, "examples/balance.json", false, nil)
+	if err := a.RequireApprovedForUnattended(roEntry.Path); err == nil {
+		t.Fatal("draft read-only capability without stability should be refused")
+	}
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		CapabilityID:     roEntry.ID,
+		Revision:         roEntry.Revision,
+		CapabilitySHA256: roEntry.SHA256,
+		CapabilityPath:   roEntry.Path,
+		ReadOnly:         true,
+		Stability:        qualifying,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RequireApprovedForUnattended(roEntry.Path); err == nil || !strings.Contains(err.Error(), "requires approved") {
+		t.Fatalf("draft read-only capability was admitted on its replay record: %v", err)
+	}
+
+	// 2. Revoking that read-only capability must refuse unattended even with qualifying stability.
+	if _, err := a.PromoteCatalogInteractive(roEntry.ID, roEntry.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Catalog().Revoke(roEntry.ID, roEntry.Revision, roEntry.SHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RequireApprovedForUnattended(roEntry.Path); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("revoked read-only capability must be refused: %v", err)
+	}
+
+	// 3. Draft change-effect capability MUST be refused unattended even with qualifying stability.
+	mutEntry := registerExampleCapability(t, a, root, "examples/create-subaccount.json", false, nil)
+	if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
+		Tenant:           "north",
+		Application:      BankApplication,
+		CapabilityID:     mutEntry.ID,
+		Revision:         mutEntry.Revision,
+		CapabilitySHA256: mutEntry.SHA256,
+		CapabilityPath:   mutEntry.Path,
+		ReadOnly:         false,
+		Stability:        qualifying,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RequireApprovedForUnattended(mutEntry.Path); err == nil {
+		t.Fatal("change-effect capability must require human promotion even with qualifying stability")
 	}
 }

@@ -1,0 +1,17 @@
+[package]
+name = "jarvis-safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust safety gate for Jarvis: fail-closed shell deny scanning, grapheme-safe typing, non-panicking frame buffers, and pre-encode privacy masking."
+
+[dependencies]
+fancy-regex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-general-category.workspace = true
+
+[lints]
+workspace = true

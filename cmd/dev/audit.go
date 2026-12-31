@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // rustWorkspaces names every Rust workspace that `dev build` compiles or links
@@ -16,6 +17,7 @@ type rustWorkspaces struct {
 	manviNative  string
 	devCouncil   string
 	gussetEngine string
+	umbrella     string
 }
 
 func shippedRustWorkspaces(root, manvi, dc string) rustWorkspaces {
@@ -24,6 +26,7 @@ func shippedRustWorkspaces(root, manvi, dc string) rustWorkspaces {
 		manviNative:  filepath.Join(manvi, "native"),
 		devCouncil:   filepath.Join(dc, "rust"),
 		gussetEngine: filepath.Join(dc, "rust", "gusset-engine"),
+		umbrella:     filepath.Join(root, "desktop", "gusset-umbrella"),
 	}
 }
 
@@ -36,9 +39,10 @@ type auditRunner func(dir, name string, args ...string) error
 
 // auditLockfiles resolves the Cargo.lock files for every shipped Rust
 // workspace and verifies each required lockfile exists on disk before any
-// `cargo audit` invocation runs. DevCouncil's gusset-engine lockfile is
-// included when it exists as a distinct lockfile from DevCouncil's
-// rust/Cargo.lock.
+// `cargo audit` invocation runs. DevCouncil's gusset-engine lockfile and the
+// lockfile of Jarvis's own umbrella archive are included when they exist as
+// lockfiles distinct from the others; gussetEnv refuses to build without the
+// latter.
 func auditLockfiles(root, manvi, dc string) ([]auditTarget, error) {
 	ws := shippedRustWorkspaces(root, manvi, dc)
 	required := []auditTarget{
@@ -72,34 +76,33 @@ func auditLockfiles(root, manvi, dc string) ([]auditTarget, error) {
 		return nil, errors.Join(missing...)
 	}
 
-	gussetLock := filepath.Join(ws.gussetEngine, "Cargo.lock")
-	info, err := os.Stat(gussetLock)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("devcouncil-gusset-engine: cannot stat lockfile %s: %w", gussetLock, err)
+	for _, t := range []auditTarget{
+		{name: "devcouncil-gusset-engine", lockfile: filepath.Join(ws.gussetEngine, "Cargo.lock")},
+		{name: "jarvis-gusset-umbrella", lockfile: filepath.Join(ws.umbrella, "Cargo.lock")},
+	} {
+		info, err := os.Stat(t.lockfile)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
-		return targets, nil
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("devcouncil-gusset-engine: lockfile path %s is a directory", gussetLock)
-	}
-	for _, prev := range seen {
-		if os.SameFile(prev, info) {
-			return targets, nil
+		if err != nil {
+			return nil, fmt.Errorf("%s: cannot stat lockfile %s: %w", t.name, t.lockfile, err)
 		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("%s: lockfile path %s is a directory", t.name, t.lockfile)
+		}
+		if slices.ContainsFunc(seen, func(prev os.FileInfo) bool { return os.SameFile(prev, info) }) {
+			continue
+		}
+		targets = append(targets, t)
+		seen = append(seen, info)
 	}
-	targets = append(targets, auditTarget{
-		name:     "devcouncil-gusset-engine",
-		lockfile: gussetLock,
-	})
 	return targets, nil
 }
 
-// runAudit runs `cargo audit` against every shipped Rust lockfile. It fetches
-// the advisory database on the first lockfile and passes `--no-fetch` on
-// subsequent lockfiles to reuse it within one invocation. All lockfiles are
-// checked even if an earlier one fails, and every failure is summarized in the
-// returned error.
+// runAudit runs `cargo audit` against every shipped Rust lockfile, allowing
+// each invocation to fetch the advisory database and sparse crates.io index
+// for yanked-crate checks. All lockfiles are checked even if an earlier one
+// fails, and every failure is summarized in the returned error.
 func runAudit(ctx context.Context, root, manvi, dc string, run auditRunner) error {
 	targets, err := auditLockfiles(root, manvi, dc)
 	if err != nil {
@@ -107,16 +110,11 @@ func runAudit(ctx context.Context, root, manvi, dc string, run auditRunner) erro
 	}
 
 	var failures []error
-	for i, target := range targets {
+	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var args []string
-		if i == 0 {
-			args = []string{"audit", "--file", target.lockfile}
-		} else {
-			args = []string{"audit", "--no-fetch", "--file", target.lockfile}
-		}
+		args := []string{"audit", "--file", target.lockfile}
 		if err := run(root, "cargo", args...); err != nil {
 			failures = append(failures, fmt.Errorf("%s (%s): %w", target.name, target.lockfile, err))
 		}

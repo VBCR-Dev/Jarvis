@@ -2,21 +2,24 @@ package app
 
 import (
 	"archive/zip"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	offline "github.com/bharathvbcr/Jarvis/internal/trace"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
@@ -75,7 +78,67 @@ type Promotion struct {
 	TokenSHA256   string `json:"token_sha256,omitempty"`
 }
 
+type keySetResult struct {
+	Configured bool   `json:"configured"`
+	Provider   string `json:"provider,omitempty"`
+}
+
+type opRegistrar func(name string, h serve.Handler) error
+
+// agentModule is App's operations as an agent transport may reach them.
+type agentModule struct {
+	app  *App
+	mode AgentMode
+}
+
+func (m agentModule) Configure(r *serve.Router) error {
+	// Manvi applies no agent gate to its own operations, and an agent has no use
+	// for them here. The serve.* ones concern only the caller's own connection.
+	for name := range r.Metadata() {
+		if name == serve.OpHello || strings.HasPrefix(name, "serve.") || strings.HasPrefix(name, "jarvis.") {
+			continue
+		}
+		if err := r.Replace(name, func(_ context.Context, raw json.RawMessage) (any, *serve.Error) {
+			return nil, m.app.AdmitAgentLive(name, raw, m.mode)
+		}); err != nil {
+			return err
+		}
+	}
+	return m.app.configureWith(func(name string, h serve.Handler) error {
+		return r.Register(name, func(ctx context.Context, raw json.RawMessage) (any, *serve.Error) {
+			if err := m.app.AdmitAgentLive(name, raw, m.mode); err != nil {
+				return nil, err
+			}
+			if err := m.app.admitSessionCaller(name, raw); err != nil {
+				return nil, err
+			}
+			ctx = withAgentCaller(ctx)
+			if m.mode == AgentModeYolo {
+				if err := m.app.admitRunDecision(name, raw); err != nil {
+					return nil, err
+				}
+				ctx = withOperator(ctx, OperatorAgent)
+			}
+			return h(ctx, raw)
+		})
+	})
+}
+
+// AgentModule returns a serve.Module that exposes every jarvis.* operation
+// gated by AdmitAgentLive under mode, which the host fixes: a client cannot
+// raise it over the wire. In yolo mode what the client starts or promotes is
+// recorded as the agent's, whoever operates the rest of this App. Manvi's own
+// built-ins on the same server are refused, except hello and the serve.*
+// operations with which a client manages its connection.
+func (a *App) AgentModule(mode AgentMode) serve.Module {
+	return agentModule{app: a, mode: mode}
+}
+
 func (a *App) Configure(r *serve.Router) error {
+	return a.configureWith(r.Register)
+}
+
+func (a *App) configureWith(register opRegistrar) error {
 	ops := map[string]serve.Handler{
 		"jarvis.budget.get": handler(func(ctx context.Context, _ empty) (CampaignBudget, error) {
 			return a.CampaignBudget(ctx)
@@ -110,31 +173,13 @@ func (a *App) Configure(r *serve.Router) error {
 			}
 			return out, nil
 		}),
-		"jarvis.catalog.promote": handler(func(_ context.Context, p promoteRequest) (empty, error) {
-			entries, err := a.Catalog().List()
+		"jarvis.catalog.promote": handler(func(ctx context.Context, p promoteRequest) (empty, error) {
+			entry, err := a.FindCatalogEntry(p.ID, p.Revision)
 			if err != nil {
 				return empty{}, err
 			}
-			for _, e := range entries {
-				if e.ID == p.ID && e.Revision == p.Revision {
-					if err = a.Catalog().Promote(e.ID, e.Revision, e.SHA256); err != nil {
-						return empty{}, err
-					}
-					history, err := a.history(e.ID)
-					if err != nil {
-						return empty{}, err
-					}
-					history = append(history, Promotion{
-						ID:         e.ID,
-						Revision:   e.Revision,
-						SHA256:     e.SHA256,
-						PromotedAt: time.Now().UTC().Format(time.RFC3339Nano),
-						PromotedBy: a.cfg.Operator,
-					})
-					return empty{}, writeJSON(filepath.Join(a.cfg.Root, ".local", "promotions", e.ID+".json"), history)
-				}
-			}
-			return empty{}, errors.New("unknown revision")
+			_, err = a.recordPromotion(ctx, entry, a.requestOperator(ctx), "", "")
+			return empty{}, err
 		}),
 		"jarvis.catalog.history": handler(func(_ context.Context, p struct {
 			ID string `json:"id"`
@@ -146,13 +191,21 @@ func (a *App) Configure(r *serve.Router) error {
 				History []Promotion `json:"history"`
 			}{h}, err
 		}),
-		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
+		"jarvis.run.start": handler(func(ctx context.Context, p StartRequest) (runID, error) {
+			id, err := a.StartWithOperator(p, a.requestOperator(ctx))
+			return runID{id}, err
+		}),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
-		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
+		"jarvis.run.assist": handler(func(_ context.Context, p struct {
+			RunID    string `json:"run_id"`
+			Provider string `json:"provider,omitempty"`
+			Model    string `json:"model,omitempty"`
+			BaseURL  string `json:"base_url,omitempty"`
+		}) (struct {
 			Admitted bool `json:"admitted"`
 		}, error) {
-			err := a.Assist(p.RunID)
+			err := a.AssistWithOptions(p.RunID, AssistOptions{Provider: p.Provider, Model: p.Model, BaseURL: p.BaseURL})
 			return struct {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
@@ -194,7 +247,7 @@ func (a *App) Configure(r *serve.Router) error {
 		}) (empty, error) {
 			return empty{}, a.ActHuman(ctx, p.RunID, p.Spec)
 		}),
-		"jarvis.doctor": asyncHandler(a, "jarvis.doctor", 10*time.Second, func(ctx context.Context, _ empty) (Diagnostic, error) {
+		"jarvis.doctor": asyncHandler(a, "jarvis.doctor", doctorBudget, func(ctx context.Context, _ empty) (Diagnostic, error) {
 			d := a.Doctor(ctx)
 			if err := ctx.Err(); err != nil {
 				return d, err
@@ -212,28 +265,30 @@ func (a *App) Configure(r *serve.Router) error {
 			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
-			Key string `json:"key"`
-		}) (struct {
-			Configured bool `json:"configured"`
-		}, error) {
-			if len(p.Key) < 16 || len(p.Key) > 4096 {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, errors.New("credential length is invalid")
+			Provider string `json:"provider,omitempty"`
+			// Endpoint binds the key to one host other than the vendor's own.
+			Endpoint string `json:"endpoint,omitempty"`
+			Key      string `json:"key"`
+		}) (keySetResult, error) {
+			provider, model, err := llmrouter.ParseProvider(p.Provider)
+			if err != nil {
+				return keySetResult{}, err
 			}
-			// NewSecret has no error to return: a key it could not seal
-			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
-			// reports it. Asking here refuses the key now, rather than letting
-			// the next discovery or assist run call it unavailable.
-			a.credentials.Set("gemini", credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve("gemini"); err != nil {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, fmt.Errorf("Gemini credential was not configured: %w", err)
+			if model != "" {
+				return keySetResult{}, errors.New("a key belongs to a provider, not to one model")
 			}
-			return struct {
-				Configured bool `json:"configured"`
-			}{true}, nil
+			result := keySetResult{Configured: true, Provider: provider}
+			if provider == "" {
+				provider = ProviderGemini
+			}
+			// SetKey resolves the key it stored, so one that could not be sealed
+			// (credentials.ErrLockedMemory) is refused now rather than reported
+			// unavailable by the next discovery or assist run.
+			if _, err := llmrouter.SetKey(a.credentials, provider, p.Endpoint, p.Key); err != nil {
+				return keySetResult{}, fmt.Errorf("%s credential was not configured: %w", llmrouter.Label(provider), err)
+			}
+			a.rejectedKeys.clear()
+			return result, nil
 		}),
 		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
 			e, err := a.entry(p.RunID)
@@ -241,12 +296,12 @@ func (a *App) Configure(r *serve.Router) error {
 				return evidence.Report{}, err
 			}
 			e.mu.Lock()
-			expected, finished := e.expected, e.view.Finished
+			expected, lock, finished := e.expected, e.lock, e.view.Finished
 			e.mu.Unlock()
 			if !finished {
 				return evidence.Report{}, errors.New("run is still active")
 			}
-			return evidence.Verify(ctx, expected)
+			return evidence.VerifyAgainstHeldOutLock(ctx, expected, lock)
 		}),
 		"jarvis.codegen": handler(func(_ context.Context, p struct {
 			CapabilityPath string `json:"capability_path"`
@@ -341,14 +396,20 @@ func (a *App) Configure(r *serve.Router) error {
 		}),
 	}
 	for name, h := range ops {
-		if err := r.Register(name, h); err != nil {
+		if err := register(name, h); err != nil {
 			return err
 		}
 	}
-	if err := a.configureInputs(r); err != nil {
+	if err := a.configureInputs(register); err != nil {
 		return err
 	}
-	return a.configureDiscovery(r)
+	return errors.Join(
+		a.configureMemory(register),
+		a.configureTaskRouter(register),
+		a.configureDiscovery(register),
+		a.configureVoice(register),
+		a.configureSession(register),
+	)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.
@@ -392,8 +453,8 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err != nil {
 		return computer.Observation{}, false, nil
 	}
-	var o computer.Observation
-	if err := json.Unmarshal(raw, &o); err != nil {
+	o, err := capture.Decode(raw)
+	if err != nil {
 		return computer.Observation{}, false, nil
 	}
 	if o.ID != observation {
@@ -402,6 +463,9 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err := ctx.Err(); err != nil {
 		return o, true, err
 	}
+	if o.Screenshot == nil {
+		return o, true, nil // a surface without pixels has no image file
+	}
 	png, err := readBounded(filepath.Join(dir, prefix+".png"), 16<<20)
 	if err != nil {
 		return o, true, err
@@ -409,8 +473,7 @@ func readIndexedFrame(ctx context.Context, dir, prefix, observation string) (com
 	if err := ctx.Err(); err != nil {
 		return o, true, err
 	}
-	o.Screenshot.Base64 = encodeImage(png)
-	return o, true, nil
+	return capture.WithPNG(o, png), true, nil
 }
 
 func (a *App) frame(ctx context.Context, id, observation string) (computer.Observation, error) {
@@ -422,8 +485,26 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		return computer.Observation{}, err
 	}
 	if observation == "" {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
+	e.mu.Lock()
+	tiers := append([]*runEntry{e}, e.earlierTiers...)
+	e.mu.Unlock()
+	var missing error
+	for _, tier := range tiers {
+		o, err := tier.frame(ctx, observation)
+		if !errors.Is(err, errFrameNotFound) && !errors.Is(err, fs.ErrNotExist) {
+			return o, err
+		}
+		missing = cmp.Or(missing, err)
+	}
+	return computer.Observation{}, missing
+}
+
+var errFrameNotFound = errors.New("observation frame not found")
+
+// frame reads one capture from the entry's own evidence directory.
+func (e *runEntry) frame(ctx context.Context, observation string) (computer.Observation, error) {
 	e.mu.Lock()
 	dir := e.view.EvidenceDir
 	prefix, indexed := e.frameIndex[observation]
@@ -439,7 +520,7 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 			return o, nil
 		}
 	} else if scanned {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
 
 	files, err := os.ReadDir(dir)
@@ -465,8 +546,8 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 		if err != nil {
 			continue
 		}
-		var o computer.Observation
-		if err := json.Unmarshal(raw, &o); err != nil || o.ID == "" {
+		o, err := capture.Decode(raw)
+		if err != nil || o.ID == "" {
 			continue
 		}
 		if _, exists := found[o.ID]; !exists {
@@ -479,29 +560,34 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	}
 
 	e.mu.Lock()
-	if e.frameIndex == nil {
-		e.frameIndex = make(map[string]string, len(found))
-	}
-	if indexed && e.frameIndex[observation] == prefix {
-		if matchedPrefix != "" {
-			e.frameIndex[observation] = matchedPrefix
-		} else {
-			delete(e.frameIndex, observation)
+	if e.view.EvidenceDir == dir { // else the next tier's index is there now
+		if e.frameIndex == nil {
+			e.frameIndex = make(map[string]string, len(found))
 		}
-	}
-	for obsID, p := range found {
-		if _, exists := e.frameIndex[obsID]; !exists {
-			e.frameIndex[obsID] = p
+		if indexed && e.frameIndex[observation] == prefix {
+			if matchedPrefix != "" {
+				e.frameIndex[observation] = matchedPrefix
+			} else {
+				delete(e.frameIndex, observation)
+			}
 		}
+		for obsID, p := range found {
+			if _, exists := e.frameIndex[obsID]; !exists {
+				e.frameIndex[obsID] = p
+			}
+		}
+		e.frameIndexScanned = true
 	}
-	e.frameIndexScanned = true
 	e.mu.Unlock()
 
 	if matchedPrefix == "" {
-		return computer.Observation{}, errors.New("observation frame not found")
+		return computer.Observation{}, errFrameNotFound
 	}
 	if err := ctx.Err(); err != nil {
 		return matched, err
+	}
+	if matched.Screenshot == nil {
+		return matched, nil
 	}
 	png, err := readBounded(filepath.Join(dir, matchedPrefix+".png"), 16<<20)
 	if err != nil {
@@ -510,8 +596,7 @@ func (a *App) frame(ctx context.Context, id, observation string) (computer.Obser
 	if err := ctx.Err(); err != nil {
 		return matched, err
 	}
-	matched.Screenshot.Base64 = encodeImage(png)
-	return matched, nil
+	return capture.WithPNG(matched, png), nil
 }
 func (a *App) Export(id, destination string) (string, error) { return a.export(a.ctx, id, destination) }
 func (a *App) ExportContext(ctx context.Context, id, destination string) (string, error) {

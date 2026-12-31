@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
 type commandGroup string
@@ -68,8 +70,8 @@ type targetFlags struct {
 }
 
 func addTargetFlags(fs *flag.FlagSet, dst *targetFlags) {
-	fs.StringVar(&dst.tenant, "tenant", "north", "north or south")
-	fs.UintVar(&dst.pid, "pid", 0, "attach existing bank PID")
+	fs.StringVar(&dst.tenant, "tenant", "north", "registered profile name from profiles/<tenant>.json")
+	fs.UintVar(&dst.pid, "pid", 0, "attach existing application PID (required for non-bank profiles)")
 }
 
 func validatePID(pid uint) error {
@@ -129,7 +131,7 @@ type agentBaseFlags struct {
 func addAgentBaseFlags(fs *flag.FlagSet, dst *agentBaseFlags) {
 	addRootFlag(fs, &dst.rootFlags)
 	fs.DurationVar(&dst.timeout, "timeout", defaultCallTimeout, "bound on the whole call, including polling a background job")
-	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit promote and inputs.put; results are recorded as the agent's")
+	fs.BoolVar(&dst.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit catalog.promote, inputs.put, inputs.delete, memory.quirk.put, memory.purge and memory.export-lessons; results are recorded as the agent's")
 }
 
 // Per-command flag option structs.
@@ -137,7 +139,9 @@ func addAgentBaseFlags(fs *flag.FlagSet, dst *agentBaseFlags) {
 type doctorFlags struct {
 	rootFlags
 	hostBinaryFlags
-	requireGemini bool
+	provider        string
+	requireGemini   bool
+	requireProvider bool
 }
 
 type discoverFlags struct {
@@ -148,8 +152,50 @@ type discoverFlags struct {
 	inputs        string
 	task          string
 	provider      string
+	model         string
+	baseURL       string
 	fixture       string
+	contract      string
 	resumeSession string
+	modeFlags
+}
+
+// modeFlags choose how runs that nobody has reviewed may act.
+type modeFlags struct {
+	mode  string
+	live  bool
+	guide bool
+}
+
+func addModeFlags(fs *flag.FlagSet, dst *modeFlags, usage string) {
+	fs.StringVar(&dst.mode, "mode", "", "drive|background|dry_run|guide: "+usage)
+	fs.BoolVar(&dst.live, "live", false, "let discovered steps act on the desktop: short for --mode drive")
+	fs.BoolVar(&dst.guide, "guide", false, "draw click-through hints and never act: short for --mode guide")
+}
+
+// session is the chosen mode, or empty for the operation's own default.
+func (f modeFlags) session() (computer.SessionMode, error) {
+	chosen := 0
+	for _, set := range []bool{f.mode != "", f.live, f.guide} {
+		if set {
+			chosen++
+		}
+	}
+	switch {
+	case chosen > 1:
+		return "", &exitError{code: exitUsage, err: errors.New("--mode, --live and --guide are mutually exclusive")}
+	case f.live:
+		return computer.ModeDrive, nil
+	case f.guide:
+		return computer.ModeGuide, nil
+	case f.mode == "":
+		return "", nil
+	}
+	mode, err := computer.ParseExecutionMode(f.mode)
+	if err != nil {
+		return "", &exitError{code: exitUsage, err: err}
+	}
+	return mode, nil
 }
 
 type budgetFlags struct {
@@ -167,13 +213,51 @@ type replayFlags struct {
 	hostBinaryFlags
 	targetFlags
 	runWatchFlags
-	capability string
-	contract   string
-	inputs     string
-	fault      string
-	variant    string
-	assisted   bool
-	unattended bool
+	capability     string
+	contract       string
+	inputs         string
+	fault          string
+	variant        string
+	assisted       bool
+	assistProvider string
+	assistModel    string
+	assistBaseURL  string
+	assistFixture  string
+	unattended     bool
+	mode           string
+	tier           string
+}
+
+type browserCheckFlags struct {
+	rootFlags
+	application string
+	url         string
+	chrome      string
+}
+
+type taskRunFlags struct {
+	rootFlags
+	hostBinaryFlags
+	targetFlags
+	runWatchFlags
+	task           string
+	inputs         string
+	contract       string
+	capabilityID   string
+	fault          string
+	variant        string
+	assisted       bool
+	unattended     bool
+	provider       string
+	model          string
+	baseURL        string
+	fixture        string
+	approvalToken  string
+	threshold      float64
+	capability     string
+	tier           string
+	allowDiscovery bool
+	modeFlags
 }
 
 type driftFlags struct {
@@ -188,6 +272,7 @@ type traceReplayFlags struct {
 	capability string
 	inputs     string
 	trace      string
+	table      bool
 }
 
 type verifyFlags struct {
@@ -203,6 +288,7 @@ type verifyFlags struct {
 	verifierSHA   string
 	policySHA     string
 	artifactsRoot string
+	allowUnlocked bool
 }
 
 type catalogFlags struct {
@@ -237,9 +323,34 @@ type codegenFlags struct {
 	out        string
 }
 
+type memoryExportOverlayFlags struct {
+	rootFlags
+	capability string
+	tenant     string
+	out        string
+}
+
 type serveFlags struct {
 	rootFlags
 	hostBinaryFlags
+	qualifyBridge bool
+
+	listen      string
+	idleExit    time.Duration
+	idleExitSet bool
+
+	mcpListen    string
+	mcpTokenFile string
+}
+
+type mcpFlags struct {
+	rootFlags
+	hostBinaryFlags
+	socket    string
+	idleExit  time.Duration
+	yolo      bool
+	http      string
+	tokenFile string
 }
 
 type opsFlags struct {
@@ -255,6 +366,20 @@ type logsFlags struct {
 	pathOnly bool
 	tail     int
 	asJSON   bool
+}
+
+type voiceFlags struct {
+	rootFlags
+	mode         string
+	liveEndpoint string
+	liveModel    string
+	resumeHandle string
+	sttURL       string
+	sttModel     string
+	sttWorker    string
+	audioIn      string
+	sampleRate   int
+	timeout      time.Duration
 }
 
 const logsNotes = `Directory: JARVIS_LOG_DIR (absolute), else ~/Library/Logs/Jarvis on macOS,
@@ -273,6 +398,8 @@ var commandRegistry = []*commandSpec{
 			o := &doctorFlags{}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.provider, "provider", "", "with --require-provider, check this provider's own host instead of the model profile")
+			fs.BoolVar(&o.requireProvider, "require-provider", false, "exit non-zero when a credential the model profile needs is not configured")
 			fs.BoolVar(&o.requireGemini, "require-gemini", false, "exit non-zero when Gemini credential is not configured")
 			return o
 		},
@@ -291,9 +418,13 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
-			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
-			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
+			fs.StringVar(&o.provider, "provider", "", "discovery planner provider, optionally provider:model: gemini, anthropic, bedrock, openai, xai, openrouter, openaicompat, local, ollama, lmstudio, vllm, fixture (recorded transcript) or stream-fixture (recorded line commands). Fixture evidence is labelled not live. Default: .local/model-profile.json, else gemini")
+			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
+			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http (e.g. http://127.0.0.1:11434/v1)")
+			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
+			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract the published capability must pass (default: only a declared success)")
+			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved discovery journal for continuation (same-provider required when replay/reasoning blocks exist)")
+			addModeFlags(fs, &o.modeFlags, "what the discovery may do: dry_run plans and sends no input; drive acts; background acts without focus; guide draws hints for a person")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
@@ -343,12 +474,52 @@ var commandRegistry = []*commandSpec{
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
 			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.StringVar(&o.mode, "mode", "drive", "execution mode (drive|dry_run|background|guide)")
 			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.StringVar(&o.assistProvider, "assist-provider", "", "assisted recovery provider, optionally provider:model, or fixture for a recorded transcript labelled not live (default: the decider in .local/model-profile.json, else gemini)")
+			fs.StringVar(&o.assistModel, "assist-model", "", "assisted recovery model")
+			fs.StringVar(&o.assistBaseURL, "assist-base-url", "", "assisted recovery endpoint, https or loopback http")
+			fs.StringVar(&o.assistFixture, "assist-fixture", "", "recorded tool transcript for --assist-provider fixture (default: the bundled one)")
 			fs.BoolVar(&o.unattended, "unattended", false, "refuse draft/revoked catalog capabilities")
+			fs.StringVar(&o.tier, "tier", "", "run only this execution tier (default: the declared tiers, best first)")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o
 		},
 		run: runReplay,
+	},
+	{
+		name:    "run",
+		tokens:  []string{"run"},
+		group:   groupWorkflow,
+		summary: "Run a task by replaying a matching capability, or discover it if none matches",
+		usage:   "jarvis run [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &taskRunFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			addTargetFlags(fs, &o.targetFlags)
+			fs.StringVar(&o.task, "task", "", "task intent description to route and execute")
+			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
+			fs.StringVar(&o.contract, "contract", "", "independent acceptance contract (known for the bundled bank scenarios; required for any other capability)")
+			fs.StringVar(&o.capability, "capability", "", "run this capability artifact instead of matching --task")
+			fs.StringVar(&o.tier, "tier", "", "with --capability or --capability-id: run only this execution tier (default: the declared tiers, best first)")
+			fs.BoolVar(&o.allowDiscovery, "allow-discovery", false, "with --capability and --task: discover the task if a read-only capability fails in every tier")
+			fs.StringVar(&o.capabilityID, "capability-id", "", "exact capability ID confirmation (required for mutating capabilities)")
+			fs.StringVar(&o.fault, "fault", "none", "seeded bank fault")
+			fs.StringVar(&o.variant, "variant", "none", "bank UI variant (none|renamed-controls)")
+			fs.BoolVar(&o.assisted, "assisted", false, "enable one explicitly requested safe model recovery")
+			fs.BoolVar(&o.unattended, "unattended", false, "run only a revision approved for unattended use, and never discover")
+			fs.StringVar(&o.provider, "provider", "", "discovery planner provider when nothing matches, as for jarvis discover")
+			fs.StringVar(&o.model, "model", "", "discovery planner model (default: the profile's, else the provider's)")
+			fs.StringVar(&o.baseURL, "base-url", "", "discovery planner endpoint, https or loopback http")
+			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
+			fs.StringVar(&o.approvalToken, "approval-token", "", "path to a signed human promotion approval token JSON for a mutating capability, checked against .local/approvers.json; only a person at a terminal may use it")
+			fs.Float64Var(&o.threshold, "threshold", 0.55, "minimum semantic similarity threshold (0..1]")
+			addModeFlags(fs, &o.modeFlags, "how the task may act (default: a matching capability replays in drive, a discovery only plans in dry_run)")
+			addRunWatchFlags(fs, &o.runWatchFlags)
+			return o
+		},
+		run: runTask,
 	},
 	{
 		name:    "drift",
@@ -367,6 +538,22 @@ var commandRegistry = []*commandSpec{
 		run: runDrift,
 	},
 	{
+		name:    "browser-check",
+		tokens:  []string{"browser-check"},
+		group:   groupWorkflow,
+		summary: "Check a policy's DOM selectors against a page in headless Chromium",
+		usage:   "jarvis browser-check --application ID --url URL [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &browserCheckFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.application, "application", "", "policy to check (policies/<id>.json)")
+			fs.StringVar(&o.url, "url", "", "page to open; the policy must allow its origin and path")
+			fs.StringVar(&o.chrome, "chrome", "", "Chromium binary (default: a system Chrome or Chromium)")
+			return o
+		},
+		run: runBrowserCheck,
+	},
+	{
 		name:    "trace replay",
 		tokens:  []string{"trace", "replay"},
 		group:   groupEvidence,
@@ -377,7 +564,8 @@ var commandRegistry = []*commandSpec{
 			addRootFlag(fs, &o.rootFlags)
 			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
-			fs.StringVar(&o.trace, "trace", "", "offline trace path")
+			fs.StringVar(&o.trace, "trace", "", "offline trace.json or events.jsonl path")
+			fs.BoolVar(&o.table, "table", false, "render an aligned per-action six-clock latency table from v2 journals")
 			return o
 		},
 		run: runTraceReplay,
@@ -399,9 +587,10 @@ var commandRegistry = []*commandSpec{
 			fs.Uint64Var(&o.epoch, "epoch", 1, "independent admission epoch")
 			fs.StringVar(&o.contractSHA, "contract-sha256", "", "independently expected contract hash")
 			fs.StringVar(&o.capabilitySHA, "capability-sha256", "", "independently expected capability hash")
-			fs.StringVar(&o.verifierSHA, "verifier-sha256", "", "independently expected verifier binary SHA-256 (enables held-out lock comparator)")
+			fs.StringVar(&o.verifierSHA, "verifier-sha256", "", "independently expected verifier binary SHA-256 (required unless --allow-unlocked is set)")
 			fs.StringVar(&o.policySHA, "policy-sha256", "", "independently expected policy SHA-256 for held-out lock comparator")
 			fs.StringVar(&o.artifactsRoot, "artifacts-root", "", "evidence artifacts root directory (defaults to bundle parent directory)")
+			fs.BoolVar(&o.allowUnlocked, "allow-unlocked", false, "explicitly allow unlocked verification without --verifier-sha256 (local debugging only)")
 			return o
 		},
 		run: runVerify,
@@ -484,25 +673,65 @@ var commandRegistry = []*commandSpec{
 		run: runCodegen,
 	},
 	{
+		name:    "memory export-overlay",
+		tokens:  []string{"memory", "export-overlay"},
+		group:   groupWorkflow,
+		summary: "Export what verified runs learned as a tenant overlay to review",
+		usage:   "jarvis memory export-overlay --capability PATH --tenant TENANT [--out FILE]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &memoryExportOverlayFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.capability, "capability", "examples/balance.json", "capability artifact")
+			fs.StringVar(&o.tenant, "tenant", "north", "registered profile name from profiles/<tenant>.json")
+			fs.StringVar(&o.out, "out", "", "write validated overlay JSON to this file (default stdout)")
+			return o
+		},
+		run: runMemoryExportOverlay,
+	},
+	{
 		name:        "serve",
 		tokens:      []string{"serve"},
 		group:       groupHost,
-		summary:     "Run the stdio JSON-RPC host plane for the workbench",
-		usage:       "jarvis serve [flags]",
+		summary:     "Run the JSON-RPC host plane on stdio or a persistent Unix socket",
+		usage:       "jarvis serve [--listen PATH [--idle-exit D]] [--mcp-listen 127.0.0.1:PORT] [flags]",
 		serveLogged: true,
 		flags: func(fs *flag.FlagSet) any {
-			o := &serveFlags{}
+			o := &serveFlags{idleExit: defaultServeIdleExit}
 			addRootFlag(fs, &o.rootFlags)
 			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.BoolVar(&o.qualifyBridge, "qualify-bridge", false, "expose loopback-only (127.0.0.1) qualification operator endpoint with a per-session random bearer token")
+			fs.StringVar(&o.listen, "listen", "", "serve agents on this absolute Unix socket `path` instead of stdio, admitting only what the agent gate admits (0600 socket, peer UID checked)")
+			fs.Var(optionalDurationFlag{value: &o.idleExit, set: &o.idleExitSet}, "idle-exit", "with --listen: exit after this `duration` with no client and no active run or job (default 5m)")
+			fs.StringVar(&o.mcpListen, "mcp-listen", "", "also serve MCP over HTTP and WebSocket on `127.0.0.1:PORT`, behind a per-launch bearer token")
+			fs.StringVar(&o.mcpTokenFile, "mcp-token-file", "", "with --mcp-listen: absolute `path` for the 0600 bearer token file (default: mcp-PORT.token in the private state directory)")
 			return o
 		},
 		run: runServe,
 	},
 	{
+		name:    "mcp",
+		tokens:  []string{"mcp"},
+		group:   groupHost,
+		summary: "Serve Jarvis operations to an MCP client, on stdio or loopback HTTP",
+		usage:   "jarvis mcp [--http 127.0.0.1:PORT] [--socket PATH] [--root DIR] [--yolo] [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &mcpFlags{idleExit: defaultServeIdleExit}
+			addRootFlag(fs, &o.rootFlags)
+			addHostBinaryFlags(fs, &o.hostBinaryFlags)
+			fs.StringVar(&o.socket, "socket", "", "agent socket `path` of the jarvis serve host (default: one per user, root and mode; also JARVIS_MCP_SOCKET)")
+			fs.DurationVar(&o.idleExit, "idle-exit", defaultServeIdleExit, "--idle-exit `duration` for a host this command has to start")
+			fs.BoolVar(&o.yolo, "yolo", false, "agent yolo mode (also JARVIS_AGENT_MODE=yolo): admit human-only ops except jarvis.inputs.get")
+			fs.StringVar(&o.http, "http", "", "serve HTTP and WebSocket on `127.0.0.1:PORT` behind a per-launch bearer token, instead of stdio")
+			fs.StringVar(&o.tokenFile, "token-file", "", "with --http: absolute `path` for the 0600 bearer token file (default: mcp-PORT.token in the private state directory)")
+			return o
+		},
+		run: runMCP,
+	},
+	{
 		name:    "gusset-check",
 		tokens:  []string{"gusset-check"},
 		group:   groupEvidence,
-		summary: "Run the linked Gusset policy engine self-test",
+		summary: "Run the linked Gusset Go-Rust FFI runtime self-test",
 		usage:   "jarvis gusset-check",
 		run:     runGussetCheck,
 	},
@@ -551,6 +780,29 @@ var commandRegistry = []*commandSpec{
 			return o
 		},
 		run: runLogs,
+	},
+	{
+		name:    "voice",
+		tokens:  []string{"voice"},
+		group:   groupWorkflow,
+		summary: "Transcribe audio with a local STT server, or stream it to Gemini Live (opt-in)",
+		usage:   "jarvis voice [--mode stt|live] [flags]",
+		flags: func(fs *flag.FlagSet) any {
+			o := &voiceFlags{}
+			addRootFlag(fs, &o.rootFlags)
+			fs.StringVar(&o.mode, "mode", "stt", "voice mode: stt (local transcription) or live (streams the audio to Gemini; prints transcripts, plays nothing)")
+			fs.StringVar(&o.liveEndpoint, "live-endpoint", "", "Gemini Live WebSocket URL: Google's Live host over wss, or a literal loopback address")
+			fs.StringVar(&o.liveModel, "live-model", "", "Gemini Live model name")
+			fs.StringVar(&o.resumeHandle, "resume-handle", "", "Gemini Live session resumption handle")
+			fs.StringVar(&o.sttURL, "stt-url", "", "keyless loopback OpenAI-compatible STT URL (127.0.0.1 or ::1 only)")
+			fs.StringVar(&o.sttModel, "stt-model", "whisper-1", "STT model name for loopback server")
+			fs.StringVar(&o.sttWorker, "stt-worker", "", "external local speech worker executable (length-prefixed framing)")
+			fs.StringVar(&o.audioIn, "audio-in", "", "mono PCM16LE audio file path or - for stdin")
+			fs.IntVar(&o.sampleRate, "sample-rate", 16000, "input PCM16LE sample rate in Hz")
+			fs.DurationVar(&o.timeout, "timeout", 60*time.Second, "overall timeout; a live session ends after this long")
+			return o
+		},
+		run: runVoice,
 	},
 }
 

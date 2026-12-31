@@ -11,7 +11,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Go 1.27.5: `go.mod`, the `go.work` that `cmd/dev` writes, and the README prerequisites move from 1.27.4 to 1.27.5, which fixes GO-2026-7038 (`encoding/json`), GO-2026-7049, GO-2026-7051 (`net/http`) and GO-2026-7052 (`net/http/internal/http2`), reported by the new `govulncheck` job.
 
+- Host-plane steps are judged by what they do. A command, AppleScript or browser script that its capability labels `read` no longer passes `unattended_change: false`, and is not run again by another tier. `script_policy` folders and command arguments that reach the product's private state are refused.
+- `jarvis.inputs.insert-input` types only into a field the policy lists in `sensitive_targets`, and an agent outside yolo mode can no longer start a discovery or a task in `drive` mode.
+
+### Changed
+
+- `jarvis discover`, `jarvis.discovery.start` and the discovery that `jarvis run` falls back to are dry runs unless a mode says otherwise (`--live`, or `mode: "drive"`). A dry run records `planned-capability.json` and publishes nothing; one that ends without a plan fails.
+- `events.jsonl` records carry `schema_version: 2` and, for timed actions, six clocks from capture to feedback. Version 1 journals still load.
+- An agent-operated replay, discovery or task, whether from `--yolo` or a yolo MCP client on a person's host, refuses a change step unless the policy sets `unattended_change: true`. The shipped bank policy does not. `--unattended` accepts only a revision a person promoted.
+- A discovery is verified against the same held-out lock as a replay before it publishes a capability, and by `jarvis.evidence.verify` afterwards.
+- `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
+- Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
+
+- The no-model fast path has a larger grammar (`internal/instant`): role words, fills, scroll amounts and repeats, and key chords, which always wait for a person. A task it can carry out needs no model key. The bank policy permits `key_chord`, and a program that marks one as a read is refused. `act` takes a role word, such as `press the Approve tab`, refuses an ambiguous name, and says so when a key chord or scroll cannot be done from there.
+- Discovery checks each step against the state the broker reads back, and the last screen before it publishes a capability or finishes a routed one: no open menu, no unsaved document, the address, tab, switch and JSON the task asked for. The verdict is `done_proof` in the run view and `done-proof.json` in the evidence. It can only refuse; the evidence verifier still decides. It takes a fresh capture, tells controls with one label apart, compares the query and fragment of a named address, and refuses a change that no screen has shown; a step with no visible effect is reported to the model instead of being counted as verified.
+- Discovery and assisted recovery send the controls on the screen as compact text: one full `[AX SNAPSHOT]`, then `[AX DELTA]` results with what changed. An image the model already has is not sent again, and prompt cache hints are set for the providers that take them.
+- Cached Gemini input is charged at a quarter of the input rate (price table `google-standard-2027-conservative-cached-2026-12-30`); `jarvis.budget.get` names the table, and `cache_hit_rate` in a discovery says how much of the input was cached.
+- Observations name a tagged `surface` instead of `window`, nodes a `handle` instead of `native_path`, and the screenshot may be absent, in evidence files, `jarvis.frame.get` and run views. Evidence recorded in the old shape can still be opened by Jarvis and the workbench.
+- `jarvis.memory.purge` also rebuilds the full-text index and empties the write-ahead log; `scrubbed: false` says another process was using the database and the log may still hold deleted text.
+- The qualification bridge takes a `human_act` only by `target_id`; it no longer accepts an act spec.
+- `jarvis doctor` fails on Linux and macOS when the host does not link the Go-Rust FFI runtime (a `CGO_ENABLED=0` build); before, it only warned. Windows still only warns.
+- Assisted recovery offers every unique enabled button the policy lists as read-only, not only Back and Dismiss. Only a lone Back or Dismiss is pressed without asking the decider.
+- Locator hits in `bundle.json` and `rung_indexes` in campaign reports name the reviewed selector, also when run hints tried it first.
+- A policy with `schema_version: 2` may allow host-plane steps with `script_policy`, but not together with `sandbox`.
+- A finished run is written to desktop memory in the background, so `jarvis.memory.runs` can show it a moment after the run ends.
+
+- The approval prompt of `jarvis replay` and `discover`, the `needs_human` event, the run view (`pending_detail`) and the workbench show the command, script, request or keys that wait. The workbench can approve or deny a host-plane step, which has no control on the screen.
+- `[AX SNAPSHOT]` and `[AX DELTA]` lines carry `toggle=`, `focused` and `secure`.
+- A `sandbox` that names `allowed_commands` is refused; nothing read it.
+
 ### Added
+
+- Session modes `drive`, `background`, `dry_run` and `guide` for replays, discoveries and tasks. A run that sends no input is marked by `mode.json` and never counts for or against a capability.
+- `jarvis trace replay` reads `events.jsonl`, and `--table` prints its action timings.
+- Model providers (`internal/llmrouter`) for the planner and decider roles of `.local/model-profile.json`: Gemini, Anthropic, Bedrock, OpenAI, xAI, OpenRouter and OpenAI-compatible or local servers, charged to one campaign ledger. A vendor's key goes only to that vendor's host.
+- `jarvis run` and `jarvis.task.run|get|cancel` replay the catalog capability a task matches, or discover it.
+- Interactive sessions (`jarvis.session.open|mode|step|get|close`): step a tenant's application by hand in any mode, with an epoch that fences mode changes and opt-in live voice. Drive mode, voice and approvals are refused to agents outside yolo mode, and an agent cannot reach a session a person opened.
+- `jarvis voice`: local speech-to-text, or a metered Gemini Live session over supplied audio. It cannot act on the desktop.
+- Local desktop memory (`jarvis.memory.*`), profiles and policies for applications beyond the bank, and `jarvis browser-check`.
+- Host-plane steps (`http_request`, `exec_script`, `run_command`, `run_applescript`, `run_browser_script`) under a policy's `script_policy` and one command gate. No shipped policy allows any.
+- Execution tiers of schema 2 capabilities: `replay --tier`, and `run --capability`, `--tier` and `--allow-discovery`, with fallback only when the failed tier certainly changed nothing. A dry run or a guide plans host steps without running them, does not fall back and does not touch the health of a tier.
+- Run hints (`.local/run-hints`): learned selector order, settle time and read-only recoveries for later replays of the same program and tenant, sealed in each run's evidence as `run-hints.json`. `jarvis memory export-overlay` writes them as an overlay to review.
+- `jarvis.anchor.create` takes a `target` to keep the anchor for later runs; only a person may set it.
+- `jarvis.inputs.insert-input` types a stored value into a reviewed editable field. Stored inputs may be sensitive strings, objects, arrays or files (files cannot be inserted yet), and the bank binary is optional for `jarvis serve`.
+- `replay --assist-provider fixture` and `--assist-fixture`: offline rehearsal of assisted recovery. `assistance.json` records the choice, its cost and whether it was live.
+- `cmd/qualify`: scenarios `gemini-live` and `gemini-assist`, report schema 4 with phase timings and latency percentiles, and `--apply-catalog`.
+- Agents may not set `provider`, `base_url`, `assist_provider` or `assist_base_url` outside yolo mode, and `jarvis.voice.*` and memory writes are human-only.
+- `jarvis-safety` crate and `desktop/gusset-umbrella`: one archive holding DevCouncil's engine and the `jarvis.safety` opcode, built from a checked-in lockfile that `dev audit` covers.
+- Qualification operator bridge (`internal/qualifybridge`): a loopback page behind a bearer token for takeover, human acts, handback and digest-bound approval, used by `cmd/qualify --interactive` and `jarvis serve --qualify-bridge` (terminal only). New scenarios `session-expired`, `visual-click` and `uncertain-delivery`, and `--compare` for finished reports.
+- `dev test` fails when `evidence/build-verification.json` names other upstream revisions than `upstream.lock.json`.
+- `doctor` and `cmd/qualify` recognize a broker that reports Wayland portal/PipeWire or Windows Graphics Capture backends. The pinned Manvi broker has neither, so Wayland sessions are still refused.
 
 - Durable `jarvis serve` log (`docs/logs.md`): redacted, 7 days and 64 MiB, mirrors serve's stderr, never touches stdout. `jarvis logs [--path] [--tail N] [--json]` reads it and `jarvis doctor` reports its directory. Env: `JARVIS_LOG_DIR`, `JARVIS_FILE_LOG`, `JARVIS_LOG_LEVEL`.
 - Agent CLI (`docs/agent-cli.md`):
@@ -21,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Exit codes: 2 usage, 3 refused, 4 needs a human, 5 timeout.
   - A default-deny table (`internal/app/agent.go`) classifies every `jarvis.*` op and refuses agents approval (`run.control` approve/resume), act, takeover, handback, assist, promotion, `key.set`, `inputs.get`/`put` and export.
   - Path params must resolve inside the root and outside `.local/`.
+- MCP server (`docs/agent-cli.md#mcp-server`):
+  - `jarvis mcp` serves the `jarvis.*` operations with typed schemas on stdio, or with `--http 127.0.0.1:PORT` over HTTP and WebSocket behind a per-launch bearer token in a `0600` file.
+  - `jarvis serve --listen PATH [--idle-exit D]` serves agents on an owner-only Unix socket and exits when idle. A stdio `jarvis serve` serves the same socket for its root, so an agent reaches the workbench's runs; without one, `jarvis mcp` starts a daemon. `serve --mcp-listen` adds the HTTP gateway.
+  - `AdmitAgentLive` gates every call on these transports: `process-scoped` operations are admitted, `human-only` ones stay refused outside yolo mode, and `inputs.get` in every mode. `run.start` and `discovery.start` path params must now resolve inside the root and outside `.local/`.
+  - `plugins/jarvis/` is the Agent Plugin 1.0 manifest Manvi's plugin loader reads.
 - Agent yolo mode, opt-in by owner direction (`--yolo` or `JARVIS_AGENT_MODE=yolo`; `docs/agent-cli.md#yolo-mode`):
   - `replay`/`discover --events --yolo` let an agent answer gates with strict NDJSON controls on stdin. Approve and deny must name the pending gate's epoch, action and observation. EOF or `--gate-timeout` at a gate cancels the run (exit 4).
   - `call --yolo` admits `catalog.promote` and `inputs.put`. `inputs.get` and ops that need a live run stay refused.
@@ -55,6 +109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dev test` and `dev gusset` no longer go silent in Manvi's Go tests, as a Windows CI run did for 83 minutes until the job's own limit. The step now streams (`go test -json`, shown as the usual text), says what is running after two quiet minutes, is stopped after 45, and names every package and test that started and never finished. It runs with `-count=1`, as Manvi's own CI does: `go test`'s result cache looks up again, after the tests have passed and outside `-timeout`, every path in the module that they touched, which is the likely but unproven cause. The Rust binaries those tests execute are built in a step ahead of them.
+- On Windows, stopping a `dev test` step stops everything it started, through a job object. Only the direct child was stopped before.
+- The README says that private files on Windows are only as private as the product folder: Jarvis sets no access list there.
+- On Windows, desktop memory opens again: the database address is built from the drive, UNC or `\\?\` path, and on every system a folder name with a space, `#`, `?` or `%` works.
+- On Windows, closing Jarvis after the broker, the bank or a speech worker has already stopped no longer ends in `invalid argument`.
+- On Windows, the checks that keep host-plane steps and agents out of private state read a path the way the system does: `/` and `\`, drive roots, `\\?\` and MSYS spellings, any letter case, NTFS stream names, options written with a colon, and junctions, also when a wildcard finds them. What Git for Windows' tools make of an argument (`~`, braces, quotes, `/c/` behind any `..`) counts too. `script_policy` folders on a network share are refused unless the product is on that share. On every system the folder that holds the MCP gateway token is private state too.
+- On every system, an argument that reaches private state through a link and `..` (`link/../private`), or in a `file:` URL, is refused.
 - `jarvis replay`/`discover` without `--events` cancel at a human gate once stdin reaches EOF, instead of waiting there for the run's own timeout (`cmd/jarvis/watch.go`), and a gate's identity is joined with a separator, so two different gates cannot share a key and leave the second unprompted (`gateKey`).
 - The inputs audit line names its actor (`actor=agent` for a yolo-mode operator, `actor=person` otherwise). `cmd/qualify` refuses to start with `JARVIS_AGENT_MODE` set; `docs/agent-cli.md` no longer claims its per-run operator check is what keeps agents out, says what `--export` and the `call` path check do and do not cover.
 - `jarvis replay --unattended` refuses a capability revision an agent last promoted in yolo mode (`internal/app/catalog_gate.go`: `refuseAgentPromotion`). The promote handler set the catalog status to approved for an agent as for a person, and only `.local/promotions/<id>.json` recorded who, so an agent-promoted capability (one it registered itself, even) ran unattended in default mode as if a person had approved it. A person promoting the same revision again admits it; an unreadable history refuses. Security impact: narrows what runs unattended; nothing newly runs.

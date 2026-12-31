@@ -89,6 +89,10 @@ func TestStartAndDiscoverAdmitConfiguredTimeout(t *testing.T) {
 
 func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 	t.Run("replay_execute", func(t *testing.T) {
+		balance, err := filepath.Abs(filepath.Join("..", "..", "examples", "balance.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		root := t.TempDir()
 		a, err := New(context.Background(), Config{Root: root})
 		if err != nil {
@@ -100,9 +104,13 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Wait for the run context to expire before execute runs openBankSession.
+		// Wait for the run context to expire before execute runs openAppSession.
 		<-ctx.Done()
-		a.execute(ctx, entry, nil, tenantBinding{}, nil, StartRequest{Tenant: "north"})
+		p, err := a.Compile(balance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.execute(ctx, entry, []tierPlan{{name: "ui", kind: "ui", program: p}}, tenantBinding{}, nil, StartRequest{Tenant: "north"})
 
 		v, err := a.Get(entry.view.RunID)
 		if err != nil {
@@ -122,6 +130,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 
 	t.Run("discovery", func(t *testing.T) {
 		root := t.TempDir()
+		installBankProfile(t, root, "north")
 		a, err := New(context.Background(), Config{Root: root})
 		if err != nil {
 			t.Fatal(err)
@@ -133,7 +142,7 @@ func TestExecuteAndDiscoverRecordTimedOutOnDeadlineExceeded(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-ctx.Done()
-		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture})
+		a.discover(ctx, entry, DiscoveryRequest{Tenant: "north", Task: "check", Provider: DiscoveryProviderFixture}, PlannerConfig{Provider: DiscoveryProviderFixture}, splitDeciderModels{}, catalogRouteResult{})
 
 		v, err := a.Get(entry.view.RunID)
 		if err != nil {
@@ -214,11 +223,11 @@ func TestServeStartAndDiscoveryBackwardCompatibility(t *testing.T) {
 		payload string
 		wantErr string
 	}{
-		{"jarvis.run.start", `{"tenant":"west"}`, "tenant must be north or south"},
-		{"jarvis.run.start", `{"tenant":"west","timeout_ms":5000}`, "tenant must be north or south"},
+		{"jarvis.run.start", `{"tenant":"west"}`, "unknown tenant binding"},
+		{"jarvis.run.start", `{"tenant":"west","timeout_ms":5000}`, "unknown tenant binding"},
 		{"jarvis.run.start", `{"tenant":"north","timeout_ms":-1}`, "timeout_ms must be non-negative"},
-		{"jarvis.discovery.start", `{"tenant":"west","task":"hi"}`, "tenant must be north or south"},
-		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","timeout_ms":900000}`, "tenant must be north or south"},
+		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","provider":"fixture"}`, "unknown tenant binding"},
+		{"jarvis.discovery.start", `{"tenant":"west","task":"hi","provider":"fixture","timeout_ms":900000}`, "unknown tenant binding"},
 		{"jarvis.discovery.start", `{"tenant":"north","task":"hi","timeout_ms":-1}`, "timeout_ms must be non-negative"},
 	}
 	for _, tc := range cases {

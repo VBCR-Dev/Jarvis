@@ -45,8 +45,8 @@ func TestFinalizeDiagnosticMacOSPermissionsAndOrder(t *testing.T) {
 	if got := checkByID(t, d.Checks, "binaries"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("binaries = %+v", got)
 	}
-	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn || got.Scope != DiagnosticScopeCore {
-		t.Fatalf("gusset not_linked must be warn/core, got %+v", got)
+	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusFail || got.Scope != DiagnosticScopeCore || got.Label != "FFI runtime (gusset)" {
+		t.Fatalf("gusset not_linked on darwin must be fail/core, got %+v", got)
 	}
 	if got := checkByID(t, d.Checks, "broker_probe"); got.Status != DiagnosticStatusPass || got.Scope != DiagnosticScopeCore {
 		t.Fatalf("broker_probe = %+v", got)
@@ -65,8 +65,8 @@ func TestFinalizeDiagnosticMacOSPermissionsAndOrder(t *testing.T) {
 	}
 }
 
-func TestFinalizeDiagnosticMacOSReadyWithNotLinkedGussetAndNoGemini(t *testing.T) {
-	d := finalizeDiagnostic(Diagnostic{
+func TestFinalizeDiagnosticNotLinkedGussetByPlatform(t *testing.T) {
+	darwinNotLinked := finalizeDiagnostic(Diagnostic{
 		Platform:         "darwin",
 		Architecture:     "arm64",
 		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
@@ -75,14 +75,61 @@ func TestFinalizeDiagnosticMacOSReadyWithNotLinkedGussetAndNoGemini(t *testing.T
 		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"macos","accessibility":{"state":"granted"},"screen_capture":{"state":"granted"}}`),
 		Qualification:    "not_tested",
 	})
+	if darwinNotLinked.Ready {
+		t.Fatalf("expected Ready=false on darwin when gusset is not_linked, got checks=%+v", darwinNotLinked.Checks)
+	}
+	if got := checkByID(t, darwinNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusFail {
+		t.Fatalf("darwin gusset = %+v, want fail", got)
+	}
 
-	if !d.Ready {
-		t.Fatalf("expected Ready=true when all core checks pass or warn, got checks=%+v", d.Checks)
+	linuxNotLinked := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: true,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if linuxNotLinked.Ready {
+		t.Fatalf("expected Ready=false on linux when gusset is not_linked, got checks=%+v", linuxNotLinked.Checks)
 	}
-	if got := checkByID(t, d.Checks, "gusset"); got.Status != DiagnosticStatusWarn {
-		t.Fatalf("gusset = %+v, want warn", got)
+	if got := checkByID(t, linuxNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusFail {
+		t.Fatalf("linux gusset = %+v, want fail", got)
 	}
-	if got := checkByID(t, d.Checks, "gemini_credential"); got.Status != DiagnosticStatusWarn {
+
+	windowsNotLinked := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"state":"available"},"screen_capture":{"state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !windowsNotLinked.Ready {
+		t.Fatalf("expected Ready=true on windows when gusset is not_linked, got checks=%+v", windowsNotLinked.Checks)
+	}
+	if got := checkByID(t, windowsNotLinked.Checks, "gusset"); got.Status != DiagnosticStatusWarn {
+		t.Fatalf("windows gusset = %+v, want warn", got)
+	}
+
+	darwinReadyNoGemini := finalizeDiagnostic(Diagnostic{
+		Platform:         "darwin",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"macos","accessibility":{"state":"granted"},"screen_capture":{"state":"granted"}}`),
+		Qualification:    "not_tested",
+	})
+	if !darwinReadyNoGemini.Ready {
+		t.Fatalf("expected Ready=true on darwin when gusset is ok and only discovery check warns, got checks=%+v", darwinReadyNoGemini.Checks)
+	}
+	if got := checkByID(t, darwinReadyNoGemini.Checks, "gusset"); got.Status != DiagnosticStatusPass {
+		t.Fatalf("darwin gusset = %+v, want pass", got)
+	}
+	if got := checkByID(t, darwinReadyNoGemini.Checks, "gemini_credential"); got.Status != DiagnosticStatusWarn {
 		t.Fatalf("gemini_credential = %+v, want warn", got)
 	}
 }
@@ -354,5 +401,162 @@ func TestFinalizeDiagnosticWindowsNotTestedScreenCaptureStaysReady(t *testing.T)
 	sc := checkByID(t, d.Checks, "screen_capture")
 	if sc.Status != DiagnosticStatusWarn || sc.Detail != "Windows GDI window capture is present but not yet qualified." {
 		t.Fatalf("screen_capture = %+v, want warn with Windows GDI detail", sc)
+	}
+}
+
+func TestCheckGussetLabelsAndDetails(t *testing.T) {
+	tests := []struct {
+		name       string
+		gusset     string
+		wantStatus string
+		wantDetail string
+	}{
+		{
+			name:       "ok",
+			gusset:     "ok",
+			wantStatus: DiagnosticStatusPass,
+			wantDetail: "Go-Rust FFI runtime self-test passed.",
+		},
+		{
+			name:       "not_linked",
+			gusset:     "not_linked",
+			wantStatus: DiagnosticStatusWarn,
+			wantDetail: "Go-Rust FFI runtime is not linked in this cgo-off build.",
+		},
+		{
+			name:       "empty",
+			gusset:     "",
+			wantStatus: DiagnosticStatusFail,
+			wantDetail: "FFI runtime status unavailable.",
+		},
+		{
+			name:       "failure_preserves_raw_error",
+			gusset:     "failed: self-test panicked",
+			wantStatus: DiagnosticStatusFail,
+			wantDetail: "failed: self-test panicked",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkGusset(Diagnostic{Gusset: tc.gusset})
+			if got.ID != "gusset" {
+				t.Errorf("ID = %q, want %q", got.ID, "gusset")
+			}
+			if got.Label != "FFI runtime (gusset)" {
+				t.Errorf("Label = %q, want %q", got.Label, "FFI runtime (gusset)")
+			}
+			if got.Scope != DiagnosticScopeCore {
+				t.Errorf("Scope = %q, want %q", got.Scope, DiagnosticScopeCore)
+			}
+			if got.Status != tc.wantStatus {
+				t.Errorf("Status = %q, want %q", got.Status, tc.wantStatus)
+			}
+			if got.Detail != tc.wantDetail {
+				t.Errorf("Detail = %q, want %q", got.Detail, tc.wantDetail)
+			}
+			for _, field := range []string{got.Label, got.Detail, got.Remediation} {
+				if strings.Contains(strings.ToLower(field), "policy engine") {
+					t.Errorf("checkGusset(%q) must not mention policy engine, got %q", tc.gusset, field)
+				}
+			}
+		})
+	}
+}
+
+func TestFinalizeDiagnosticLinuxWaylandReadyAndFailure(t *testing.T) {
+	passing := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !passing.Ready {
+		t.Fatalf("expected wayland passing diagnostic to be ready: %+v", passing.Checks)
+	}
+	sc := checkByID(t, passing.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusPass || !strings.Contains(sc.Detail, "Wayland portal/PipeWire") {
+		t.Fatalf("unexpected wayland screen_capture check: %+v", sc)
+	}
+
+	failing := finalizeDiagnostic(Diagnostic{
+		Platform:         "linux",
+		Architecture:     "amd64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "ok",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"wayland","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"xdg_portal_pipewire","scope":"private_window","state":"unavailable"}}`),
+		Qualification:    "not_tested",
+	})
+	if failing.Ready {
+		t.Fatal("expected failing wayland diagnostic to have Ready=false")
+	}
+	scFail := checkByID(t, failing.Checks, "screen_capture")
+	if scFail.Status != DiagnosticStatusFail || !strings.Contains(scFail.Remediation, "xdg-desktop-portal") || !strings.Contains(scFail.Remediation, "PipeWire") {
+		t.Fatalf("unexpected wayland screen_capture failure check: %+v", scFail)
+	}
+}
+
+func TestFinalizeDiagnosticWindowsWGCAndUIAReadyAndFailure(t *testing.T) {
+	passing := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"wgc_d3d11","scope":"window","state":"available"}}`),
+		Qualification:    "not_tested",
+	})
+	if !passing.Ready {
+		t.Fatalf("expected windows WGC/UIA passing diagnostic to be ready: %+v", passing.Checks)
+	}
+	ax := checkByID(t, passing.Checks, "accessibility")
+	if ax.Status != DiagnosticStatusPass {
+		t.Fatalf("accessibility = %+v, want pass", ax)
+	}
+	sc := checkByID(t, passing.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusPass || !strings.Contains(sc.Detail, "WGC/D3D11") {
+		t.Fatalf("unexpected windows WGC screen_capture check: %+v", sc)
+	}
+
+	failing := finalizeDiagnostic(Diagnostic{
+		Platform:         "windows",
+		Architecture:     "arm64",
+		Binaries:         map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:           "not_linked",
+		GeminiConfigured: false,
+		Broker:           json.RawMessage(`{"protocol_version":1,"platform":"windows","accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"wgc_d3d11","scope":"window","state":"unavailable"}}`),
+		Qualification:    "not_tested",
+	})
+	if failing.Ready {
+		t.Fatal("expected failing windows WGC diagnostic to have Ready=false")
+	}
+	scFail := checkByID(t, failing.Checks, "screen_capture")
+	if scFail.Status != DiagnosticStatusFail || !strings.Contains(scFail.Detail, "WGC/D3D11") || !strings.Contains(scFail.Remediation, "WGC/D3D11") {
+		t.Fatalf("unexpected windows WGC screen_capture failure check: %+v", scFail)
+	}
+}
+
+// The pinned broker answers a Wayland session with session "x11" and an
+// unavailable x11_get_image backend. Doctor must not turn that into readiness
+// or point at a portal backend the broker does not have.
+func TestFinalizeDiagnosticPinnedX11BrokerOnWaylandIsNotReady(t *testing.T) {
+	diag := finalizeDiagnostic(Diagnostic{
+		Platform:      "linux",
+		Architecture:  "amd64",
+		Binaries:      map[string]bool{"broker": true, "bank": true, "verifier": true},
+		Gusset:        "ok",
+		Broker:        json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":"unavailable"}}`),
+		Qualification: "not_tested",
+	})
+	if diag.Ready {
+		t.Fatal("doctor reported ready on a Wayland session the pinned broker refuses")
+	}
+	sc := checkByID(t, diag.Checks, "screen_capture")
+	if sc.Status != DiagnosticStatusFail || !strings.Contains(sc.Remediation, "does not support window capture in Wayland") {
+		t.Fatalf("screen_capture = %+v", sc)
 	}
 }

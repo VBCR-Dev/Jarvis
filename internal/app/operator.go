@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 
@@ -9,9 +10,43 @@ import (
 
 // OperatorAgent marks an App whose runs an agent drives (`jarvis --yolo`).
 // The empty operator is the default: a person at the workbench or terminal.
-// Only cmd/jarvis sets it; the stdio host the workbench spawns never does, so
-// it cannot be set over the wire.
+// It is never a request parameter: cmd/jarvis sets it for a whole App, and
+// AgentModule for the requests of a transport the host opened in yolo mode.
 const OperatorAgent = "agent"
+
+type operatorKey struct{}
+
+func withOperator(ctx context.Context, operator string) context.Context {
+	return context.WithValue(ctx, operatorKey{}, operator)
+}
+
+type agentCallerKey struct{}
+
+// withAgentCaller marks a request that came over an agent transport, in any mode.
+func withAgentCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agentCallerKey{}, true)
+}
+
+func (a *App) fromAgent(ctx context.Context) bool {
+	marked, _ := ctx.Value(agentCallerKey{}).(bool)
+	return marked || a.requestOperator(ctx) == OperatorAgent
+}
+
+// requestOperator is who a host-plane request acts for: the operator its
+// transport was opened with, or else this App's.
+func (a *App) requestOperator(ctx context.Context) string {
+	if operator, ok := ctx.Value(operatorKey{}).(string); ok {
+		return operator
+	}
+	return a.cfg.Operator
+}
+
+// actsForAgent reports whether nobody attends what operator starts, so a step
+// that changes something needs the policy's unattended_change. An agent's App
+// stays an agent's: a request can add that, never take it away.
+func (a *App) actsForAgent(operator string) bool {
+	return operator == OperatorAgent || a.cfg.Operator == OperatorAgent
+}
 
 func validOperator(operator string) error {
 	if operator != "" && operator != OperatorAgent {
@@ -39,6 +74,20 @@ func writeOperatorSidecar(dir, operator string) error {
 	return writeJSON(filepath.Join(dir, "operator.json"), operatorRecord{SchemaVersion: 1, Operator: operator, Mode: "yolo", HumanQualified: false})
 }
 
+// writeModeSidecar writes mode.json beside a run's bundle unless the run drove
+// the desktop normally. The bundle has no field for the mode, and evidence of a
+// run that sent no input must not pass for evidence of one that did.
+func writeModeSidecar(dir string, mode computer.SessionMode) error {
+	if mode == "" || mode == computer.ModeDrive {
+		return nil
+	}
+	return writeJSON(filepath.Join(dir, "mode.json"), struct {
+		SchemaVersion int                  `json:"schema_version"`
+		Mode          computer.SessionMode `json:"mode"`
+		SendsInput    bool                 `json:"sends_input"`
+	}{1, mode, mode.AllowsInput()})
+}
+
 // attributeRecord names the operator on records Manvi attributes to a person
 // or to no one. Manvi's runner hard-codes actor "human" for human_act and its
 // observations, and journals approve/deny as "automation" because a Control
@@ -58,11 +107,19 @@ func attributeRecord(record computer.Record, operator string) computer.Record {
 	return record
 }
 
+func (a *App) runOperator(e *runEntry) string {
+	if e != nil && e.operator != "" {
+		return e.operator
+	}
+	return a.cfg.Operator
+}
+
 // replaySink is the record sink of a frozen replay: attribution first, so the
 // hashed journal and the run view agree.
 func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
+	operator := a.runOperator(e)
 	return func(record computer.Record) error {
-		record = attributeRecord(record, a.cfg.Operator)
+		record = attributeRecord(record, operator)
 		prefix, err := recorder.record(record)
 		if err != nil {
 			return err
@@ -70,13 +127,14 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 		if prefix != "" && record.Observation != nil {
 			e.recordFrame(record.Observation.ID, prefix)
 		}
+		e.mu.Lock()
+		e.learning.observe(record)
+		e.mu.Unlock()
 		return e.appendRecord(record)
 	}
 }
 
 // discoverySink is the record sink of a discovery run.
-func (a *App) discoverySink(writer *discoveryWriter, e *runEntry) func(computer.Record) error {
-	return func(record computer.Record) error {
-		return writer.record(e, attributeRecord(record, a.cfg.Operator))
-	}
+func (a *App) discoverySink(recorder *Recorder, e *runEntry) func(computer.Record) error {
+	return a.replaySink(recorder, e)
 }

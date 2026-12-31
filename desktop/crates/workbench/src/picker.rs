@@ -717,6 +717,7 @@ mod tests {
 
         // Standard 1x display with non-zero window origin (100, 200).
         let win_1x = Window {
+            surface_id: String::new(),
             pid: 1,
             window_id: 10,
             title: "Bank".into(),
@@ -772,6 +773,7 @@ mod tests {
     #[test]
     fn hit_test_picks_smallest_enclosing_nested_node() {
         let window = Window {
+            surface_id: String::new(),
             pid: 1,
             window_id: 1,
             title: "App".into(),
@@ -859,6 +861,7 @@ mod tests {
             complete: true,
             truncated_reason: String::new(),
             window: Window {
+                surface_id: String::new(),
                 pid: 1,
                 window_id: 1,
                 title: "Legacy".into(),
@@ -926,6 +929,7 @@ mod tests {
             complete: true,
             truncated_reason: String::new(),
             window: Window {
+                surface_id: String::new(),
                 pid: 1,
                 window_id: 1,
                 title: "Bank App".into(),

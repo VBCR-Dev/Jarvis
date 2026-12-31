@@ -37,7 +37,7 @@ func costNodes(n int) []computer.Node {
 		nodes[i] = computer.Node{
 			ID: fmt.Sprintf("node-%d", i), Role: "text_field", Name: fmt.Sprintf("Field %d", i),
 			Value: &value, Identifier: &identifier, Parent: &parent, Bounds: &bounds,
-			Enabled: true, Editable: i%2 == 0, Actions: []string{"press", "focus"}, NativePath: []uint32{0, uint32(i)},
+			Enabled: true, Editable: i%2 == 0, Actions: []string{"press", "focus"}, Handle: computer.OSPathHandle(0, uint32(i)),
 		}
 	}
 	return nodes
@@ -46,9 +46,9 @@ func costNodes(n int) []computer.Node {
 func costObservation(id, frame string, nodes int) *computer.Observation {
 	return &computer.Observation{
 		ID: id, Epoch: 1, CapturedAtMillis: 1000, TreeAtMillis: 900, Complete: true,
-		Window:     computer.Window{PID: 42, ID: 7, Title: "Bank", ProcessIdentity: "bank", Foreground: true, Scale: 2},
+		Surface:    computer.OSWindowSurface(computer.Window{PID: 42, ID: 7, Title: "Bank", ProcessIdentity: "bank", Foreground: true, Scale: 2}),
 		Nodes:      costNodes(nodes),
-		Screenshot: computer.Screenshot{MIMEType: "image/png", Base64: frame, Width: 1600, Height: 1200},
+		Screenshot: &computer.Screenshot{MIMEType: "image/png", Base64: frame, Width: 1600, Height: 1200},
 	}
 }
 

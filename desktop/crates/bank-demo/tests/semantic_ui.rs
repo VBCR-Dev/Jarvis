@@ -567,3 +567,26 @@ fn member_not_found_status_is_unchanged_without_permission_fault() {
     assert_eq!(harness.state().status(), "Member not found");
     assert_eq!(harness.state().page(), Page::Lookup);
 }
+
+#[test]
+fn uncertain_delivery_commits_state_without_ui_acknowledgment_and_requests_exit() {
+    assert_eq!(
+        Fault::parse("uncertain-delivery").unwrap(),
+        Fault::UncertainDelivery
+    );
+    let fixture = Fixture::new();
+    let mut harness = harness(Tenant::North, Fault::UncertainDelivery, &fixture);
+    prepare(&mut harness);
+    harness
+        .get_by_role_and_label(Role::Button, "Confirm creation")
+        .click();
+    harness.run();
+    assert_eq!(harness.state().status(), "Delivery uncertain");
+    assert_eq!(harness.state().page(), Page::Review);
+    assert!(harness.state().crash_requested());
+    let disk: jarvis_bank::state::BankState =
+        serde_json::from_slice(&std::fs::read(fixture.0.join("state.json")).unwrap()).unwrap();
+    assert_eq!(disk.revision, 1);
+    assert_eq!(disk.members[0].subaccounts.len(), 1);
+    assert_eq!(disk.members[0].subaccounts[0].name, "Rainy day");
+}

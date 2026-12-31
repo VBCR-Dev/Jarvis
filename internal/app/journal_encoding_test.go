@@ -25,29 +25,29 @@ func encodingRecord() computer.Record {
 		Kind: "observation", Stage: "observe", ActionID: "run:step-1", Actor: "automation", Epoch: 3,
 		Observation: &computer.Observation{
 			ID: "obs-1", Epoch: 3, Complete: true,
-			Window: computer.Window{PID: 7, ID: 9, Title: "Bank <main> & co", Foreground: true, Scale: 2},
+			Surface: computer.OSWindowSurface(computer.Window{PID: 7, ID: 9, Title: "Bank <main> & co", Foreground: true, Scale: 2}),
 			Nodes: []computer.Node{
 				{ID: "n1", Role: "text_field", Name: "Balance", Value: &value, Enabled: true},
-				{ID: "n2", Role: "button", Name: "Send", Actions: []string{"press"}, NativePath: []uint32{0, 1}},
+				{ID: "n2", Role: "button", Name: "Send", Actions: []string{"press"}, Handle: computer.OSPathHandle(0, 1)},
 			},
-			Screenshot: computer.Screenshot{MIMEType: "image/png", Width: 10, Height: 20},
+			Screenshot: &computer.Screenshot{MIMEType: "image/png", Width: 10, Height: 20},
 		},
 		Event: &workflow.Event{Kind: "observed", Epoch: 3, Observation: workflow.Observation{ID: "o", Matches: 1}},
 	}
 }
 
-const wantEncodedLine = `{"kind":"observation","stage":"observe","action_id":"run:step-1","actor":"automation","epoch":3,"observation":{"observation_id":"obs-1","epoch":3,"captured_at_ms":0,"tree_at_ms":0,"window":{"pid":7,"window_id":9,"title":"Bank ~u003cmain~u003e ~u0026 co","process_identity":"","bounds":{"x":0,"y":0,"width":0,"height":0},"foreground":true,"scale":2},"nodes":[{"id":"n1","role":"text_field","name":"Balance","value":"a~u003cb~u003e~u0026c ~u2028 é","enabled":true,"editable":false,"actions":null,"native_path":null},{"id":"n2","role":"button","name":"Send","enabled":false,"editable":false,"actions":["press"],"native_path":[0,1]}],"screenshot":{"mime_type":"image/png","base64":"","width":10,"height":20},"complete":true},"event":{"sequence":0,"run_id":"","session_id":"","epoch":3,"elapsed_millis":0,"kind":"observed","observation":{"id":"o","target_id":"","matches":1,"complete":false,"actionable":false,"value":{"type":""}}}}`
+const wantEncodedLine = `{"kind":"observation","stage":"observe","action_id":"run:step-1","actor":"automation","epoch":3,"observation":{"observation_id":"obs-1","epoch":3,"captured_at_ms":0,"tree_at_ms":0,"surface":{"kind":"os_window","pid":7,"window_id":9,"title":"Bank ~u003cmain~u003e ~u0026 co","bounds":{"x":0,"y":0,"width":0,"height":0},"foreground":true,"scale":2},"nodes":[{"id":"n1","role":"text_field","name":"Balance","value":"a~u003cb~u003e~u0026c ~u2028 é","enabled":true,"editable":false,"actions":null,"handle":{"kind":""}},{"id":"n2","role":"button","name":"Send","enabled":false,"editable":false,"actions":["press"],"handle":{"kind":"os_path","path":[0,1]}}],"screenshot":{"mime_type":"image/png","base64":"","width":10,"height":20},"complete":true},"event":{"sequence":0,"run_id":"","session_id":"","epoch":3,"elapsed_millis":0,"kind":"observed","observation":{"id":"o","target_id":"","matches":1,"complete":false,"actionable":false,"value":{"type":""}}}}`
 
 const wantEncodedTree = `{
   "observation_id": "obs-1",
   "epoch": 3,
   "captured_at_ms": 0,
   "tree_at_ms": 0,
-  "window": {
+  "surface": {
+    "kind": "os_window",
     "pid": 7,
     "window_id": 9,
     "title": "Bank ~u003cmain~u003e ~u0026 co",
-    "process_identity": "",
     "bounds": {
       "x": 0,
       "y": 0,
@@ -66,7 +66,9 @@ const wantEncodedTree = `{
       "enabled": true,
       "editable": false,
       "actions": null,
-      "native_path": null
+      "handle": {
+        "kind": ""
+      }
     },
     {
       "id": "n2",
@@ -77,10 +79,13 @@ const wantEncodedTree = `{
       "actions": [
         "press"
       ],
-      "native_path": [
-        0,
-        1
-      ]
+      "handle": {
+        "kind": "os_path",
+        "path": [
+          0,
+          1
+        ]
+      }
     }
   ],
   "screenshot": {
@@ -92,6 +97,8 @@ const wantEncodedTree = `{
   "complete": true
 }`
 
+const wantEncodedLineV2 = `{"schema_version":2,"kind":"observation","stage":"observe","action_id":"run:step-1","actor":"automation","epoch":3,"observation":{"observation_id":"obs-1","epoch":3,"captured_at_ms":0,"tree_at_ms":0,"surface":{"kind":"os_window","pid":7,"window_id":9,"title":"Bank ~u003cmain~u003e ~u0026 co","bounds":{"x":0,"y":0,"width":0,"height":0},"foreground":true,"scale":2},"nodes":[{"id":"n1","role":"text_field","name":"Balance","value":"a~u003cb~u003e~u0026c ~u2028 é","enabled":true,"editable":false,"actions":null,"handle":{"kind":""}},{"id":"n2","role":"button","name":"Send","enabled":false,"editable":false,"actions":["press"],"handle":{"kind":"os_path","path":[0,1]}}],"screenshot":{"mime_type":"image/png","base64":"","width":10,"height":20},"complete":true},"event":{"sequence":0,"run_id":"","session_id":"","epoch":3,"elapsed_millis":0,"kind":"observed","observation":{"id":"o","target_id":"","matches":1,"complete":false,"actionable":false,"value":{"type":""}}},"timing":{"observation":12,"transport":3,"inference":45,"dispatch":8,"app_response":25,"feedback":5,"line":98,"total":100,"action":"step_01","mode":"dry_run","label":"Balance ~u003cok~u003e"}}`
+
 // TestJournalEncodingIsStable pins the bytes of the two journal encoders. The
 // verifier hashes frame trees and the journal is the run's durable record, so a
 // change in these bytes is a change to the evidence format and has to be a
@@ -102,7 +109,29 @@ func TestJournalEncodingIsStable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := unescape(wantEncodedLine); string(line) != want {
-		t.Fatalf("events.jsonl line changed:\nwant %s\ngot  %s", want, line)
+		t.Fatalf("events.jsonl v1 line changed:\nwant %s\ngot  %s", want, line)
+	}
+	v2 := encodingRecord()
+	v2.SchemaVersion = computer.RecordSchemaV2
+	v2.Timing = &computer.ActionTiming{
+		ObservationMS: 12,
+		TransportMS:   3,
+		InferenceMS:   45,
+		DispatchMS:    8,
+		AppResponseMS: 25,
+		FeedbackMS:    5,
+		LineMS:        98,
+		TotalMS:       100,
+		Action:        "step_01",
+		Mode:          "dry_run",
+		Label:         "Balance <ok>",
+	}
+	lineV2, err := encodeLine(v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := unescape(wantEncodedLineV2); string(lineV2) != want {
+		t.Fatalf("events.jsonl v2 line changed:\nwant %s\ngot  %s", want, lineV2)
 	}
 	tree, err := encodeTree(*encodingRecord().Observation)
 	if err != nil {
@@ -119,12 +148,12 @@ func TestJournalEncodingIsStable(t *testing.T) {
 func TestJournalEncodersMatchV1(t *testing.T) {
 	empty := ""
 	for name, mutate := range map[string]func(*computer.Observation){
-		"nil slices":           func(o *computer.Observation) { o.Nodes[0].Actions, o.Nodes[0].NativePath = nil, nil },
-		"empty non-nil slices": func(o *computer.Observation) { o.Nodes[0].Actions, o.Nodes[0].NativePath = []string{}, []uint32{} },
+		"nil slices":           func(o *computer.Observation) { o.Nodes[0].Actions, o.Nodes[0].Handle.Path = nil, nil },
+		"empty non-nil slices": func(o *computer.Observation) { o.Nodes[0].Actions, o.Nodes[0].Handle.Path = []string{}, []uint32{} },
 		"nil nodes":            func(o *computer.Observation) { o.Nodes = nil },
 		"empty non-nil nodes":  func(o *computer.Observation) { o.Nodes = []computer.Node{} },
 		"invalid UTF-8":        func(o *computer.Observation) { o.Nodes[0].Name = "bad\xff\xfeutf8 \xc3" },
-		"html-sensitive":       func(o *computer.Observation) { o.Window.Title = "<script>&amp;</script>" },
+		"html-sensitive":       func(o *computer.Observation) { o.Surface.Title = "<script>&amp;</script>" },
 		"empty string pointer": func(o *computer.Observation) { o.Nodes[0].Value = &empty },
 		"zero-valued flags":    func(o *computer.Observation) { o.Complete, o.PointerMotion = false, false },
 		"truncated reason set": func(o *computer.Observation) { o.TruncatedReason, o.PointerMotion = "limit", true },

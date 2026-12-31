@@ -25,6 +25,7 @@ func runPreCommit(ctx context.Context, root string, w io.Writer) error {
 
 	var stagedGo, stagedRust, stagedWorkflows []string
 	cargoManifestStaged := false
+	actionsChanged := false
 	for _, rel := range staged {
 		if rel == "desktop/Cargo.toml" {
 			cargoManifestStaged = true
@@ -36,11 +37,20 @@ func runPreCommit(ctx context.Context, root string, w io.Writer) error {
 			stagedRust = append(stagedRust, rel)
 		case isWorkflowPath(rel):
 			stagedWorkflows = append(stagedWorkflows, rel)
+		case isLocalActionPath(rel):
+			actionsChanged = true
 		}
+	}
+	if !actionsChanged {
+		deletedActions, err := hasStagedDeletedLocalActions(ctx, root)
+		if err != nil {
+			return err
+		}
+		actionsChanged = deletedActions
 	}
 
 	var tmpDir string
-	if len(stagedGo) > 0 || len(stagedRust) > 0 || len(stagedWorkflows) > 0 {
+	if len(stagedGo) > 0 || len(stagedRust) > 0 || len(stagedWorkflows) > 0 || actionsChanged {
 		tmpDir, err = os.MkdirTemp("", "jarvis-pre-commit-*")
 		if err != nil {
 			return fmt.Errorf("pre-commit: create temp dir: %w", err)
@@ -74,9 +84,9 @@ func runPreCommit(ctx context.Context, root string, w io.Writer) error {
 		}
 	}
 
-	// 5. Lint staged GitHub Actions workflow blobs with actionlint.
-	if len(stagedWorkflows) > 0 {
-		if err := checkStagedActionlint(ctx, root, tmpDir, stagedWorkflows, w); err != nil {
+	// 5. Lint staged GitHub Actions workflows and local actions with actionlint.
+	if len(stagedWorkflows) > 0 || actionsChanged {
+		if err := checkStagedActionlint(ctx, root, tmpDir, stagedWorkflows, actionsChanged, w); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -93,6 +103,10 @@ func isWorkflowPath(rel string) bool {
 	}
 	ext := path.Ext(rel)
 	return ext == ".yml" || ext == ".yaml"
+}
+
+func isLocalActionPath(rel string) bool {
+	return strings.HasPrefix(rel, ".github/actions/")
 }
 
 func gitStdout(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -122,8 +136,22 @@ func listStagedFiles(ctx context.Context, root string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pre-commit: list staged files: %w", err)
 	}
+	return splitNullTerminatedPaths(out), nil
+}
+
+// hasStagedDeletedLocalActions reports whether any file under .github/actions/
+// is staged for deletion in the Git index.
+func hasStagedDeletedLocalActions(ctx context.Context, root string) (bool, error) {
+	out, err := gitStdout(ctx, root, "diff", "--cached", "--name-only", "--diff-filter=D", "-z", "--", ".github/actions")
+	if err != nil {
+		return false, fmt.Errorf("pre-commit: list staged deleted local actions: %w", err)
+	}
+	return len(splitNullTerminatedPaths(out)) > 0, nil
+}
+
+func splitNullTerminatedPaths(out []byte) []string {
 	if len(out) == 0 {
-		return nil, nil
+		return nil
 	}
 	parts := bytes.Split(out, []byte{0})
 	files := make([]string, 0, len(parts))
@@ -134,7 +162,7 @@ func listStagedFiles(ctx context.Context, root string) ([]string, error) {
 		files = append(files, string(p))
 	}
 	slices.Sort(files)
-	return files, nil
+	return files
 }
 
 // materializeStagedFiles extracts each repo-relative staged path from the Git
@@ -301,7 +329,25 @@ func checkoutStagedRust(ctx context.Context, root, treeDir string) error {
 	return nil
 }
 
-func checkStagedActionlint(ctx context.Context, root, tmpDir string, stagedWorkflows []string, w io.Writer) error {
+func checkStagedActionlint(ctx context.Context, root, tmpDir string, stagedWorkflows []string, actionsChanged bool, w io.Writer) error {
+	list, err := gitStdout(ctx, root, "ls-files", "-z", "--cached", "--", ".github/workflows", ".github/actions", ".github/actionlint.*")
+	if err != nil {
+		return fmt.Errorf("pre-commit [actionlint]: list indexed GitHub Actions files: %w", err)
+	}
+	var targets []string
+	if actionsChanged {
+		for _, rel := range splitNullTerminatedPaths(list) {
+			if isWorkflowPath(rel) {
+				targets = append(targets, rel)
+			}
+		}
+	} else {
+		targets = stagedWorkflows
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
 	if _, err := exec.LookPath("actionlint"); err != nil {
 		msg := "pre-commit [actionlint]: actionlint is required to validate staged GitHub Actions workflows.\n" +
 			"pre-commit [actionlint]: install with: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 (or brew install actionlint).\n" +
@@ -309,11 +355,21 @@ func checkStagedActionlint(ctx context.Context, root, tmpDir string, stagedWorkf
 		_, _ = io.WriteString(w, msg)
 		return errors.New("pre-commit [actionlint]: actionlint not found on PATH (install with: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12, or bypass with: git commit --no-verify)")
 	}
-	paths, err := materializeStagedFiles(ctx, root, tmpDir, stagedWorkflows)
-	if err != nil {
+
+	treeDir := filepath.Join(tmpDir, "actionlint-tree")
+	if err := checkoutStagedActionlintTree(ctx, root, treeDir, list); err != nil {
 		return err
 	}
-	cmd := newCommand(ctx, nil, tmpDir, "actionlint", paths...)
+
+	paths := make([]string, 0, len(targets))
+	for _, rel := range targets {
+		if err := validateRelativeGitPath(rel); err != nil {
+			return fmt.Errorf("pre-commit: %w", err)
+		}
+		paths = append(paths, filepath.FromSlash(rel))
+	}
+
+	cmd := newCommand(ctx, nil, treeDir, "actionlint", paths...)
 	cmd.Stdout, cmd.Stderr = w, w
 	ownProcessGroup(cmd)
 	err = cmd.Run()
@@ -324,6 +380,35 @@ func checkStagedActionlint(ctx context.Context, root, tmpDir string, stagedWorkf
 	if err != nil {
 		fmt.Fprintf(w, "pre-commit [actionlint]: staged workflow validation failed; fix the workflow errors above and re-stage them.\n")
 		return fmt.Errorf("pre-commit [actionlint]: %w", err)
+	}
+	return nil
+}
+
+// checkoutStagedActionlintTree writes the indexed GitHub Actions blobs in list
+// into treeDir, preserving relative paths, without touching the working tree or
+// the Git index.
+func checkoutStagedActionlintTree(ctx context.Context, root, treeDir string, list []byte) error {
+	// actionlint discovers the repository root by searching upward for a .git
+	// entry; without it, local composite actions (./.github/actions/...) and
+	// .github/actionlint.* config files are skipped.
+	if err := os.MkdirAll(filepath.Join(treeDir, ".git"), 0700); err != nil {
+		return fmt.Errorf("pre-commit [actionlint]: create staged tree: %w", err)
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	cmd := newCommand(ctx, nil, root, "git", "checkout-index", "-z", "--stdin", "--prefix="+treeDir+string(filepath.Separator))
+	cmd.Stdin = bytes.NewReader(list)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	ownProcessGroup(cmd)
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	stopProcessGroup(cmd)
+	if err != nil {
+		return fmt.Errorf("pre-commit [actionlint]: check out staged GitHub Actions files: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }

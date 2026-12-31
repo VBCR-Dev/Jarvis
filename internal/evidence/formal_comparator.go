@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 )
 
 const maxHeldOutFileBytes = 8 << 20
@@ -89,7 +91,7 @@ func verifyArtifactConfinementAndDigests(artifactsRoot string, artifacts []Artif
 	if err != nil {
 		return fmt.Errorf("resolve artifacts root: %w", err)
 	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
+	realRoot, err := realpath.Resolve(absRoot)
 	if err != nil {
 		return fmt.Errorf("eval artifacts root symlinks: %w", err)
 	}
@@ -115,7 +117,7 @@ func verifyArtifactConfinementAndDigests(artifactsRoot string, artifacts []Artif
 		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("artifact %q path %q escapes artifacts root", art.ID, art.Path)
 		}
-		realArt, evalErr := filepath.EvalSymlinks(joined)
+		realArt, evalErr := realpath.Resolve(joined)
 		if evalErr != nil {
 			return fmt.Errorf("artifact %q eval symlinks: %w", art.ID, evalErr)
 		}
@@ -226,6 +228,28 @@ func VerifyAgainstHeldOutLock(ctx context.Context, r Request, lock HeldOutLock) 
 	if lock.PolicySHA256 != "" && bundle.PolicySHA256 != lock.PolicySHA256 {
 		return empty, errors.New("bundle policy digest mismatch against held-out lock")
 	}
+	policyPath := ""
+	if lock.PolicySHA256 != "" {
+		if r.PolicyPath != "" {
+			policyPath = r.PolicyPath
+		} else {
+			candidate := filepath.Join(filepath.Dir(r.BundlePath), "policy.json")
+			if _, statErr := os.Lstat(candidate); statErr == nil {
+				policyPath = candidate
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return empty, fmt.Errorf("stat policy: %w", statErr)
+			}
+		}
+	}
+	if policyPath != "" {
+		policySHA, _, _, err := hashRegularFileBounded(policyPath, maxHeldOutFileBytes)
+		if err != nil {
+			return empty, fmt.Errorf("hash policy: %w", err)
+		}
+		if policySHA != lock.PolicySHA256 {
+			return empty, fmt.Errorf("on-disk policy sha256 %s does not match held-out lock %s", policySHA, lock.PolicySHA256)
+		}
+	}
 	if err := verifyArtifactConfinementAndDigests(r.ArtifactsRoot, bundle.Artifacts); err != nil {
 		return empty, err
 	}
@@ -258,6 +282,12 @@ func VerifyAgainstHeldOutLock(ctx context.Context, r Request, lock HeldOutLock) 
 	postBundleSHA, _, _, err := hashRegularFileBounded(r.BundlePath, maxHeldOutFileBytes)
 	if err != nil || postBundleSHA != bundleSHA {
 		return empty, errors.New("TOCTOU violation: bundle file changed during execution")
+	}
+	if policyPath != "" {
+		postPolicySHA, _, _, err := hashRegularFileBounded(policyPath, maxHeldOutFileBytes)
+		if err != nil || postPolicySHA != lock.PolicySHA256 {
+			return empty, errors.New("TOCTOU violation: policy file changed during execution")
+		}
 	}
 	if report.BundleSHA256 != bundleSHA {
 		return empty, fmt.Errorf("report bundle_sha256 %q does not match hashed bundle %q", report.BundleSHA256, bundleSHA)
