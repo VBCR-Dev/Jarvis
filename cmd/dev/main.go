@@ -350,7 +350,7 @@ func testSteps(root, manvi, manviGo, dc, host string, hostEnv []string) []testSt
 	steps = append(steps, earlyLint...)
 	steps = append(steps,
 		testStep{id: "go-jarvis", dir: root, name: "go", args: []string{"test", "./..."}},
-		testStep{id: "go-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}, env: isolatedManviEnv(manvi)},
+		testStep{id: "go-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "./workflow/...", "./computer/...", "./llm/budget/...", "./session", "./tools", "./llm/replay", "./llm/gemini", "./llm/transport", "./agent", "./serve", "./gussetcheck", "./internal/treefile", "./internal/winpath"}, env: isolatedManviEnv(manvi)},
 		testStep{id: "go-safefile", dir: filepath.Join(dc, "backend", "go_orchestrator"), name: "go", args: []string{"test", "./safefile"}, env: []string{"GOWORK=off"}},
 		testStep{id: "cargo-desktop", dir: filepath.Join(root, "desktop"), name: "cargo", args: []string{"test", "--locked", "--workspace"}, needs: []string{"go-jarvis"}},
 		clippyStep,
@@ -368,6 +368,11 @@ func testSteps(root, manvi, manviGo, dc, host string, hostEnv []string) []testSt
 	return steps
 }
 
+// manviTestTimeout is the per-package bound Manvi's own CI gives its Go tests.
+// go test's default is ten minutes, and ./serve alone took 514 s here beside
+// other work.
+const manviTestTimeout = "-timeout=20m"
+
 // gussetSteps is the engine's test leg, run by `dev gusset` and, where the
 // engine is linked, at the end of `dev test`: the race detector over the
 // packages that call the engine, Manvi's own engine tests, and gusset-check.
@@ -375,7 +380,7 @@ func gussetSteps(root, manvi, manviGo string, hostEnv []string) []testStep {
 	env := append([]string(nil), hostEnv...)
 	return []testStep{
 		{id: "gusset-jarvis-race", dir: root, name: "go", args: []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}, env: env},
-		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", "-count=1", "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...)},
+		{id: "gusset-manvi", dir: filepath.Join(manviGo, "manvi"), name: "go", args: []string{"test", manviTestTimeout, "-count=1", "./gussetcheck", "./serve"}, env: append(isolatedManviEnv(manvi), hostEnv...)},
 		{id: "gusset-check", dir: root, name: "go", args: []string{"run", "./cmd/jarvis", "gusset-check"}, env: env},
 	}
 }
