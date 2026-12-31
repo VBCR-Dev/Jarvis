@@ -9,6 +9,7 @@ paths = [
   '''^internal/app/assist_gateway_test\.go$''',
   '''^internal/app/key_set_test\.go$''',
   '''^internal/app/model_profile_test\.go$''',
+  '''^internal/app/provider_regression_test\.go$''',
   '''^internal/llmrouter/(router|vision)_test\.go$''',
 ]
 regexes = [
@@ -16,6 +17,7 @@ regexes = [
   '''sk-ant-test-key-0123456789abcdef''',
   '''sk-oai-test-key-0123456789abcdef''',
   '''jarvis-test-key-0123456789abcdef''',
+  '''synthetic-key-0123456789''',
   '''sk-or-test-key-12345''',
   '''sk-or-test-0123456789''',
   '''sk-(vendor|proxy|secret|any)-0123456789(abc)?''',
