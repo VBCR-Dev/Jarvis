@@ -46,12 +46,13 @@ func TestOpenBankSessionAttachFailureDiscardsBrokerAndReportsAdmission(t *testin
 
 	var admissionCalled bool
 	var gotAdmission computer.AttachmentReadiness
-	bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+	bs, err := a.openAppSession(context.Background(), appSessionOptions{
 		RunID:         "run-attach-fail",
+		Application:   BankApplication,
 		Tenant:        "north",
 		BankDirName:   "drift-run-attach-fail",
 		ExtraArgs:     []string{"--fault", "slow", "--variant", "alt"},
-		ExpectedTitle: "Diagnostic bank",
+		WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 		OnAdmission: func(ad computer.AttachmentReadiness) {
 			admissionCalled = true
 			gotAdmission = ad
@@ -100,13 +101,14 @@ func TestOpenBankSessionTitleMismatchDetachesAndReturnsCallerError(t *testing.T)
 
 	sentinel := errors.New("custom mismatch sentinel")
 	var gotActualTitle string
-	bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+	bs, err := a.openAppSession(context.Background(), appSessionOptions{
 		RunID:         "run-mismatch",
+		Application:   BankApplication,
 		Tenant:        "north",
 		BankDirName:   "run-mismatch",
-		ExpectedTitle: "Different Expected Window",
-		MismatchError: func(actual string) error {
-			gotActualTitle = actual
+		WindowMatcher: WindowMatcher{Title: "Different Expected Window"},
+		MismatchError: func(actual computer.Window) error {
+			gotActualTitle = actual.Title
 			return sentinel
 		},
 	})
@@ -134,11 +136,12 @@ func TestBankSessionCloseDetachesBeforeStoppingOwnedBank(t *testing.T) {
 	t.Setenv("JARVIS_DIAGNOSTIC_DETACH_DELAY_MS", "80")
 	a := newBankSessionTestApp(t)
 
-	bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+	bs, err := a.openAppSession(context.Background(), appSessionOptions{
 		RunID:         "run-order",
+		Application:   BankApplication,
 		Tenant:        "north",
 		BankDirName:   "run-order",
-		ExpectedTitle: "Diagnostic bank",
+		WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -196,11 +199,12 @@ func TestBankSessionCloseResolvesLatestEpochAndFallsBack(t *testing.T) {
 	a := newBankSessionTestApp(t)
 
 	// Case 1: resolver returns a session with updated epoch (7).
-	bs1, err := a.openBankSession(context.Background(), bankSessionOptions{
+	bs1, err := a.openAppSession(context.Background(), appSessionOptions{
 		RunID:         "run-epoch-resolved",
+		Application:   BankApplication,
 		Tenant:        "north",
 		PID:           1,
-		ExpectedTitle: "Diagnostic bank",
+		WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -216,11 +220,12 @@ func TestBankSessionCloseResolvesLatestEpochAndFallsBack(t *testing.T) {
 	}
 
 	// Case 2: resolver returns empty session (ID == ""); falls back to initial session (epoch 1).
-	bs2, err := a.openBankSession(context.Background(), bankSessionOptions{
+	bs2, err := a.openAppSession(context.Background(), appSessionOptions{
 		RunID:         "run-epoch-fallback",
+		Application:   BankApplication,
 		Tenant:        "north",
 		PID:           1,
-		ExpectedTitle: "Diagnostic bank",
+		WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -271,11 +276,12 @@ func TestBankSessionCloseErrorSemantics(t *testing.T) {
 	}
 
 	t.Run("propagate detach when failure is nil and join stop error", func(t *testing.T) {
-		bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+		bs, err := a.openAppSession(context.Background(), appSessionOptions{
 			RunID:         "run-err-nil",
+			Application:   BankApplication,
 			Tenant:        "north",
 			PID:           1,
-			ExpectedTitle: "Diagnostic bank",
+			WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -296,11 +302,12 @@ func TestBankSessionCloseErrorSemantics(t *testing.T) {
 	})
 
 	t.Run("preserve existing failure on detach error and still join stop error", func(t *testing.T) {
-		bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+		bs, err := a.openAppSession(context.Background(), appSessionOptions{
 			RunID:         "run-err-existing",
+			Application:   BankApplication,
 			Tenant:        "north",
 			PID:           1,
-			ExpectedTitle: "Diagnostic bank",
+			WindowMatcher: WindowMatcher{Title: "Diagnostic bank"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -322,11 +329,12 @@ func TestBankSessionCloseErrorSemantics(t *testing.T) {
 	})
 
 	t.Run("ignoreCleanupErrors suppresses detach and stop errors", func(t *testing.T) {
-		bs, err := a.openBankSession(context.Background(), bankSessionOptions{
+		bs, err := a.openAppSession(context.Background(), appSessionOptions{
 			RunID:               "run-err-ignored",
+			Application:         BankApplication,
 			Tenant:              "north",
 			PID:                 1,
-			ExpectedTitle:       "Diagnostic bank",
+			WindowMatcher:       WindowMatcher{Title: "Diagnostic bank"},
 			IgnoreCleanupErrors: true,
 		})
 		if err != nil {
@@ -340,4 +348,64 @@ func TestBankSessionCloseErrorSemantics(t *testing.T) {
 			t.Fatalf("expected cleanup errors to be ignored, got: %v", failure)
 		}
 	})
+}
+
+func TestOpenAppSessionNonBankRequiresPIDAndMatchesStructuredRules(t *testing.T) {
+	a := newBankSessionTestApp(t)
+
+	// Non-bank application with PID == 0 must fail without launching the bank or broker.
+	as, err := a.openAppSession(context.Background(), appSessionOptions{
+		RunID:         "run-nonbank-nopid",
+		Application:   "chromium",
+		Tenant:        "browser",
+		PID:           0,
+		WindowMatcher: WindowMatcher{TitlePrefix: "Diagnostic"},
+	})
+	if as != nil {
+		t.Fatalf("expected nil appSession when PID=0 for non-bank app, got %+v", as)
+	}
+	if err == nil || !strings.Contains(err.Error(), "target PID is required") {
+		t.Fatalf("expected target PID required error, got %v", err)
+	}
+	a.mu.Lock()
+	clientAfter := a.client
+	a.mu.Unlock()
+	if clientAfter != nil {
+		t.Fatal("broker was spawned despite missing PID for non-bank application")
+	}
+
+	// Non-bank application with PID > 0 attaches using prefix + process matching without starting an owned bank.
+	as, err = a.openAppSession(context.Background(), appSessionOptions{
+		RunID:         "run-nonbank-prefix",
+		Application:   "chromium",
+		Tenant:        "browser",
+		PID:           4242,
+		WindowMatcher: WindowMatcher{TitlePrefix: "Diagnostic ", ProcessName: "fixture"},
+	})
+	if err != nil {
+		t.Fatalf("openAppSession with prefix+process failed: %v", err)
+	}
+	if as.bank != nil {
+		t.Fatal("expected nil owned bank for external non-bank PID")
+	}
+	if as.session.Window.PID != 4242 {
+		t.Fatalf("attached PID = %d, want 4242", as.session.Window.PID)
+	}
+	var closeErr error
+	as.close(&closeErr, nil)
+	if closeErr != nil {
+		t.Fatalf("close failed: %v", closeErr)
+	}
+
+	// Process mismatch must detach and fail.
+	as, err = a.openAppSession(context.Background(), appSessionOptions{
+		RunID:         "run-nonbank-proc-mismatch",
+		Application:   "chromium",
+		Tenant:        "browser",
+		PID:           4242,
+		WindowMatcher: WindowMatcher{TitlePrefix: "Diagnostic ", ProcessName: "other-proc"},
+	})
+	if as != nil || err == nil {
+		t.Fatalf("expected process mismatch error, got session=%+v err=%v", as, err)
+	}
 }

@@ -36,10 +36,11 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider, _, err := newDiscoveryLLMProvider(DiscoveryProviderFixture, "", nil, ledger)
+	opened, err := openPlannerProvider(PlannerConfig{Provider: DiscoveryProviderFixture}, "", nil, ledger, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := opened.Provider
 
 	e := &runEntry{
 		startedAt: time.Now().UTC(),
@@ -66,6 +67,16 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	registry := tools.NewRegistry(b)
+
+	bankApp, err := New(context.Background(), Config{Root: "../.."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bankApp.Close()
+	binding, err := bankApp.profile("north")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}}
 	params := []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}}
@@ -124,7 +135,7 @@ func TestDiscoveryTelemetryUpdatesRunViewAcrossFixtureLoop(t *testing.T) {
 		}
 		id := "step_" + string(rune('0'+actions))
 		target := "target_" + string(rune('0'+actions))
-		step, err := discoveryStepFromArgs(id, target, args, inputs)
+		step, err := discoveryStepFromArgs(id, target, args, ladder, binding.Profile, binding.Policy, inputs)
 		if err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}

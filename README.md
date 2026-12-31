@@ -11,7 +11,7 @@
 
 Jarvis is the computer-use agent arm for Manvi and Vani, with more agents to follow. It is the computer-use capability that Manvi-based agents call: an agent decides what to do, and Jarvis observes and operates a native desktop on its behalf, under approval gates and with recorded evidence. This is the owner's direction as of 2026-11-22.
 
-Jarvis discovers desktop capabilities with Gemini, freezes them into typed artifacts, and executes those artifacts through Manvi with zero model decisions. DevCouncil evaluates an independent acceptance contract against the resulting evidence. The native bank has two tenant layouts; the native workbench exposes catalog, editing, execution, approvals, takeover, diagnostics, and evidence inspection.
+Jarvis discovers desktop capabilities with a vision model (Gemini unless you choose another), freezes them into typed artifacts, and executes those artifacts through Manvi with zero model decisions. DevCouncil evaluates an independent acceptance contract against the resulting evidence. The native bank has two tenant layouts; the native workbench exposes catalog, editing, execution, approvals, takeover, diagnostics, and evidence inspection.
 
 ## How an agent uses Jarvis
 
@@ -33,6 +33,9 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.trace.replay` | agent | path params confined to the product root |
 | `jarvis.inputs.list-keys` | agent | params may be inline |
 | `jarvis.inputs.profiles` | agent | params may be inline |
+| `jarvis.memory.query` | agent | params may be inline |
+| `jarvis.memory.runs` | agent | params may be inline |
+| `jarvis.memory.selectors` | agent | params may be inline |
 | `jarvis.doctor` | agent | background job (`jarvis.job.get`); params may be inline |
 | `jarvis.run.start` | process-scoped | - |
 | `jarvis.run.list` | process-scoped | - |
@@ -46,9 +49,17 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.job.cancel` | process-scoped | - |
 | `jarvis.discovery.start` | process-scoped | - |
 | `jarvis.discovery.get` | process-scoped | - |
+| `jarvis.task.run` | process-scoped | - |
+| `jarvis.task.get` | process-scoped | - |
+| `jarvis.task.cancel` | process-scoped | - |
+| `jarvis.voice.stop` | process-scoped | - |
+| `jarvis.voice.status` | process-scoped | - |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |
+| `jarvis.memory.quirk.put` | human-only | admitted to `jarvis call` in yolo mode |
+| `jarvis.memory.purge` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
+| `jarvis.memory.export-lessons` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.run.assist` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.assist.cancel` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.run.takeover` | human-only | needs a live run or credential; yolo reaches it through `--events` |
@@ -56,6 +67,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.run.act` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.key.set` | human-only | needs a live run or credential; yolo reaches it through `--events` |
 | `jarvis.evidence.export` | human-only | needs a live run or credential; yolo reaches it through `--events` |
+| `jarvis.voice.start` | human-only | always refused over the host: it has no audio source. Use `jarvis voice --mode live` |
+| `jarvis.voice.transcribe` | human-only | loopback STT only, at most 10 seconds; never admitted to `jarvis call` |
 | `jarvis.inputs.get` | human-only | refused in every mode: it would print a stored secret into the transcript |
 
 ### CLI quickstart
@@ -67,13 +80,27 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 ./build/jarvis replay --events --capability examples/balance.json --tenant north
 ./build/jarvis discover --events --provider fixture --tenant north --task '...'
 ./build/jarvis verify --contract CONTRACT --bundle BUNDLE --verifier-sha256 HASH ...
+./build/jarvis browser-check --application ID --url URL # check a policy's DOM selectors against a page, read-only
 ./build/jarvis logs --tail 50                        # the durable log of `jarvis serve` (docs/logs.md)
 ```
 
 - **Exit codes:** 0 ok; 1 the operation or run failed or verification did not pass; 2 usage error; 3 refused by the agent gate; 4 a run reached an unanswered human gate under `--events` and was cancelled; 5 `--timeout` passed.
 - **Async jobs:** `jarvis.doctor`, `jarvis.evidence.verify`, `jarvis.frame.get` and `jarvis.anchor.create` (and `jarvis.evidence.export`) answer on a host connection with `job_id` and `status: "pending"`; poll `jarvis.job.get` until `succeeded`, `failed` or `cancelled` ([docs/host-jobs.md](docs/host-jobs.md)). A one-shot `jarvis call jarvis.doctor` does that polling itself, bounded by `--timeout`.
 - **Approvals:** by default an agent is refused approval, takeover, credential and sensitive-input operations, and the interactive CLI accepts `approve` only from a terminal. `replay --events` and `discover --events` stream NDJSON and cancel at the first human gate (exit 4).
+- **Memory** is a local SQLite store at `.local/memory/jarvis-memory.sqlite`, owner-only and separate from the evidence. Finished runs add redacted control names, selector hits, recoveries and run summaries, never screenshots or watched values. Discovery and assisted recovery receive a short, fenced excerpt as untrusted reference; it grants nothing. Writing a quirk, purging and exporting are human-only. Recording is best effort: a failure to record never changes a run.
 - **Yolo mode** (`--yolo` or `JARVIS_AGENT_MODE=yolo`) lets an agent operate Jarvis end to end: it answers gates with NDJSON controls on `--events` stdin, acts, takes over, promotes, and stores inputs. Each agent-operated run is marked (an `operator.json` sidecar, journal actor `agent`, `"operator":"agent"` in the run view), never counts as a human approval, and is refused by `cmd/qualify`.
+
+### Desktop applications beyond the bank
+
+A desktop target is a `profiles/<tenant>.json` that names a reviewed `policies/<id>.json`. The profile may only narrow its policy: window matching is an exact `window_title` or a `window_matcher` (`title`, `title_prefix`, `process_name`), and every program is checked against the policy's targets, step kinds and effects. Jarvis launches only the synthetic bank; any other application is attached with `--pid`. Fault and variant switches exist only for the bank. No profile for another application ships.
+
+A policy may declare a `sandbox`. The pinned native broker does not support sandbox manifests, so Jarvis refuses to attach under such a policy rather than run without the sandbox. No script action is reachable from a workflow.
+
+### Browser pages
+
+`jarvis browser-check --application ID --url URL` opens one page in a fresh headless Chromium and reports how many elements each DOM selector of `policies/ID.json` matches, and which gate (final submit, MFA or CAPTCHA) the page would stop at. It types and clicks nothing, and prints no text or value from the page. The policy must list the page in `allowed_origins`, its path in `allowed_url_paths` when that is set, and `cdp` in `allowed_transports`; origin and path are checked again on each answer. Only the top frame is read. Chromium keeps its own sandbox on and therefore refuses to run as root.
+
+Workflows do not drive browser pages. The code also has a client for an extension bridge and for WebDriver BiDi, but no released extension host exists and nothing in Jarvis starts either, so an interactive browser session is refused.
 
 ## Consumers
 
@@ -92,7 +119,7 @@ flowchart TD
 
     subgraph Host["Manvi Orchestration & Workflow Engine"]
         HOST_MOD["Manvi Host Module\n(Session management, context cancellation)"]
-        DISC["Gemini Discovery Loop\n(gemini-3.8-flash, jarvis-desktop-v2 prompt)"]
+        DISC["Gemini Discovery Loop\n(gemini-3.8-flash, jarvis-desktop-v3 prompt)"]
         LEDGER["Campaign Budget Ledger\n($25 hard spend cap, reserve-settle lifecycle)"]
         COMPILER["Canonical Compiler\n(Validates parameters, targets, step order)"]
         REDUCER["Pure Workflow Reducer\n(Deterministic state machine, zero model calls)"]
@@ -306,7 +333,42 @@ Account-changing replay:
 ./build/jarvis replay --capability examples/create-subaccount.json --inputs scenarios/subaccount.inputs.json --contract scenarios/subaccount.contract.json
 ```
 
-The workflow pauses for a human approval of the exact action, revision, input binding and observed form. In yolo mode an agent may answer instead; that run is recorded as agent-operated and is not a human approval. In the CLI, type `approve` or `deny`; the workbench provides the corresponding reviewed action controls. Approval is consumed once. After uncertain delivery the engine fences input, attempts one bounded same-session observation, and retains `outcome_unknown`. The reconciliation report records observed UI facts without asserting a durable account change. Automatic mutation retry and terminal-run resume remain prohibited.
+The workflow pauses for a human approval of the exact action, revision, input binding and observed form. In yolo mode an agent may answer instead, but only where the reviewed policy sets `unattended_change: true` (the shipped bank policy does not, so an agent-operated run with a change step is refused at admission); that run is recorded as agent-operated and is not a human approval. In the CLI, type `approve` or `deny`; the workbench provides the corresponding reviewed action controls. Approval is consumed once. After uncertain delivery the engine fences input, attempts one bounded same-session observation, and retains `outcome_unknown`. The reconciliation report records observed UI facts without asserting a durable account change. Automatic mutation retry and terminal-run resume remain prohibited.
+
+## Running a task
+
+`jarvis run` takes a task in words. It replays a registered capability that fits, with no model call, or discovers the task if none does.
+
+```sh
+./build/jarvis run --tenant north --task 'Get the member balance' --inputs scenarios/m1001.inputs.json
+```
+
+- **Matching:** the same wording (ignoring case and spacing), `--capability-id`, or a token similarity of at least `--threshold` (0.55). If the wording fits two capabilities exactly, name one. The similarity is word overlap with a small synonym table, not a language model, so check the reported `capability_id`. Only registered, unrevoked capabilities that the tenant's policy accepts are candidates.
+- **Changes:** a capability that changes an account runs only with `--capability-id`, and still stops for approval of the exact action.
+- **Verification:** each replay needs an acceptance contract. Jarvis knows the contracts of the bundled bank scenarios; for anything else pass `--contract`.
+- **Drift:** if a read-only replay cannot find one of its controls, it is stopped, the drift is counted against that revision, and the task is discovered again. The new draft revision is preferred from then on. Any other failure is returned and nothing is discovered.
+- **`--unattended`:** never discovers. The revision must be promoted by a person; a revision that an agent promoted is refused. A good replay record ranks a revision higher but does not replace that approval.
+
+Task wording, control names and step traces are kept in `.local/task-memory/store.json` (owner-only), with input values removed unless the profile declares them non-sensitive. Two Jarvis processes that write it at the same moment can lose one update; the catalog itself is not affected.
+
+In the host, `jarvis.task.run` returns a `task_id` at once; poll `jarvis.task.get` for the run in progress and the result. It accepts no approval token.
+
+## Voice input
+
+Voice is off unless you run `jarvis voice`. It turns speech into text; it does not start, approve or cancel a desktop run. Jarvis opens no microphone and captures no screen for it, so you supply mono PCM16LE audio as a file or on stdin.
+
+```sh
+./build/jarvis voice --audio-in say.pcm --stt-url http://127.0.0.1:8000
+./build/jarvis voice --audio-in say.pcm --stt-worker /path/to/worker
+./build/jarvis voice --mode live --audio-in - --timeout 2m < say.pcm
+```
+
+- **Local STT (the default mode):** `--stt-url` must be a literal `127.0.0.1` or `::1` address of an OpenAI-compatible transcription server; redirects and proxies are refused. `--stt-worker` runs a program you name, with provider credentials removed from its environment. Input is limited to 16 MiB.
+- **Live mode** sends the audio to Google through Gemini Live and prints each transcript as a JSON line, then the session status. The model's spoken reply is not played; only its transcript is printed. No tool is offered to the model. It needs a Gemini credential, which goes only to Google's Live host over TLS, or to a loopback address you pass with `--live-endpoint`.
+- **Cost:** a live session holds $0.10 of the campaign ledger before it connects and again after each usage report. It does not start without a usable ledger, and it ends when the cap is reached. If it ends with usage the server never reported, the last hold stays charged.
+- **Not verified:** live mode has been tested only against local fakes, not against the Gemini service. The default model name and the live rates are assumptions to check first.
+
+Transcripts have known credentials removed, but not other sensitive speech such as a member's details.
 
 ## Discovery and assisted mode
 
@@ -318,9 +380,39 @@ Enter a Gemini credential in the workbench, or set `GEMINI_API_KEY` in the proce
 ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
 ```
 
-Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. For live Gemini runs, the initial model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v2`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. The conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
+Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. With no other configuration the model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v3`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. For the default model the conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
 
-Enable `--assisted` or the workbench checkbox for one explicitly requested safe model recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
+A discovery whose task is a plain order to run one approved capability (`run bank.balance`), or repeats its description, replays that capability from the catalog. It asks no model, needs no key, and is recorded with provider `catalog` and `"live":false`. Any other task goes to the planner, which is shown the approved capabilities and may reuse their steps.
+
+### Other models
+
+`.local/model-profile.json` chooses the model for each role: the `planner` runs discovery and the `decider` makes the assisted-recovery choice and answers the short checks during a discovery (see below). Without the file both are Gemini.
+
+```json
+{
+  "planner": {"provider": "anthropic", "model": "claude-sonnet-5", "daily_cap_usd": 2},
+  "decider": {
+    "backends": [
+      {"name": "desk", "provider": "ollama", "model": "qwen2.5-vl:7b"},
+      {"name": "cloud", "provider": "gemini", "model": "gemini-3.8-flash"}
+    ]
+  }
+}
+```
+
+`gemini`, `anthropic`, `bedrock`, `openai`, `xai` and `openrouter` are hosted; `local`, `ollama`, `lmstudio` and `vllm` are servers on this computer and need no key; `openaicompat` is any other server with that API. Backends are asked in order until one answers. For one run, use `discover --provider --model --base-url` (`run` takes the same flags for the discovery it may fall back to), or `replay --assisted --assist-provider --assist-model --assist-base-url`. A provider can carry its model, as in `ollama:qwen2.5-vl:7b`. An assist choice replaces the whole chain, so the screen goes to that model only. The workbench still asks for a Gemini key before it starts a discovery; start one with another planner from the CLI.
+
+Vendor key variables such as `ANTHROPIC_API_KEY` are sent only to that vendor's own host. For any other host, name the variable in the profile's `key_env`, or call `jarvis.key.set` with `provider`, `endpoint` and `key`. Plain HTTP works only on loopback. `doctor` reports the key of each provider the profile names; `doctor --require-provider` fails when one is missing, and `--provider NAME` checks that provider instead.
+
+Every charge from both roles lands in one $25 campaign ledger, `.local/gemini-campaign.json`. `daily_cap_usd` adds a second limit in `.local/spend/ROLE-BACKEND.json`. A model Jarvis has no price for is charged at a high ceiling; set `input_usd_per_mtok` and `output_usd_per_mtok` to use its real rates. No live provider has been qualified from this checkout.
+
+The planner may answer with tool calls or with one command per line (`observe`, `step {json}`, `publish {json}`, `click X Y`, `wait MS`, `done`). A complete line runs while the rest of the answer is still streaming, through the same compiled run as a tool call, so a change still waits for a human. A line that names a raw point is resolved to the enabled button there; raw typing, keys and drags are refused. If the model connection drops before any step ran, the request is retried. After a step ran it is never sent again: the run ends `unknown` with one reconciliation capture. `--provider stream-fixture` rehearses this offline from a recorded line transcript, also labelled `not live`.
+
+Live runs also ask the profile's decider whether a planned read-only step is risky and, after each step or plan, whether it took effect and whether to plan again. Only its chat models are asked, and one without a key is skipped. When a run names its own `provider` or `base_url`, these questions go to that model too, so the screen reaches no other host. `done_model` and `risk_model` in the discovery request replace the decider's model for the first question and for the others. The charges land on the same campaign ledger. A risk answer can only refuse a step. None of these answers approves anything, and a missing answer changes nothing. `discovery.json` records every answer. The line protocol and these checks have been tested against recorded and fake models only, not against live Gemini.
+
+A task that is a single plain command, such as `press Search`, `fill Member ID with member_id` or `scroll down 4 in Member ID`, runs without a model when the policy allows its target and exactly one matching control is enabled. Anything else goes to the planner. An unchanged screenshot is not sent to the model again; the accessibility tree always is. The host can use pushed accessibility updates to shorten its waits, but the pinned native client does not push any, so today it uses the capture that ends each step or plan.
+
+Enable `--assisted` or the workbench checkbox for one explicitly requested safe recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. When exactly one of them is available it is pressed without a model call and without a Gemini credential; with both, the decider chooses. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
 
 ## Evidence and offline replay
 

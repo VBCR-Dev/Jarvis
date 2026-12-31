@@ -244,3 +244,49 @@ func TestWaylandQualificationRequiresABrokerThatReportsThePortalBackend(t *testi
 		t.Errorf("X11 session was refused: %v", err)
 	}
 }
+
+func TestApplyStabilityToCatalogWiresQualifyReport(t *testing.T) {
+	root := t.TempDir()
+	rawCap, err := os.ReadFile(filepath.Join("..", "..", "examples", "balance.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "examples"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	capPath := filepath.Join(root, "examples", "balance.json")
+	if err := os.WriteFile(capPath, rawCap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := app.New(context.Background(), app.Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	p, err := a.Compile(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := a.Catalog().Put(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Catalog().Approve(e.ID, e.Revision, e.SHA256); err != nil {
+		t.Fatal(err)
+	}
+
+	r := completeReport()
+	summarize(&r)
+	if err := applyStabilityToCatalog(a, "balance", r); err != nil {
+		t.Fatalf("applyStabilityToCatalog: %v", err)
+	}
+
+	got, err := a.Catalog().Get(e.ID, e.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Stability == nil || got.Stability.Runs != 40 || got.Stability.SuccessRate != 1.0 || got.Stability.FirstAttemptRate != 1.0 {
+		t.Fatalf("unexpected persisted qualify stability: %#v", got.Stability)
+	}
+}

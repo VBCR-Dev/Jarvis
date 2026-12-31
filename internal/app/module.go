@@ -15,8 +15,8 @@ import (
 
 	"github.com/bharathvbcr/Jarvis/internal/codegen"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
@@ -73,6 +73,11 @@ type Promotion struct {
 	// against a signed human approval token.
 	ApproverKeyID string `json:"approver_key_id,omitempty"`
 	TokenSHA256   string `json:"token_sha256,omitempty"`
+}
+
+type keySetResult struct {
+	Configured bool   `json:"configured"`
+	Provider   string `json:"provider,omitempty"`
 }
 
 func (a *App) Configure(r *serve.Router) error {
@@ -149,10 +154,15 @@ func (a *App) Configure(r *serve.Router) error {
 		"jarvis.run.start":     handler(func(_ context.Context, p StartRequest) (runID, error) { id, err := a.Start(p); return runID{id}, err }),
 		"jarvis.run.list":      handler(func(_ context.Context, _ empty) (RunList, error) { return a.ListRuns(), nil }),
 		"jarvis.anchor.create": asyncHandler(a, "jarvis.anchor.create", 15*time.Second, a.CreateAnchor),
-		"jarvis.run.assist": handler(func(_ context.Context, p runID) (struct {
+		"jarvis.run.assist": handler(func(_ context.Context, p struct {
+			RunID    string `json:"run_id"`
+			Provider string `json:"provider,omitempty"`
+			Model    string `json:"model,omitempty"`
+			BaseURL  string `json:"base_url,omitempty"`
+		}) (struct {
 			Admitted bool `json:"admitted"`
 		}, error) {
-			err := a.Assist(p.RunID)
+			err := a.AssistWithOptions(p.RunID, AssistOptions{Provider: p.Provider, Model: p.Model, BaseURL: p.BaseURL})
 			return struct {
 				Admitted bool `json:"admitted"`
 			}{err == nil}, err
@@ -212,28 +222,30 @@ func (a *App) Configure(r *serve.Router) error {
 			return a.jobs.cancel(p.ID)
 		}),
 		"jarvis.key.set": handler(func(_ context.Context, p struct {
-			Key string `json:"key"`
-		}) (struct {
-			Configured bool `json:"configured"`
-		}, error) {
-			if len(p.Key) < 16 || len(p.Key) > 4096 {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, errors.New("credential length is invalid")
+			Provider string `json:"provider,omitempty"`
+			// Endpoint binds the key to one host other than the vendor's own.
+			Endpoint string `json:"endpoint,omitempty"`
+			Key      string `json:"key"`
+		}) (keySetResult, error) {
+			provider, model, err := llmrouter.ParseProvider(p.Provider)
+			if err != nil {
+				return keySetResult{}, err
 			}
-			// NewSecret has no error to return: a key it could not seal
-			// (credentials.ErrLockedMemory) is carried in the Secret, and Resolve
-			// reports it. Asking here refuses the key now, rather than letting
-			// the next discovery or assist run call it unavailable.
-			a.credentials.Set("gemini", credentials.NewSecret(p.Key, "workbench-memory"))
-			if _, err := a.credentials.Resolve("gemini"); err != nil {
-				return struct {
-					Configured bool `json:"configured"`
-				}{}, fmt.Errorf("Gemini credential was not configured: %w", err)
+			if model != "" {
+				return keySetResult{}, errors.New("a key belongs to a provider, not to one model")
 			}
-			return struct {
-				Configured bool `json:"configured"`
-			}{true}, nil
+			result := keySetResult{Configured: true, Provider: provider}
+			if provider == "" {
+				provider = ProviderGemini
+			}
+			// SetKey resolves the key it stored, so one that could not be sealed
+			// (credentials.ErrLockedMemory) is refused now rather than reported
+			// unavailable by the next discovery or assist run.
+			if _, err := llmrouter.SetKey(a.credentials, provider, p.Endpoint, p.Key); err != nil {
+				return keySetResult{}, fmt.Errorf("%s credential was not configured: %w", llmrouter.Label(provider), err)
+			}
+			a.rejectedKeys.clear()
+			return result, nil
 		}),
 		"jarvis.evidence.verify": asyncHandler(a, "jarvis.evidence.verify", 15*time.Second, func(ctx context.Context, p runID) (evidence.Report, error) {
 			e, err := a.entry(p.RunID)
@@ -348,7 +360,12 @@ func (a *App) Configure(r *serve.Router) error {
 	if err := a.configureInputs(r); err != nil {
 		return err
 	}
-	return a.configureDiscovery(r)
+	return errors.Join(
+		a.configureMemory(r),
+		a.configureTaskRouter(r),
+		a.configureDiscovery(r),
+		a.configureVoice(r),
+	)
 }
 
 // CatalogHistory returns the recorded promotion history for catalog ID.

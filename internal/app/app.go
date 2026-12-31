@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,9 +16,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
+	"github.com/bharathvbcr/Jarvis/internal/memory"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -35,6 +40,10 @@ type Config struct {
 	// Operator is empty for a person or OperatorAgent for an agent in yolo
 	// mode. It marks every run this App starts; see operator.go.
 	Operator string
+	// ModelProfile optionally overrides the workspace .local/model-profile.json
+	// configuration. When nil, App loads .local/model-profile.json or falls back
+	// to DefaultModelProfile().
+	ModelProfile *ModelProfile
 }
 type App struct {
 	jobs           jobRegistry
@@ -44,11 +53,31 @@ type App struct {
 	cancel         context.CancelFunc
 	mu             sync.Mutex
 	inputsMu       sync.Mutex
+	memoryMu       sync.Mutex
+	memory         *memory.Store
+	memoryClosed   bool
 	active         string
 	runs           map[string]*runEntry
 	client         *computer.Client
 	credentials    *credentials.Resolver
+	modelProfile   ModelProfile
+	rejectedKeys   authLatch
 	assistProvider func() llm.Provider
+	adapters       map[string]TargetAdapter
+	defaultAdapter TargetAdapter
+	assistDecider  func() *DeciderRouter
+	taskMemory     *TaskMemoryStore
+	distillWG      sync.WaitGroup
+	distillErrs    []error    // guarded by mu
+	stabilityMu    sync.Mutex // serializes read-fold-write of stability
+	publishMu      sync.Mutex // serializes revision allocation
+	decideRouter   *decide.Router
+	tasks          taskRegistry
+	// The two hooks stand in for a real run in tests.
+	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
+	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
+	onQualificationNeeded func(catalog.Entry)
+	voice                 voiceState
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -59,7 +88,12 @@ type StartRequest struct {
 	Fault          string                    `json:"fault,omitempty"`
 	Variant        string                    `json:"variant,omitempty"`
 	Assisted       bool                      `json:"assisted,omitempty"`
-	TimeoutMS      int64                     `json:"timeout_ms,omitempty"`
+	// AssistProvider, AssistModel and AssistBaseURL replace the profile's
+	// decider for this run. Assisted is required with them.
+	AssistProvider string `json:"assist_provider,omitempty"`
+	AssistModel    string `json:"assist_model,omitempty"`
+	AssistBaseURL  string `json:"assist_base_url,omitempty"`
+	TimeoutMS      int64  `json:"timeout_ms,omitempty"`
 }
 type AssistanceReadiness struct {
 	Eligible        bool     `json:"eligible"`
@@ -221,14 +255,33 @@ type DiscoveryProgress struct {
 	ElapsedMS      int64                  `json:"elapsed_ms"`
 	Budget         DiscoveryBudgetSummary `json:"budget"`
 }
+
+// recordSnapshot is an immutable copy-on-write snapshot of a run's append-only
+// record history together with precomputed observation links and timeline
+// facets. Once stored in runEntry.recordSnap, its published slice prefixes,
+// facets, and maps are never mutated in place.
+type recordSnapshot struct {
+	records     []computer.Record
+	links       []RecordFrameLink
+	facets      *TimelineFacets
+	lastObsID   string
+	lastObsIdx  int
+	kindCounts  map[string]int
+	stageCounts map[string]int
+	actorCounts map[string]int
+}
+
 type runEntry struct {
-	mu        sync.Mutex
-	startedAt time.Time
-	timeout   time.Duration
-	program   *workflow.Program
-	privacy   computer.PrivacyPolicy
-	view      RunView
-	run       *computer.Run
+	mu          sync.Mutex
+	startedAt   time.Time
+	timeout     time.Duration
+	application string
+	tenant      string
+	program     *workflow.Program
+	privacy     computer.PrivacyPolicy
+	view        RunView
+	recordSnap  atomic.Pointer[recordSnapshot]
+	run         *computer.Run
 	// liveSource replaces run as the source of the live part of the view. It is
 	// nil in production; tests set it to a source whose values are deliberately
 	// shared, to prove Get hands out copies whatever the run returns.
@@ -239,6 +292,7 @@ type runEntry struct {
 	lock              evidence.HeldOutLock
 	done              chan struct{}
 	assisted          bool
+	assistOptions     AssistOptions
 	assistanceRunning bool
 	assistanceUsed    bool
 	assistCancel      context.CancelFunc
@@ -281,11 +335,65 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 			return nil, fmt.Errorf("hash verifier binary: %w", err)
 		}
 	}
+	var profile ModelProfile
+	if cfg.ModelProfile != nil {
+		profile, err = cfg.ModelProfile.NormalizeAndValidate()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		profile, err = LoadModelProfile(root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resolver := credentials.NewResolver()
+	llmrouter.RegisterCredentials(resolver)
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{cfg: cfg, verifierSHA256: verifierSHA, ctx: ctx, cancel: cancel, runs: map[string]*runEntry{}, credentials: credentials.NewResolver()}, nil
+	return &App{
+		cfg:            cfg,
+		verifierSHA256: verifierSHA,
+		ctx:            ctx,
+		cancel:         cancel,
+		runs:           map[string]*runEntry{},
+		credentials:    resolver,
+		modelProfile:   profile,
+		taskMemory:     newTaskMemoryStore(root),
+		adapters: map[string]TargetAdapter{
+			BankApplication:        &BankAdapter{},
+			VaniDesktopApplication: &VaniDesktopAdapter{},
+		},
+		defaultAdapter: &DesktopAdapter{},
+	}, nil
+}
+
+// ModelProfile returns the active workspace planner/decider ModelProfile.
+func (a *App) ModelProfile() ModelProfile {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.modelProfile
+}
+
+// SetModelProfile validates, persists, and activates a new workspace ModelProfile.
+func (a *App) SetModelProfile(p ModelProfile) error {
+	saved, err := SaveModelProfile(a.cfg.Root, p)
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.modelProfile = saved
+	a.mu.Unlock()
+	a.rejectedKeys.clear()
+	return nil
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.StopVoice()
+	// ScheduleDistillation checks the context and joins the group under a.mu, so
+	// after this empty section no distillation can join while Close waits.
+	a.mu.Lock()
+	a.mu.Unlock()
+	a.distillWG.Wait()
 	a.mu.Lock()
 	c := a.client
 	pending := make([]*runEntry, 0, len(a.runs))
@@ -342,6 +450,7 @@ func (a *App) Close() error {
 	if c != nil {
 		err = errors.Join(err, closeBroker(c))
 	}
+	err = errors.Join(err, a.closeMemoryStore())
 	return err
 }
 func (a *App) Root() string { return a.cfg.Root }
@@ -396,6 +505,7 @@ type runAdmission struct {
 	timeout           time.Duration
 	program           *workflow.Program
 	assisted          bool
+	assistOptions     AssistOptions
 	programGeneration uint64
 	inputs            map[string]workflow.Value
 }
@@ -426,13 +536,14 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 		view.Capability = spec.program.Capability()
 	}
 	entry := &runEntry{
-		startedAt: time.Now().UTC(),
-		timeout:   spec.timeout,
-		program:   spec.program,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		assisted:  spec.assisted,
-		view:      view,
+		startedAt:     time.Now().UTC(),
+		timeout:       spec.timeout,
+		program:       spec.program,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		assisted:      spec.assisted,
+		assistOptions: spec.assistOptions,
+		view:          view,
 	}
 	inputs := make(map[string]workflow.Value, len(spec.inputs))
 	for k, v := range spec.inputs {
@@ -521,23 +632,15 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if req.Tenant != "north" && req.Tenant != "south" {
-		return "", errors.New("tenant must be north or south")
+	binding, err := a.profile(req.Tenant)
+	if err != nil {
+		return "", err
 	}
-	switch req.Fault {
-	case "", "none", "overlay", "delay", "missing-control", "duplicate-control", "commit-noop", "false-ack", "crash-after-commit", "uncertain-delivery", "permission-denied", "session-expired":
-	default:
-		return "", errors.New("unsupported bank fault")
+	adapter := a.adapterFor(binding.Profile.Application)
+	if err = adapter.ValidateStartOptions(req, binding); err != nil {
+		return "", err
 	}
-	switch req.Variant {
-	case "", "none", "renamed-controls":
-	default:
-		return "", errors.New("unsupported bank variant")
-	}
-	if req.Variant == "renamed-controls" && req.Tenant != "south" {
-		return "", errors.New("renamed-controls variant requires south tenant")
-	}
-	p, binding, err := a.CompileForTenant(req.CapabilityPath, req.Tenant)
+	p, binding, err := a.compileForBinding(req.CapabilityPath, binding, a.cfg.Operator == OperatorAgent)
 	if err != nil {
 		return "", err
 	}
@@ -555,11 +658,21 @@ func (a *App) Start(req StartRequest) (string, error) {
 	if contractDoc.SchemaVersion != 1 || len(contractDoc.Criteria) == 0 {
 		return "", errors.New("independent acceptance contract required")
 	}
+	assistOptions := AssistOptions{Provider: req.AssistProvider, Model: req.AssistModel, BaseURL: req.AssistBaseURL}
+	if assistOptions != (AssistOptions{}) {
+		if !req.Assisted {
+			return "", errors.New("assist_provider, assist_model and assist_base_url require assisted")
+		}
+		if _, err := a.deciderFor(assistOptions); err != nil {
+			return "", err
+		}
+	}
 	ctx, entry, inputs, err := a.admitRun(runAdmission{
 		phase:             "admitted",
 		timeout:           timeout,
 		program:           p,
 		assisted:          req.Assisted,
+		assistOptions:     assistOptions,
 		programGeneration: 1,
 		inputs:            req.Inputs,
 	})
@@ -568,10 +681,15 @@ func (a *App) Start(req StartRequest) (string, error) {
 	}
 	req.Inputs = inputs
 	id := entry.view.RunID
+	entry.mu.Lock()
+	entry.application = binding.Profile.Application
+	entry.tenant = binding.Profile.Tenant
+	entry.mu.Unlock()
 	go a.execute(ctx, entry, p, binding, contract, req)
 	return id, nil
 }
 func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, binding tenantBinding, contract []byte, req StartRequest) {
+	adapter := a.adapterFor(binding.Profile.Application)
 	var failure error
 	defer func() {
 		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(failure, context.DeadlineExceeded)
@@ -585,35 +703,34 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 			}
 		})
 	}()
-	var extraArgs []string
-	if req.Fault != "" && req.Fault != "none" {
-		extraArgs = append(extraArgs, "--fault", req.Fault)
-	}
-	if req.Variant != "" && req.Variant != "none" {
-		extraArgs = append(extraArgs, "--variant", req.Variant)
-	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	var recorder *Recorder
+	// Runs once the session is closed, on every exit, so failed runs are
+	// remembered with the error they ended on.
+	defer func() { a.ingestFinishedRun(ctx, e, binding, "replay", recorder, failure) }()
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           e.view.RunID,
+		Application:     binding.Profile.Application,
 		Tenant:          req.Tenant,
 		PID:             req.PID,
 		BankDirName:     e.view.RunID,
-		ExtraArgs:       extraArgs,
+		ExtraArgs:       adapter.LaunchArgs(req),
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
+		WindowMatcher:   binding.Profile.windowMatcher(),
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
 		OnAdmission: func(admission computer.AttachmentReadiness) {
 			e.mu.Lock()
 			e.view.Admission = admission
 			e.mu.Unlock()
 		},
-		MismatchError: func(string) error {
-			return errors.New("attached window does not match the bank profile")
+		MismatchError: func(computer.Window) error {
+			return errors.New("attached window does not match the target profile")
 		},
 	})
 	if err != nil {
 		failure = err
 		return
 	}
-	defer bs.close(&failure, func() computer.Session {
+	defer as.close(&failure, func() computer.Session {
 		e.mu.Lock()
 		s := e.session
 		if e.run != nil {
@@ -622,8 +739,8 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 		e.mu.Unlock()
 		return s
 	})
-	client, session := bs.client, bs.session
-	recorder, err := NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
+	client, session := as.client, as.session
+	recorder, err = NewRecorder(e.view.EvidenceDir, p, contract, session, binding.PolicySHA256)
 	if err != nil {
 		failure = err
 		return
@@ -739,6 +856,16 @@ func (a *App) execute(ctx context.Context, e *runEntry, p *workflow.Program, bin
 	if runErr != nil && failure == nil {
 		failure = runErr
 	}
+	if (req.Fault == "" || req.Fault == "none") && (req.Variant == "" || req.Variant == "none") {
+		// A seeded fault says nothing about how the capability behaves.
+		e.mu.Lock()
+		view := e.view
+		e.mu.Unlock()
+		if failure != nil {
+			view.Error = failure.Error()
+		}
+		a.recordReplayOutcome(p, view)
+	}
 }
 
 // An interrupted admission may have created a session whose identity never
@@ -777,6 +904,149 @@ func (e *runEntry) recordFrame(observationID, prefix string) {
 	e.mu.Unlock()
 }
 
+func snapshotMatchesRecords(snap *recordSnapshot, records []computer.Record) bool {
+	if snap == nil || len(snap.records) != len(records) {
+		return false
+	}
+	if len(records) == 0 {
+		return (snap.records == nil) == (records == nil)
+	}
+	return &snap.records[0] == &records[0]
+}
+
+func buildFacetsFromCounts(kindCounts, stageCounts, actorCounts map[string]int) *TimelineFacets {
+	facets := &TimelineFacets{
+		Kinds:  buildFacetOptions(kindCounts, RecordKindLabel),
+		Stages: buildFacetOptions(stageCounts, RecordStageLabel),
+		Actors: buildFacetOptions(actorCounts, ActorLabel),
+	}
+	if len(facets.Kinds) == 0 && len(facets.Stages) == 0 && len(facets.Actors) == 0 {
+		return nil
+	}
+	return facets
+}
+
+func buildRecordSnapshot(records []computer.Record) *recordSnapshot {
+	if len(records) == 0 {
+		return &recordSnapshot{
+			records:    records,
+			lastObsIdx: -1,
+		}
+	}
+	links := computeRecordFrameLinks(records)
+	lastObsID := ""
+	lastObsIdx := -1
+	kindCounts := map[string]int{}
+	stageCounts := map[string]int{}
+	actorCounts := map[string]int{}
+	for i, r := range records {
+		if r.Observation != nil && r.Observation.ID != "" {
+			lastObsID = r.Observation.ID
+			lastObsIdx = i
+		}
+		if r.Kind != "" {
+			kindCounts[r.Kind]++
+		}
+		if stage := canonicalStageValue(r.Stage); stage != "" {
+			stageCounts[stage]++
+		}
+		actorCounts[canonicalActorValue(r.Actor)]++
+	}
+	return &recordSnapshot{
+		records:     records,
+		links:       links,
+		facets:      buildFacetsFromCounts(kindCounts, stageCounts, actorCounts),
+		lastObsID:   lastObsID,
+		lastObsIdx:  lastObsIdx,
+		kindCounts:  kindCounts,
+		stageCounts: stageCounts,
+		actorCounts: actorCounts,
+	}
+}
+
+func appendRecordSnapshot(prev *recordSnapshot, owned computer.Record) *recordSnapshot {
+	var (
+		prevRecords     []computer.Record
+		prevLinks       []RecordFrameLink
+		prevLastObsID   string
+		prevLastObsIdx  = -1
+		prevKindCounts  map[string]int
+		prevStageCounts map[string]int
+		prevActorCounts map[string]int
+	)
+	if prev != nil {
+		prevRecords = prev.records
+		prevLinks = prev.links
+		prevLastObsID = prev.lastObsID
+		prevLastObsIdx = prev.lastObsIdx
+		prevKindCounts = prev.kindCounts
+		prevStageCounts = prev.stageCounts
+		prevActorCounts = prev.actorCounts
+	}
+
+	nextIdx := len(prevRecords)
+	// Readers only read snap.records[:len(prevRecords)], and appendRecord is
+	// serialized by e.mu, so appending at index nextIdx never mutates any
+	// element visible to concurrent readers.
+	nextRecords := append(prevRecords, owned)
+
+	newLink := RecordFrameLink{BeforeObservationID: prevLastObsID}
+	var nextLinks []RecordFrameLink
+	nextLastObsID := prevLastObsID
+	nextLastObsIdx := prevLastObsIdx
+
+	if owned.Observation != nil && owned.Observation.ID != "" {
+		obsID := owned.Observation.ID
+		// Copy links before backfilling AfterObservationID so concurrent
+		// readers holding prev.links never observe in-place mutation.
+		nextLinks = make([]RecordFrameLink, len(prevLinks)+1)
+		copy(nextLinks, prevLinks)
+		start := prevLastObsIdx
+		if start < 0 {
+			start = 0
+		}
+		for i := start; i < len(prevLinks); i++ {
+			nextLinks[i].AfterObservationID = obsID
+		}
+		nextLinks[len(prevLinks)] = newLink
+		nextLastObsID = obsID
+		nextLastObsIdx = nextIdx
+	} else {
+		nextLinks = append(prevLinks, newLink)
+	}
+
+	kindCounts := maps.Clone(prevKindCounts)
+	if kindCounts == nil {
+		kindCounts = map[string]int{}
+	}
+	if owned.Kind != "" {
+		kindCounts[owned.Kind]++
+	}
+	stageCounts := maps.Clone(prevStageCounts)
+	if stageCounts == nil {
+		stageCounts = map[string]int{}
+	}
+	if stage := canonicalStageValue(owned.Stage); stage != "" {
+		stageCounts[stage]++
+	}
+	actorCounts := maps.Clone(prevActorCounts)
+	if actorCounts == nil {
+		actorCounts = map[string]int{}
+	}
+	actorCounts[canonicalActorValue(owned.Actor)]++
+
+	return &recordSnapshot{
+		records:     nextRecords,
+		links:       nextLinks,
+		facets:      buildFacetsFromCounts(kindCounts, stageCounts, actorCounts),
+		lastObsID:   nextLastObsID,
+		lastObsIdx:  nextLastObsIdx,
+		kindCounts:  kindCounts,
+		stageCounts: stageCounts,
+		actorCounts: actorCounts,
+	}
+}
+
 // appendRecord stores a frame-free copy of record in the run view. Frames are
 // evidence files (jarvis.frame.get serves them); the view never carries them.
 //
@@ -791,7 +1061,15 @@ func (e *runEntry) appendRecord(record computer.Record) error {
 	}
 	owned := ownedCopy(record)
 	e.mu.Lock()
-	e.view.Records = append(e.view.Records, owned)
+	prev := e.recordSnap.Load()
+	if !snapshotMatchesRecords(prev, e.view.Records) {
+		// Clone e.view.Records before appending so truncations in tests never
+		// overwrite a backing array still referenced by a published snapshot.
+		prev = buildRecordSnapshot(slices.Clone(e.view.Records))
+	}
+	next := appendRecordSnapshot(prev, owned)
+	e.view.Records = next.records
+	e.recordSnap.Store(next)
 	e.mu.Unlock()
 	return nil
 }
@@ -841,43 +1119,52 @@ func (a *App) runView(id string, cursor int, sel recordPage, opts viewOptions) (
 	if err != nil {
 		return RunView{}, err
 	}
-	geminiConfigured := a.geminiConfigured()
+	deciderOK, missingReason := a.deciderReady(e.assistOptions)
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if cursor < 0 || cursor > len(e.view.Records) {
-		return RunView{}, errRecordCursor
+	snap := e.recordSnap.Load()
+	if !snapshotMatchesRecords(snap, e.view.Records) {
+		snap = buildRecordSnapshot(e.view.Records)
+		e.recordSnap.Store(snap)
 	}
-	allRecords := e.view.Records
-	total := len(allRecords)
-	allLinks := computeRecordFrameLinks(allRecords)
 	v := e.view
-	v.Facets = computeTimelineFacets(allRecords)
-	v.Records = allRecords[cursor:]
-	v.RecordLinks = allLinks[cursor:]
-	if sel != nil {
-		v.Records, v.RecordLinks, v.MatchedRecords, v.Offset = sel(v.Records, v.RecordLinks)
-	}
 	v.Assisted = e.assisted
-	v.TotalRecords = total
-	if v.DiscoveryProgress != nil && !v.Finished && !e.startedAt.IsZero() {
+	if v.DiscoveryProgress != nil {
 		p := *v.DiscoveryProgress
-		p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		if !v.Finished && !e.startedAt.IsZero() {
+			p.ElapsedMS = max(time.Since(e.startedAt).Milliseconds(), 0)
+		}
 		v.DiscoveryProgress = &p
 	}
 	live := e.liveSource
 	if live == nil && e.run != nil {
 		live = e.run
 	}
+	program := e.program
+	assistanceRunning := e.assistanceRunning
+	assistanceUsed := e.assistanceUsed
+	e.mu.Unlock()
+
+	total := len(snap.records)
+	if cursor < 0 || cursor > total {
+		return RunView{}, errRecordCursor
+	}
+	v.Facets = snap.facets
+	v.Records = snap.records[cursor:]
+	v.RecordLinks = snap.links[cursor:]
+	if sel != nil {
+		v.Records, v.RecordLinks, v.MatchedRecords, v.Offset = sel(v.Records, v.RecordLinks)
+	}
+	v.TotalRecords = total
 	if live != nil {
 		v.State = live.Snapshot()
 		v.Observation = live.Observation()
 		v.Controller = live.Controller()
 		v.Interventions = live.Interventions()
 	}
-	v.AssistanceReadiness = computeAssistanceReadiness(e, v.State, v.Observation, live != nil, geminiConfigured)
+	v.AssistanceReadiness = computeAssistanceReadinessFrom(v.Assisted, v.Finished, assistanceRunning, assistanceUsed, v.State, v.Observation, live != nil, deciderOK, missingReason)
 	if v.State.StepIndex >= 0 && v.State.StepIndex < len(v.Capability.Steps) {
-		if e.program != nil {
-			v.PendingActionID = v.State.ActionID(e.program)
+		if program != nil {
+			v.PendingActionID = v.State.ActionID(program)
 		}
 		if v.Observation != nil {
 			diagnostic := computer.Diagnose(v.Capability.Targets[v.Capability.Steps[v.State.StepIndex].Target], *v.Observation)
@@ -947,13 +1234,14 @@ func (a *App) QueryRun(q RunQuery) (RunView, error) {
 	if limit > maxTimelinePageLimit {
 		limit = maxTimelinePageLimit
 	}
+	cq := compileRunQuery(q)
 	return a.runView(q.RunID, q.CursorRecords, func(source []computer.Record, links []RecordFrameLink) ([]computer.Record, []RecordFrameLink, int, int) {
 		matched := 0
 		pageCap := min(limit, len(source))
 		page := make([]computer.Record, 0, pageCap)
 		pageLinks := make([]RecordFrameLink, 0, pageCap)
 		for i, rec := range source {
-			if !recordMatches(rec, q) {
+			if !recordMatches(rec, cq) {
 				continue
 			}
 			if matched >= q.Offset && len(page) < limit {
@@ -1155,73 +1443,109 @@ func canonicalActorValue(actor string) string {
 	return "system"
 }
 
-// stageMatchesFilter reports whether a record stage equals the filter after
-// canonicalisation, comparing either the wire token or its plain label
-// case-insensitively. Matching is exact, not substring: choosing the "before"
-// facet must not also return "observe_after" rows.
-func stageMatchesFilter(token, label, filter string) bool {
-	f := strings.ToLower(strings.TrimSpace(filter))
-	if f == "" {
-		return true
-	}
-	if strings.EqualFold(canonicalStageValue(token), canonicalStageValue(f)) {
-		return true
-	}
-	return label != "" && strings.ToLower(label) == f
+type compiledRunQuery struct {
+	kind           string
+	stage          string
+	canonicalStage string
+	actor          string
+	query          string
+	hasEpoch       bool
+	epoch          uint64
+	refusalsOnly   bool
 }
 
-func fieldMatchesFilter(token, label, filter string) bool {
-	f := strings.ToLower(strings.TrimSpace(filter))
-	if f == "" {
-		return true
+func compileRunQuery(q RunQuery) compiledRunQuery {
+	stage := strings.ToLower(strings.TrimSpace(q.Stage))
+	cq := compiledRunQuery{
+		kind:           strings.ToLower(strings.TrimSpace(q.Kind)),
+		stage:          stage,
+		canonicalStage: canonicalStageValue(stage),
+		actor:          strings.ToLower(strings.TrimSpace(q.Actor)),
+		query:          strings.ToLower(strings.TrimSpace(q.Query)),
+		refusalsOnly:   q.RefusalsOnly,
 	}
-	if strings.Contains(strings.ToLower(token), f) {
-		return true
+	if q.Epoch != nil {
+		cq.hasEpoch = true
+		cq.epoch = *q.Epoch
 	}
-	return label != "" && strings.Contains(strings.ToLower(label), f)
+	return cq
 }
 
-func recordMatches(r computer.Record, q RunQuery) bool {
-	kindLabel := RecordKindLabel(r.Kind)
-	stageLabel := RecordStageLabel(r.Stage)
-	actorLabel := ActorLabel(r.Actor)
-	if kind := strings.TrimSpace(q.Kind); kind != "" {
-		if !fieldMatchesFilter(r.Kind, kindLabel, kind) {
-			return false
-		}
+// stageMatchesCompiledFilter reports whether a record stage equals a
+// pre-normalized filter after canonicalisation, comparing either the wire token
+// or its plain label case-insensitively. Matching is exact, not substring:
+// choosing the "before" facet must not also return "observe_after" rows.
+func stageMatchesCompiledFilter(token, label, filter, canonicalFilter string) bool {
+	if filter == "" {
+		return true
 	}
-	if stage := strings.TrimSpace(q.Stage); stage != "" {
-		if !stageMatchesFilter(r.Stage, stageLabel, stage) {
-			return false
-		}
+	if strings.EqualFold(canonicalStageValue(token), canonicalFilter) {
+		return true
 	}
-	if actor := strings.TrimSpace(q.Actor); actor != "" {
-		if !fieldMatchesFilter(r.Actor, actorLabel, actor) {
-			return false
-		}
+	return label != "" && strings.ToLower(label) == filter
+}
+
+func fieldMatchesCompiledFilter(token, label, filter string) bool {
+	if filter == "" {
+		return true
 	}
-	if q.Epoch != nil && r.Epoch != *q.Epoch {
+	if strings.Contains(strings.ToLower(token), filter) {
+		return true
+	}
+	return label != "" && strings.Contains(strings.ToLower(label), filter)
+}
+
+func recordMatches(r computer.Record, cq compiledRunQuery) bool {
+	if cq.hasEpoch && r.Epoch != cq.epoch {
 		return false
 	}
-	if q.RefusalsOnly {
+	if cq.refusalsOnly {
 		if r.Reason == "" && !strings.Contains(strings.ToLower(r.Kind), "refus") {
 			return false
 		}
 	}
-	if query := strings.ToLower(strings.TrimSpace(q.Query)); query != "" {
-		matched := strings.Contains(strings.ToLower(r.Kind), query) ||
-			strings.Contains(strings.ToLower(kindLabel), query) ||
-			strings.Contains(strings.ToLower(r.Stage), query) ||
-			strings.Contains(strings.ToLower(stageLabel), query) ||
-			strings.Contains(strings.ToLower(r.ActionID), query) ||
-			strings.Contains(strings.ToLower(r.Actor), query) ||
-			strings.Contains(strings.ToLower(actorLabel), query) ||
-			strings.Contains(strings.ToLower(r.Reason), query) ||
-			strings.Contains(strings.ToLower(r.StepKind), query) ||
-			strings.Contains(strings.ToLower(r.RecoveryID), query)
+	var kindLabel, stageLabel, actorLabel string
+	if cq.kind != "" {
+		kindLabel = RecordKindLabel(r.Kind)
+		if !fieldMatchesCompiledFilter(r.Kind, kindLabel, cq.kind) {
+			return false
+		}
+	}
+	if cq.stage != "" {
+		stageLabel = RecordStageLabel(r.Stage)
+		if !stageMatchesCompiledFilter(r.Stage, stageLabel, cq.stage, cq.canonicalStage) {
+			return false
+		}
+	}
+	if cq.actor != "" {
+		actorLabel = ActorLabel(r.Actor)
+		if !fieldMatchesCompiledFilter(r.Actor, actorLabel, cq.actor) {
+			return false
+		}
+	}
+	if cq.query != "" {
+		if cq.kind == "" {
+			kindLabel = RecordKindLabel(r.Kind)
+		}
+		if cq.stage == "" {
+			stageLabel = RecordStageLabel(r.Stage)
+		}
+		if cq.actor == "" {
+			actorLabel = ActorLabel(r.Actor)
+		}
+		matched := strings.Contains(strings.ToLower(r.Kind), cq.query) ||
+			strings.Contains(strings.ToLower(kindLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.Stage), cq.query) ||
+			strings.Contains(strings.ToLower(stageLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.ActionID), cq.query) ||
+			strings.Contains(strings.ToLower(r.Actor), cq.query) ||
+			strings.Contains(strings.ToLower(actorLabel), cq.query) ||
+			strings.Contains(strings.ToLower(r.Reason), cq.query) ||
+			strings.Contains(strings.ToLower(r.StepKind), cq.query) ||
+			strings.Contains(strings.ToLower(r.RecoveryID), cq.query)
 		if !matched && r.Observation != nil {
-			matched = strings.Contains(strings.ToLower(r.Observation.ID), query) ||
-				strings.Contains(strings.ToLower(r.Observation.Window.Title), query)
+			matched = strings.Contains(strings.ToLower(r.Observation.ID), cq.query) ||
+				strings.Contains(strings.ToLower(r.Observation.Window.Title), cq.query)
 		}
 		if !matched {
 			return false
@@ -1339,15 +1663,21 @@ func (a *App) Wait(ctx context.Context, id string) (RunView, error) {
 }
 
 type Diagnostic struct {
-	Platform         string                        `json:"platform"`
-	Architecture     string                        `json:"architecture"`
-	Broker           json.RawMessage               `json:"broker,omitempty"`
-	Error            string                        `json:"error,omitempty"`
-	GeminiConfigured bool                          `json:"gemini_configured"`
-	Binaries         map[string]bool               `json:"binaries"`
-	BinaryCompat     map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
-	CompatError      string                        `json:"compat_error,omitempty"`
-	Qualification    string                        `json:"qualification"`
+	Platform            string               `json:"platform"`
+	Architecture        string               `json:"architecture"`
+	Broker              json.RawMessage      `json:"broker,omitempty"`
+	Error               string               `json:"error,omitempty"`
+	GeminiConfigured    bool                 `json:"gemini_configured"`
+	ModelProfile        *ModelProfileSummary `json:"model_profile,omitempty"`
+	ProviderCredentials map[string]bool      `json:"provider_credentials,omitempty"`
+	// ProvidersConfigured lists every provider whose own host has a key, whether
+	// or not the profile uses it.
+	ProvidersConfigured     []string                      `json:"providers_configured,omitempty"`
+	ProfileCredentialsReady bool                          `json:"profile_credentials_ready,omitempty"`
+	Binaries                map[string]bool               `json:"binaries"`
+	BinaryCompat            map[string]CompatBinaryResult `json:"binary_compat,omitempty"`
+	CompatError             string                        `json:"compat_error,omitempty"`
+	Qualification           string                        `json:"qualification"`
 	// Gusset is the Go-Rust FFI runtime self-test status: "ok", "not_linked"
 	// (a cgo-off build), or the failure. Live policy decisions run in Go
 	// fnmatch; a not_linked runtime is a fact about the build, not a fault.
@@ -1366,6 +1696,35 @@ func gussetStatus(err error) string {
 	default:
 		return "failed: " + err.Error()
 	}
+}
+
+// credentialStatus reports, for every provider the profile uses, whether the key
+// bound to each configured host is present.
+func (a *App) credentialStatus(profile ModelProfile) (status map[string]bool, ready bool) {
+	status, ready = map[string]bool{}, true
+	check := func(provider string, t llmrouter.Target) {
+		ok := provider == DeciderKindLappi
+		if !ok {
+			_, err := llmrouter.Credential(a.credentials, t)
+			ok = err == nil
+		}
+		if seen, known := status[provider]; known {
+			ok = ok && seen
+		}
+		status[provider] = ok
+		ready = ready && ok
+	}
+	if !llmrouter.IsFixture(profile.Planner.Provider) {
+		check(profile.Planner.Provider, profile.Planner.target())
+	}
+	backends := profile.Decider.EffectiveBackends()
+	if profile.Decider.Shadow != nil {
+		backends = append(backends, *profile.Decider.Shadow)
+	}
+	for _, b := range backends {
+		check(b.Provider, b.target())
+	}
+	return status, ready
 }
 
 func (a *App) Doctor(ctx context.Context) Diagnostic {
@@ -1392,8 +1751,16 @@ func (a *App) Doctor(ctx context.Context) Diagnostic {
 	gussetCtx, cancelGusset := context.WithTimeout(ctx, 5*time.Second)
 	d.Gusset = gussetStatus(gussetcheck.SelfTest(gussetCtx))
 	cancelGusset()
-	_, err := a.credentials.Resolve("gemini")
-	d.GeminiConfigured = err == nil
+	d.GeminiConfigured = llmrouter.Configured(a.credentials, ProviderGemini)
+	profile := a.ModelProfile()
+	summary := profile.Summary()
+	d.ModelProfile = &summary
+	d.ProviderCredentials, d.ProfileCredentialsReady = a.credentialStatus(profile)
+	for _, provider := range llmrouter.Providers() {
+		if !llmrouter.IsLocal(provider) && llmrouter.Configured(a.credentials, provider) {
+			d.ProvidersConfigured = append(d.ProvidersConfigured, provider)
+		}
+	}
 	c, err := a.broker()
 	if err != nil {
 		d.Error = err.Error()

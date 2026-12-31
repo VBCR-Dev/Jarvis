@@ -85,7 +85,7 @@ func (a *App) inputsProfile(application string) (inputsBinding, error) {
 	if p.Tenant == "north" || p.Tenant == "south" {
 		return out, errors.New("inputs profile is not a bank tenant")
 	}
-	if p.WindowTitle != "" || len(p.ReadOnlyTargets) != 0 || p.Overlay != "" || len(p.Overlays) != 0 {
+	if p.WindowTitle != "" || p.WindowMatcher != nil || p.InputsApplication != "" || len(p.ReadOnlyTargets) != 0 || p.Overlay != "" || len(p.Overlays) != 0 {
 		return out, errors.New("inputs profile has no window, broker target, or discovery overlay")
 	}
 	if p.Policy == "" {
@@ -215,6 +215,26 @@ func sensitiveInputs(profile Profile, inputs map[string]workflow.Value) ([]workf
 		out = append(out, workflow.Parameter{Name: param.Name, Type: param.Type, Sensitive: param.Sensitive})
 	}
 	return out, nil
+}
+
+// validateTaskInputs checks the inputs of a task before a capability is chosen.
+// A name the profile does not declare is allowed here, because a distilled
+// capability can declare parameters of its own; the matched capability then has
+// to accept it, and until then its value counts as sensitive.
+func validateTaskInputs(profile Profile, inputs map[string]workflow.Value) error {
+	declared := map[string]workflow.Parameter{}
+	for _, p := range profile.Parameters {
+		declared[p.Name] = p
+	}
+	for name, value := range inputs {
+		if err := value.Validate(); err != nil {
+			return err
+		}
+		if p, ok := declared[name]; ok && value.Type != p.Type {
+			return fmt.Errorf("parameter %s has type %s", name, value.Type)
+		}
+	}
+	return nil
 }
 
 func (a *App) inputsPut(ctx context.Context, application, key string, value workflow.Value) error {

@@ -19,6 +19,15 @@ import (
 
 func writeStubVerifier(t *testing.T, path string) string {
 	t.Helper()
+	return writeStubVerifierFor(t, path, "balance")
+}
+
+// writeStubVerifierFor writes a verifier that passes exactly one criterion.
+func writeStubVerifierFor(t *testing.T, path, criterion string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub verifier")
+	}
 	// Portable POSIX shell stub that parses dcverify flags, hashes the actual
 	// bundle file, and prints a valid passed evidence.Report JSON document.
 	script := `#!/bin/sh
@@ -41,6 +50,7 @@ else
 fi
 printf '{"ok":true,"evidence_schema_version":1,"verdict":"passed","contract_sha256":"%s","bundle_sha256":"%s","run_id":"%s","criteria":[{"id":"balance","required":true,"verdict":"passed","reason":"ok"}],"issues":[]}\n' "$CONTRACT_SHA" "$BUNDLE_SHA" "$RUN_ID"
 `
+	script = strings.Replace(script, `"id":"balance"`, `"id":"`+criterion+`"`, 1)
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

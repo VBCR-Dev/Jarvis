@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -70,6 +71,8 @@ func TestFixtureApplicationAdmittedOnlyUnderItsProfile(t *testing.T) {
 		SchemaVersion:      1,
 		Application:        "fixture-app",
 		Windows:            []string{"Fixture Window"},
+		EditableFields:     []PolicySelector{{Role: "text_field", Name: "Not In Profile"}},
+		ReadOnlyTargets:    []PolicySelector{{Role: "text_field", Name: "Not In Profile"}},
 		PermittedStepKinds: []string{"set_value", "extract"},
 		PermittedEffects:   []string{"read"},
 	}
@@ -81,13 +84,14 @@ func TestFixtureApplicationAdmittedOnlyUnderItsProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixtureProfile := Profile{
-		SchemaVersion: 1,
-		Tenant:        "north",
-		Application:   "fixture-app",
-		Policy:        "fixture-app",
-		Platforms:     []string{runtime.GOOS},
-		WindowTitle:   "Fixture Window",
-		Parameters:    []workflow.Parameter{{Name: "note", Type: "string", Sensitive: true}},
+		SchemaVersion:   1,
+		Tenant:          "north",
+		Application:     "fixture-app",
+		Policy:          "fixture-app",
+		Platforms:       []string{runtime.GOOS},
+		WindowTitle:     "Fixture Window",
+		ReadOnlyTargets: []computer.Selector{{Role: "text_field", Name: "Not In Profile"}},
+		Parameters:      []workflow.Parameter{{Name: "note", Type: "string", Sensitive: true}},
 	}
 	profileRaw, err := json.Marshal(fixtureProfile)
 	if err != nil {
@@ -110,8 +114,6 @@ func TestFixtureApplicationAdmittedOnlyUnderItsProfile(t *testing.T) {
 	if admitted.Capability().Application != "fixture-app" || binding.Profile.Application != "fixture-app" {
 		t.Fatalf("fixture profile admitted %q", admitted.Capability().Application)
 	}
-	// The target is not on the profile's read-only list. The bank check would
-	// refuse this program; it must not run for a non-bank profile.
 	if _, _, err = a.CompileForTenant("examples/balance.json", "north"); err == nil {
 		t.Fatal("jarvis-bank capability admitted under the fixture profile")
 	}
@@ -127,7 +129,7 @@ func TestFixtureApplicationAdmittedOnlyUnderItsProfile(t *testing.T) {
 	}
 	bankOnly := writeCapability(t, root, BankApplication)
 	if _, _, err = a.CompileForTenant(bankOnly, "south"); err == nil {
-		t.Fatal("bank profile skipped validateBankProgram")
+		t.Fatal("bank profile skipped validateProgram")
 	}
 }
 

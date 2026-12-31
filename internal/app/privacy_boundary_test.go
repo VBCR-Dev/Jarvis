@@ -101,6 +101,17 @@ func TestMain(m *testing.M) {
 				}
 				continue
 			}
+			if os.Getenv("JARVIS_DIAGNOSTIC_NO_SANDBOX_FIELD") == "1" && bytes.Contains(r.Payload, []byte(`"sandbox"`)) {
+				// What the pinned broker's deny_unknown_fields decoder answers.
+				if encoder.Encode(struct {
+					ID    string               `json:"id"`
+					OK    bool                 `json:"ok"`
+					Error computer.BrokerError `json:"error"`
+				}{r.ID, false, computer.BrokerError{Code: "invalid_request", Delivery: "not_sent", Message: "unknown field `sandbox`, expected one of `pid`, `window_id`, `focus`, `read_only_targets`"}}) != nil {
+					os.Exit(3)
+				}
+				continue
+			}
 			w := window
 			var attachReq struct {
 				PID uint32 `json:"pid"`

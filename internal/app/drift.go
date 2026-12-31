@@ -27,6 +27,13 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if err != nil {
 		return nil, binding, err
 	}
+	return a.compileForBinding(path, binding, a.cfg.Operator == OperatorAgent)
+}
+
+// compileForBinding is the single program admission path: replay, discovery,
+// drift and qualification all validate against the same reviewed policy. unattended
+// refuses change-effect steps unless the policy declares unattended_change.
+func (a *App) compileForBinding(path string, binding tenantBinding, unattended bool) (*workflow.Program, tenantBinding, error) {
 	raw, err := readBounded(a.resolve(path), workflow.MaxArtifactBytes)
 	if err != nil {
 		return nil, binding, err
@@ -52,12 +59,8 @@ func (a *App) CompileForTenant(path, tenant string) (*workflow.Program, tenantBi
 	if p.Capability().Application != binding.Profile.Application {
 		return nil, binding, fmt.Errorf("capability application %q is not admitted by profile %q", p.Capability().Application, binding.Profile.Application)
 	}
-	// Window, editable-field, and confirm-creation rules belong to the bank.
-	// Another application's profile does not inherit them.
-	if binding.Profile.Application == BankApplication {
-		if err = validateBankProgram(p, binding.Profile, binding.Policy); err != nil {
-			return nil, binding, err
-		}
+	if err = validateProgram(p, binding.Profile, binding.Policy, unattended); err != nil {
+		return nil, binding, err
 	}
 	return p, binding, nil
 }
@@ -92,7 +95,12 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err := a.ctx.Err(); err != nil {
 		return out, err
 	}
-	p, binding, err := a.CompileForTenant(capabilityPath, tenant)
+	binding, err := a.profile(tenant)
+	if err != nil {
+		return out, err
+	}
+	// Drift never acts, so the unattended rule for change steps does not apply.
+	p, binding, err := a.compileForBinding(capabilityPath, binding, false)
 	if err != nil {
 		return out, err
 	}
@@ -100,23 +108,25 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err != nil {
 		return out, err
 	}
-	bs, err := a.openBankSession(ctx, bankSessionOptions{
+	as, err := a.openAppSession(ctx, appSessionOptions{
 		RunID:           runID,
+		Application:     binding.Profile.Application,
 		Tenant:          tenant,
 		PID:             pid,
 		BankDirName:     "drift-" + runID,
 		ReadOnlyTargets: binding.Profile.ReadOnlyTargets,
-		ExpectedTitle:   binding.Profile.WindowTitle,
-		MismatchError: func(actualTitle string) error {
-			return fmt.Errorf("attached window %q does not match profile", actualTitle)
+		WindowMatcher:   binding.Profile.windowMatcher(),
+		Sandbox:         binding.Policy.CompileSandboxManifest(),
+		MismatchError: func(actual computer.Window) error {
+			return fmt.Errorf("attached window %q does not match profile", actual.Title)
 		},
 		IgnoreCleanupErrors: true,
 	})
 	if err != nil {
 		return out, err
 	}
-	defer bs.close(nil, nil)
-	client, session := bs.client, bs.session
+	defer as.close(nil, nil)
+	client, session := as.client, as.session
 	// A freshly launched window is usually still settling, and replay handles
 	// that with bounded re-observation. Observing once here made the diagnostic
 	// fail where execution succeeds: every campaign run needed exactly one
@@ -143,5 +153,9 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return BuildDriftReport(p, tenant, binding.OverlayPath, binding.Profile.WindowTitle, obs), nil
+	windowTitle := session.Window.Title
+	if windowTitle == "" {
+		windowTitle = binding.Profile.WindowTitle
+	}
+	return BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs), nil
 }

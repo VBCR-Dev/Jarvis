@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 )
 
 const (
@@ -54,7 +56,7 @@ func finalizeDiagnostic(d Diagnostic) Diagnostic {
 	checks = append(checks, probeCheck)
 	checks = append(checks, checkAccessibility(d.Platform, probe, probeOK))
 	checks = append(checks, checkScreenCapture(d.Platform, probe, probeOK))
-	checks = append(checks, checkGeminiCredential(d))
+	checks = append(checks, checkProfileCredentials(d)...)
 
 	ready := true
 	for _, c := range checks {
@@ -466,6 +468,51 @@ func screenCaptureRemediation(platform string) string {
 	default:
 		return "Grant screen capture permissions for Jarvis and re-run doctor."
 	}
+}
+
+func checkProfileCredentials(d Diagnostic) []DiagnosticCheck {
+	if len(d.ProviderCredentials) == 0 {
+		return []DiagnosticCheck{checkGeminiCredential(d)}
+	}
+	if len(d.ProviderCredentials) == 1 {
+		if _, onlyGemini := d.ProviderCredentials[ProviderGemini]; onlyGemini {
+			return []DiagnosticCheck{checkGeminiCredential(d)}
+		}
+	}
+	providers := make([]string, 0, len(d.ProviderCredentials))
+	for prov := range d.ProviderCredentials {
+		providers = append(providers, prov)
+	}
+	slices.Sort(providers)
+	checks := make([]DiagnosticCheck, 0, len(providers))
+	for _, prov := range providers {
+		if prov == ProviderGemini {
+			checks = append(checks, checkGeminiCredential(d))
+			continue
+		}
+		label := llmrouter.Label(prov)
+		check := DiagnosticCheck{
+			ID:     sanitizeLedgerKey(prov) + "_credential",
+			Label:  label + " credential",
+			Scope:  DiagnosticScopeDiscovery,
+			Status: DiagnosticStatusPass,
+		}
+		switch {
+		case !d.ProviderCredentials[prov]:
+			check.Status = DiagnosticStatusWarn
+			check.Detail = fmt.Sprintf("%s credential is not configured for the endpoint in the model profile.", label)
+			check.Remediation = fmt.Sprintf("Call jarvis.key.set with provider=%q (and endpoint, when it is not the vendor's own), or name a key_env in the profile.", prov)
+			if hint := llmrouter.EnvHint(prov); hint != "" {
+				check.Remediation += fmt.Sprintf(" The vendor's own host also accepts %s.", hint)
+			}
+		case llmrouter.IsLocal(prov) || prov == DeciderKindLappi:
+			check.Detail = fmt.Sprintf("%s runs on this machine and needs no credential.", label)
+		default:
+			check.Detail = fmt.Sprintf("%s credential is configured.", label)
+		}
+		checks = append(checks, check)
+	}
+	return checks
 }
 
 func checkGeminiCredential(d Diagnostic) DiagnosticCheck {

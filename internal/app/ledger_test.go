@@ -7,7 +7,6 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
@@ -31,24 +30,35 @@ func TestOpenCampaignLedgerUnifiesAssistAndDiscovery(t *testing.T) {
 	}
 }
 
-// The live campaign provider must be one budget.Provider will meter: it needs
-// prices and the attempt gate, and a wrapper that hid either would make every
-// live call fail closed.
-func TestCampaignGeminiIsMeterable(t *testing.T) {
-	var p llm.Provider = &campaignGemini{Adapter: gemini.New("", nil)}
-	if pricer, ok := p.(budget.Pricer); !ok {
-		t.Fatal("campaignGemini publishes no prices")
-	} else if got, ok := pricer.PriceOf("any-model"); !ok || got != campaignLedgerPrices {
-		t.Fatalf("PriceOf = %+v, %v", got, ok)
-	}
-	if gated, ok := p.(transport.AttemptGatedProvider); !ok || !gated.AttemptGateSupported() {
-		t.Fatal("campaignGemini hides the attempt gate")
-	}
+// The default planner must be one budget.Provider will meter: it needs prices and
+// the attempt gate, and a wrapper that hid either would make every live call
+// fail closed.
+func TestDefaultPlannerIsMeterable(t *testing.T) {
 	ledger, err := openCampaignLedger(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := (&budget.Provider{Inner: p, Ledger: ledger}).Estimate(llm.Request{Model: DiscoveryModel}); err != nil || n <= 0 {
+	cfg, err := PlannerConfig{}.normalizeAndValidate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := openPlannerProvider(cfg, "", nil, ledger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metered, ok := opened.Provider.(*budget.Provider)
+	if !ok {
+		t.Fatalf("default planner is %T, not metered", opened.Provider)
+	}
+	if pricer, ok := metered.Inner.(budget.Pricer); !ok {
+		t.Fatal("the default planner publishes no prices")
+	} else if got, ok := pricer.PriceOf(DiscoveryModel); !ok || got != campaignLedgerPrices {
+		t.Fatalf("PriceOf = %+v, %v", got, ok)
+	}
+	if gated, ok := metered.Inner.(transport.AttemptGatedProvider); !ok || !gated.AttemptGateSupported() {
+		t.Fatal("the default planner hides the attempt gate")
+	}
+	if n, err := metered.Estimate(llm.Request{Model: DiscoveryModel}); err != nil || n <= 0 {
 		t.Fatalf("the campaign model cannot be metered: reserve=%d err=%v", n, err)
 	}
 }

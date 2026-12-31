@@ -56,6 +56,9 @@ leg below still needs a credential.
 
 ## Stage 2 — Live Gemini discovery
 
+This stage qualifies the default planner. For another one, pass its `--provider`
+and `--model`, set its key variable, and expect those names in `discovery.json`.
+
 ```sh
 ./build/jarvis discover --provider gemini --tenant north \
   --task 'Observe the bank, find the member using the member_id parameter reference, search, extract Balance as USD money, declare outcomes outputs and ladder rationale, and publish bank.balance at revision 1.'
@@ -64,7 +67,7 @@ leg below still needs a credential.
 Must prove, in order:
 
 1. Scoped screenshot via `desktop_observe`
-2. Actual model tool decisions for `desktop_step` (ladder rationale + stability)
+2. Actual model tool decisions for `desktop_step`, or `step` lines (ladder rationale + stability)
 3. Admitted and dispatched native execution
 4. Fresh screenshot returned as the tool result
 5. `capability_publish` with `outputs`, `outcomes`, targets that carry
@@ -72,7 +75,7 @@ Must prove, in order:
    (`schema_version` stays `1`)
 6. `discovery.json` with `"provider":"gemini"`, `"live":true`,
    `"evidence_class":"live"`, model `gemini-3.8-flash`, prompt revision
-   `jarvis-desktop-v2`
+   `jarvis-desktop-v3`
 
 Note the printed `run <RUN_ID>`. Private journal:
 `.local/discovery/<RUN_ID>/session.json`.
