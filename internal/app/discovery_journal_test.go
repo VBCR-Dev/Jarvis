@@ -132,6 +132,34 @@ func stubVerifierScript(t *testing.T, stdout string, exitCode int) string {
 	return path
 }
 
+// passingVerifier accepts whatever run and contract it is asked about, so a
+// whole discovery can publish. JARVIS_TEST_DCVERIFY names a real dcverify to use
+// instead, which also checks the bundle the discovery wrote.
+func passingVerifier(t *testing.T) string {
+	t.Helper()
+	if real := os.Getenv("JARVIS_TEST_DCVERIFY"); real != "" {
+		return real
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub verifier requires unix")
+	}
+	path := filepath.Join(t.TempDir(), "dcverify")
+	body := `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --expected-contract-sha256) contract=$2; shift ;;
+    --expected-run-id) run=$2; shift ;;
+  esac
+  shift
+done
+printf '{"ok":true,"evidence_schema_version":1,"verdict":"passed","contract_sha256":"%s","bundle_sha256":"x","run_id":"%s","criteria":[],"issues":[]}\n' "$contract" "$run"
+`
+	if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestDiscoveryVerificationGatesCatalogPublication(t *testing.T) {
 	capRaw, err := os.ReadFile("../../examples/balance.json")
 	if err != nil {
