@@ -65,6 +65,11 @@ func (a *App) ActHuman(ctx context.Context, runID, spec string) error {
 	if err != nil {
 		return err
 	}
+	if text != nil {
+		if err := CheckInputSafety(ctx, *text); err != nil {
+			return err
+		}
+	}
 	e, err := a.entry(runID)
 	if err != nil {
 		return err

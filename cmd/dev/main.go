@@ -235,7 +235,7 @@ func run() error {
 			dir  string
 			args []string
 		}{
-			{root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app"}},
+			{root, []string{"test", "-race", "-count=1", "./cmd/jarvis", "./internal/app", "./internal/safety"}},
 			{filepath.Join(*manvi, "manvi"), []string{"test", "-count=1", "./gussetcheck", "./serve"}},
 			{root, []string{"run", "./cmd/jarvis", "gusset-check"}},
 		} {
