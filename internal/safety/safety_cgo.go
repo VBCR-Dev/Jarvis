@@ -116,16 +116,16 @@ func call(ctx context.Context, req requestEnvelope) (responseEnvelope, error) {
 func DenyScan(ctx context.Context, text string) (DenyDecision, error) {
 	resp, err := call(ctx, requestEnvelope{
 		Op:   "deny_scan",
-		Text: text,
+		Text: &text,
 	})
 	if err != nil {
 		return DenyDecision{Denied: true, Reason: err.Error()}, err
 	}
-	if resp.Kind != "deny_scan" {
-		return DenyDecision{Denied: true, Reason: "unexpected response kind"}, fmt.Errorf("jarvis.safety: unexpected response kind %q", resp.Kind)
+	if resp.Kind != "deny_scan" || resp.Denied == nil {
+		return DenyDecision{Denied: true, Reason: "unexpected response"}, fmt.Errorf("jarvis.safety: response kind %q carries no deny decision", resp.Kind)
 	}
 	return DenyDecision{
-		Denied: resp.Denied,
+		Denied: *resp.Denied,
 		Reason: resp.Reason,
 	}, nil
 }
@@ -148,7 +148,7 @@ func CheckText(ctx context.Context, text string) error {
 func TypeChunks(ctx context.Context, text string, limit int) ([]string, error) {
 	req := requestEnvelope{
 		Op:   "type_chunks",
-		Text: text,
+		Text: &text,
 	}
 	if limit > 0 {
 		req.Limit = &limit
@@ -194,13 +194,22 @@ func PrivacyPlan(ctx context.Context, req PrivacyPlanRequest) (PrivacyPlanRespon
 // before image encoding.
 func MaskFrame(ctx context.Context, req MaskFrameRequest) ([]byte, error) {
 	region := req.Region
+	hide := req.Hide
+	if hide == nil {
+		hide = [][4]float64{}
+	}
+	var keep *[][4]float64
+	if req.Keep != nil {
+		keep = &req.Keep
+	}
 	resp, err := call(ctx, requestEnvelope{
 		Op:       "mask_frame",
 		Width:    req.Width,
 		Height:   req.Height,
 		Channels: req.Channels,
 		Region:   &region,
-		Hide:     req.Hide,
+		Hide:     &hide,
+		Keep:     keep,
 		Pixels:   req.Pixels,
 	})
 	if err != nil {
@@ -208,6 +217,9 @@ func MaskFrame(ctx context.Context, req MaskFrameRequest) ([]byte, error) {
 	}
 	if resp.Kind != "mask_frame" {
 		return nil, fmt.Errorf("jarvis.safety: unexpected response kind %q", resp.Kind)
+	}
+	if len(resp.Pixels) != len(req.Pixels) {
+		return nil, fmt.Errorf("jarvis.safety: masked frame has %d bytes, want %d", len(resp.Pixels), len(req.Pixels))
 	}
 	return []byte(resp.Pixels), nil
 }

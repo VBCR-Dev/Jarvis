@@ -20,8 +20,8 @@ pub use devcouncil_gusset_engine::devcouncil_gusset_init;
 #[used]
 static KEEP_DEVCOUNCIL_GUSSET_INIT: unsafe extern "C" fn() -> i32 = devcouncil_gusset_init;
 
-/// Deterministic nonzero FNV-1a opcode for the `"jarvis.safety"` component
-/// namespace, matching `gusset::component_opcode("jarvis.safety")`.
+/// Opcode of the `jarvis.safety` engine, which `jarvis_safety_gusset_init`
+/// registers. It must differ from every opcode DevCouncil's init registers.
 pub const OPCODE_JARVIS_SAFETY: u32 = jarvis_safety::COMPONENT_OPCODE;
 
 /// Registers the `jarvis.safety` component engine on [`OPCODE_JARVIS_SAFETY`].

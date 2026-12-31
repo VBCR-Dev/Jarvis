@@ -26,13 +26,13 @@ const DefaultTypeChunk = 20
 // ErrNotLinked is returned when the jarvis.safety engine is not linked into
 // this binary (CGO_ENABLED=0 or unsupported target OS). Callers must fail
 // closed on this error when enforcing the safety gate.
-var ErrNotLinked = errors.New("jarvis.safety: engine is not linked into this build (CGO_ENABLED=0)")
+var ErrNotLinked = errors.New("jarvis.safety: engine is not linked into this build (CGO_ENABLED=0), so text input is refused; use a Linux or macOS build from `go run ./cmd/dev build`")
 
 // ErrDenied is returned when a pre-dispatch safety scan denies an input.
 var ErrDenied = errors.New("jarvis.safety: input denied by hard-deny rule")
 
 // ComponentOpcode returns the deterministic nonzero 32-bit FNV-1a opcode for
-// a component namespace, matching gusset::component_opcode and
+// a component namespace, matching the Rust crate's
 // jarvis_safety::component_opcode.
 func ComponentOpcode(namespace string) uint32 {
 	var hash uint32 = 0x811c9dc5
@@ -153,7 +153,11 @@ type MaskFrameRequest struct {
 	Channels int          `json:"channels"`
 	Region   [4]float64   `json:"region"`
 	Hide     [][4]float64 `json:"hide"`
-	Pixels   ByteArray    `json:"pixels"`
+	// Keep, when non-nil, blacks out everything outside these rects as well
+	// (CapturePlan.Keep in Private mode). An empty non-nil Keep masks the
+	// whole frame.
+	Keep   [][4]float64 `json:"keep,omitempty"`
+	Pixels ByteArray    `json:"pixels"`
 }
 
 // ReadbackCropRequest asks jarvis-safety to unpack a padded BGRA staging
@@ -174,10 +178,12 @@ type ReadbackCropResponse struct {
 	Data   ByteArray `json:"data"`
 }
 
-// requestEnvelope matches jarvis_safety::protocol::SafetyRequest.
+// requestEnvelope matches jarvis_safety::protocol::SafetyRequest. Text, Hide
+// and Keep are pointers so that an empty value is sent and only an operation
+// that does not use the field leaves it out.
 type requestEnvelope struct {
 	Op                   string        `json:"op"`
-	Text                 string        `json:"text,omitempty"`
+	Text                 *string       `json:"text,omitempty"`
 	Limit                *int          `json:"limit,omitempty"`
 	Scope                *CaptureScope `json:"scope,omitempty"`
 	DisplayBounds        *[4]float64   `json:"display_bounds,omitempty"`
@@ -189,17 +195,19 @@ type requestEnvelope struct {
 	Height               uint32        `json:"height,omitempty"`
 	Channels             int           `json:"channels,omitempty"`
 	Region               *[4]float64   `json:"region,omitempty"`
-	Hide                 [][4]float64  `json:"hide,omitempty"`
+	Hide                 *[][4]float64 `json:"hide,omitempty"`
+	Keep                 *[][4]float64 `json:"keep,omitempty"`
 	Pixels               ByteArray     `json:"pixels,omitempty"`
 	RowPitch             int           `json:"row_pitch,omitempty"`
 	Origin               *[2]float64   `json:"origin,omitempty"`
 	Src                  ByteArray     `json:"src,omitempty"`
 }
 
-// responseEnvelope matches jarvis_safety::protocol::SafetyResponse.
+// responseEnvelope matches jarvis_safety::protocol::SafetyResponse. Denied is
+// a pointer: a deny_scan answer without it is an error, not an "allowed".
 type responseEnvelope struct {
 	Kind      string       `json:"kind"`
-	Denied    bool         `json:"denied,omitempty"`
+	Denied    *bool        `json:"denied,omitempty"`
 	Reason    string       `json:"reason,omitempty"`
 	Chunks    []string     `json:"chunks,omitempty"`
 	Plan      *CapturePlan `json:"plan,omitempty"`

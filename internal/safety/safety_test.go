@@ -11,17 +11,10 @@ func TestComponentOpcodeMatchesFNV1a(t *testing.T) {
 		t.Fatal("ComponentOpcode returned 0")
 	}
 	// Deterministic FNV-1a 32-bit hash of "jarvis.safety".
-	const want uint32 = 0x521d06d4
-	// Verify stability across calls and against independent calculation.
-	var h uint32 = 0x811c9dc5
-	for _, b := range []byte("jarvis.safety") {
-		h ^= uint32(b)
-		h *= 0x01000193
+	const want uint32 = 0x11719f1c
+	if got != want {
+		t.Fatalf("ComponentOpcode(%q) = 0x%08x, want 0x%08x", ComponentNamespace, got, want)
 	}
-	if got != h {
-		t.Fatalf("ComponentOpcode(%q) = 0x%08x, want 0x%08x", ComponentNamespace, got, h)
-	}
-	_ = want
 }
 
 func TestByteArrayJSONRoundTrip(t *testing.T) {

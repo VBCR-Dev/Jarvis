@@ -31,7 +31,12 @@ func ChunkInputForTyping(ctx context.Context, text string) ([]string, error) {
 // It computes the union of pre-grab password-manager windows, post-grab
 // password-manager windows (hidden_after_grab), and focused/unfocused web
 // password fields via jarvis.safety, blacks out those rectangles on the raw
-// RGBA pixel buffer in Rust, and only then encodes the masked frame to PNG.
+// RGBA pixel buffer in Rust, and only then encodes the masked frame to PNG. In
+// Private mode everything outside the target's own windows is blacked out too.
+//
+// rgba must cover exactly the planned region. No capture path calls this yet:
+// the pinned Manvi broker returns frames already encoded, and computer.Sanitize
+// masks those.
 func MaskAndEncodePNG(
 	ctx context.Context,
 	width, height uint32,
@@ -48,6 +53,7 @@ func MaskAndEncodePNG(
 		Channels: 4,
 		Region:   planResp.Plan.Region,
 		Hide:     planResp.HideRects,
+		Keep:     planResp.Plan.Keep,
 		Pixels:   safety.ByteArray(rgba),
 	})
 	if err != nil {

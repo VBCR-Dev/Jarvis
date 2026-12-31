@@ -18,12 +18,14 @@ pub mod protocol;
 pub mod pypatterns;
 pub mod typing;
 
-/// Component namespace registered with `gusset::component_opcode`.
+/// Component namespace. Gusset has no namespace registry; Jarvis derives the
+/// opcode from this name on both sides of the boundary.
 pub const COMPONENT_NAMESPACE: &str = "jarvis.safety";
 
 /// Deterministic nonzero engine opcode derived from a component namespace.
 ///
-/// Uses 32-bit FNV-1a and maps `0` to `1`, matching `gusset::component_opcode`.
+/// Uses 32-bit FNV-1a and maps `0` to `1`. The Go side computes the
+/// same value in `safety.ComponentOpcode`.
 pub const fn component_opcode(namespace: &str) -> u32 {
     let bytes = namespace.as_bytes();
     let mut hash: u32 = 0x811c_9dc5;

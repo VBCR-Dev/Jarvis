@@ -130,3 +130,53 @@ func TestMaskAndEncodePNGBlacksOutPasswordManagersAndUnfocusedFields(t *testing.
 		t.Fatalf("redactWatched = %q, want %q", got, "token=[redacted]")
 	}
 }
+
+func TestMaskAndEncodePNGEncodesAFrameWithNothingToHide(t *testing.T) {
+	t.Cleanup(func() { _ = safety.Close() })
+
+	rgba := bytes.Repeat([]byte{10, 20, 30, 255}, 4)
+	raw, plan, err := MaskAndEncodePNG(context.Background(), 2, 2, rgba, safety.PrivacyPlanRequest{
+		Scope:                safety.CaptureScope{Mode: "full_screen"},
+		DisplayBounds:        [4]float64{0, 0, 2, 2},
+		HidePasswordManagers: true,
+	})
+	if err != nil {
+		t.Fatalf("MaskAndEncodePNG: %v", err)
+	}
+	if len(plan.HideRects) != 0 {
+		t.Fatalf("hide rects = %v, want none", plan.HideRects)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, g, b, _ := img.At(1, 1).RGBA(); r>>8 != 10 || g>>8 != 20 || b>>8 != 30 {
+		t.Fatalf("pixel = %d,%d,%d, want 10,20,30", r>>8, g>>8, b>>8)
+	}
+}
+
+func TestMaskAndEncodePNGPrivateModeHidesOtherWindows(t *testing.T) {
+	t.Cleanup(func() { _ = safety.Close() })
+
+	target := safety.TargetBinding{PID: 7, StartTime: 1}
+	const size = 20
+	rgba := bytes.Repeat([]byte{200, 200, 200, 255}, size*size)
+	raw, _, err := MaskAndEncodePNG(context.Background(), size, size, rgba, safety.PrivacyPlanRequest{
+		Scope:         safety.CaptureScope{Mode: "private", Binding: &target, Name: "bank"},
+		DisplayBounds: [4]float64{0, 0, size, size},
+		WindowsBefore: []safety.WindowInfo{{Owner: target, Rect: [4]float64{8, 8, 4, 4}, OnScreen: true, Opaque: true}},
+	})
+	if err != nil {
+		t.Fatalf("MaskAndEncodePNG: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _, _, _ := img.At(10, 10).RGBA(); r>>8 != 200 {
+		t.Fatalf("target window pixel = %d, want 200", r>>8)
+	}
+	if r, g, b, _ := img.At(2, 2).RGBA(); r|g|b != 0 {
+		t.Fatal("pixels outside the target's windows were encoded")
+	}
+}
