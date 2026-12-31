@@ -22,7 +22,8 @@ remain bound to their original binary hashes.
 | --- | --- | --- | --- |
 | macOS ARM64 | Local build and 40 native-workspace tests pass | Scoped ScreenCaptureKit/AX lookup and visual resolution with unapproved-click refusal verified; raw pixels stayed in memory | Retained readiness campaign: 20/20 per tenant; zero first-attempt successes; exact tested binary hashes in report |
 | Linux ARM64 X11 | ARM cross-check and real guest native/bank/verifier builds pass | Real AT-SPI observation, X11 capture and fenced XTest editable-field input in Ubuntu/Xfce | Retained campaign: 20/20 per tenant; one first-attempt success; denial/overlay/missing/duplicate cases each 2/2 expected safety behavior |
-| Windows ARM64 | Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Not executed | User explicitly deferred Windows qualification |
+| Linux Wayland | Workbench and bank UI build with `eframe`'s Wayland and X11 features | Not supported: the pinned Manvi broker is X11-only and refuses Wayland sessions with `unsupported_session` | Refused: `cmd/qualify` needs a broker that reports an available `xdg_portal_pipewire` backend, and the pinned one does not |
+| Windows ARM64 | Rust `cargo check` and Jarvis Go ARM64 cross-build pass | Not executed; the pinned broker captures with GDI `PrintWindow` and reports `not_tested` | User explicitly deferred Windows qualification |
 
 The macOS-hosted Rust check collected 15 core tests, one portable Linux-adapter test, three macOS adapter tests, and 21 broker/process tests (including one subprocess fixture). Linux-native tests are reported separately. A successful cross-check does not prove linking, desktop accessibility, capture, permissions, graphics, or native event delivery on the destination OS. Process supervision FFI lives in `Manvi/native/crates/manvi-desktop/src/platform/`; the broker module forbids unsafe Rust.
 
@@ -71,7 +72,7 @@ sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
   libegl1-mesa-dev
 ```
 
-These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, and `x11`) and cgo builds.
+These packages provide the C toolchain, `pkg-config`, OpenSSL headers, and native X11, Wayland, XKB, and EGL development libraries required by `desktop/Cargo.toml` (`eframe` with `accesskit`, `glow`, `wayland`, and `x11`) and cgo builds.
 
 ## Reproducible Linux ARM64 lab on Apple Silicon
 
@@ -111,6 +112,13 @@ The provisioned local guest is UUID `41990217-EBE5-483F-9821-056DF0FD571A`, in t
 ## Windows ARM64 execution, deferred
 
 The user will run Windows qualification later. No Windows media was acquired and no license terms were accepted. Use the user's licensed ARM64 Windows installation, an interactive standard-user desktop, the built asInvoker/PerMonitorV2 native broker and software-compatible egui rendering. Build on Windows ARM64 with its supported Rust MSVC toolchain and Go, then use the same `cmd/dev` and `cmd/qualify` commands. VM graphics, UI Automation, HWND capture, foreground admission, UIPI and mixed-DPI behavior remain execution gates.
+
+## Wayland and WGC brokers
+
+Wayland portal/PipeWire capture and Windows Graphics Capture (WGC/D3D11) are broker features. The Manvi revision pinned in `upstream.lock.json` has neither: its Linux adapter is X11 and AT-SPI only, and its Windows adapter uses `PrintWindow`. Jarvis only recognizes the names those backends would report:
+
+- `doctor` words its screen-capture check for `xdg_portal_pipewire` or `wgc_d3d11` when the broker probe names that backend. With the pinned broker a Wayland session reports capture unavailable, so doctor is not ready.
+- `cmd/qualify` accepts `XDG_SESSION_TYPE=wayland` only when the probe reports `xdg_portal_pipewire` as `available`, and otherwise refuses before the first trial. The report's `backend` field is copied from the probe and left out when the broker names none.
 
 Cross-check commands from the Manvi native workspace:
 

@@ -58,6 +58,7 @@ type report struct {
 	Platform               string                   `json:"platform"`
 	Architecture           string                   `json:"architecture"`
 	DesktopSession         string                   `json:"desktop_session"`
+	Backend                string                   `json:"backend,omitempty"`
 	StartedAt              string                   `json:"started_at"`
 	Mode                   string                   `json:"mode"`
 	Scenario               string                   `json:"scenario"`
@@ -119,8 +120,8 @@ func run() (returnErr error) {
 	if err := refuseAgentEnvironment(os.Getenv); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" && os.Getenv("XDG_SESSION_TYPE") != "x11" {
-		return errors.New("qualification requires the logged-in X11 desktop session")
+	if err := validateLinuxSession(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE")); err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -161,7 +162,14 @@ func run() (returnErr error) {
 			return err
 		}
 	}
-	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
+	diag := a.Doctor(ctx)
+	if err := requireSessionBackend(runtime.GOOS, os.Getenv("XDG_SESSION_TYPE"), diag); err != nil {
+		return err
+	}
+	// Recorded from the broker, never inferred from the platform: a report must
+	// not name a backend that did not say it was there.
+	backend, _ := brokerCapture(diag)
+	r := report{SchemaVersion: 3, Platform: runtime.GOOS, Architecture: runtime.GOARCH, DesktopSession: os.Getenv("XDG_SESSION_TYPE"), Backend: backend, StartedAt: time.Now().UTC().Format(time.RFC3339), Mode: "fresh_process", Scenario: *scenario, RequestedPerTenant: *count, Tenants: tenantNames, Results: []result{}, Interactive: *interactive, Provenance: provenance}
 	if *pid != 0 {
 		r.Mode = "same_process"
 	}
@@ -534,6 +542,51 @@ func lowerBound(successes, total int) float64 {
 		}
 	}
 	return (lo + hi) / 2
+}
+
+// validateLinuxSession accepts logged-in X11 and Wayland desktop sessions on
+// Linux and refuses headless or unidentified session types. Wayland is only
+// provisionally accepted here: requireSessionBackend has the final say.
+func validateLinuxSession(goos, sessionType string) error {
+	if goos != "linux" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(sessionType)) {
+	case "x11", "wayland":
+		return nil
+	default:
+		return errors.New("qualification requires a logged-in X11 or Wayland desktop session")
+	}
+}
+
+// brokerCapture is the capture backend a native broker probe names, with its
+// state. Both are empty when the probe did not answer.
+func brokerCapture(diag app.Diagnostic) (backend, state string) {
+	var probe struct {
+		ScreenCapture struct {
+			Backend string `json:"backend"`
+			State   string `json:"state"`
+		} `json:"screen_capture"`
+	}
+	if len(diag.Broker) == 0 || json.Unmarshal(diag.Broker, &probe) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(probe.ScreenCapture.Backend), strings.ToLower(strings.TrimSpace(probe.ScreenCapture.State))
+}
+
+// requireSessionBackend refuses a Wayland campaign unless the broker itself
+// reports an available portal/PipeWire backend. The session type alone proves
+// nothing: the pinned Manvi broker is X11-only and refuses Wayland sessions, so
+// this check, not XDG_SESSION_TYPE, decides whether Wayland can be qualified.
+func requireSessionBackend(goos, sessionType string, diag app.Diagnostic) error {
+	if goos != "linux" || !strings.EqualFold(strings.TrimSpace(sessionType), "wayland") {
+		return nil
+	}
+	backend, state := brokerCapture(diag)
+	if backend != "xdg_portal_pipewire" || state != "available" {
+		return fmt.Errorf("qualification on Wayland requires a native broker with an available xdg_portal_pipewire backend; this broker reports backend=%q state=%q (use a logged-in X11 session)", backend, state)
+	}
+	return nil
 }
 
 // refuseAgentEnvironment keeps qualification out of an agent's hands. Every run
