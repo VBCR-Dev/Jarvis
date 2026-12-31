@@ -125,13 +125,19 @@ func run() (returnErr error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if *scenario == "visual-click" {
+		if err := requireCapturedAnchor(*root); err != nil {
+			return err
+		}
+	}
 	var human *terminalApprover
+	useBridge := false
 	if *interactive && *scenario != "denial" {
 		human, err = newTerminalApprover(ctx, os.Stdin, os.Stderr)
 		if err != nil {
 			return err
 		}
-		if err = human.confirmBridgeEnable(ctx); err != nil {
+		if useBridge, err = human.chooseBridge(ctx); err != nil {
 			return err
 		}
 	}
@@ -145,7 +151,7 @@ func run() (returnErr error) {
 	}
 	defer a.Close()
 	var bridge *qualifybridge.Server
-	if human != nil {
+	if useBridge {
 		bridge, err = qualifybridge.New(a, qualifybridge.Options{})
 		if err != nil {
 			return err
@@ -155,7 +161,7 @@ func run() (returnErr error) {
 			defer cancelClose()
 			_ = bridge.Close(closeCtx)
 		}()
-		fmt.Fprintf(os.Stderr, "Qualification workbench bridge listening on %s\nOne-time campaign token: %s\nOpen %s/#token=%s in your local browser to inspect masked observations, visual click targets, and takeover controls.\n", bridge.URL(), bridge.Token(), bridge.URL(), bridge.Token())
+		fmt.Fprintf(os.Stderr, "Qualification workbench bridge listening on %s\nCampaign token (valid until this campaign ends): %s\nOpen %s/#token=%s in your local browser to inspect masked observations, visual click targets, and takeover controls.\n", bridge.URL(), bridge.Token(), bridge.URL(), bridge.Token())
 	}
 	for _, tenant := range tenantNames {
 		if err = a.RequireDesktopProfile(tenant); err != nil {
@@ -542,6 +548,32 @@ func lowerBound(successes, total int) float64 {
 		}
 	}
 	return (lo + hi) / 2
+}
+
+// placeholderAnchorSHA256 is the generated gradient examples/visual-click.json
+// ships so that the capability compiles. It is not a picture of any control.
+const placeholderAnchorSHA256 = "d27e3bbb6b3fbecc39c6e47883e7c4a467c76532c2e90e96c87d20bfee379510"
+
+// requireCapturedAnchor refuses a visual-click campaign that could never match:
+// anchors are compared pixel for pixel, so each host has to capture its own.
+func requireCapturedAnchor(root string) error {
+	path := filepath.Join(root, "examples", "visual-click.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read visual-click capability: %w", err)
+	}
+	program, err := workflow.Compile(raw)
+	if err != nil {
+		return fmt.Errorf("compile visual-click capability: %w", err)
+	}
+	for name, target := range program.Capability().Targets {
+		for _, rung := range target.Ladder() {
+			if rung.Visual != nil && rung.Visual.SHA256 == placeholderAnchorSHA256 {
+				return fmt.Errorf("target %q in %s still has the placeholder anchor, which matches nothing; capture Confirm creation on this host with the workbench anchor tool and put it there first", name, path)
+			}
+		}
+	}
+	return nil
 }
 
 // validateLinuxSession accepts logged-in X11 and Wayland desktop sessions on

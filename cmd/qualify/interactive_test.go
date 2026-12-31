@@ -501,3 +501,61 @@ func TestSessionExpiredBridgeTakeoverMultiWordHumanActHandbackAndApproval(t *tes
 		t.Fatalf("events mismatch:\ngot:  %v\nwant: %v", host.events, wantEvents)
 	}
 }
+
+func TestChooseBridgeStartsItOnlyOnEnable(t *testing.T) {
+	for _, tc := range []struct {
+		typed  []string
+		bridge bool
+		err    error
+	}{
+		{typed: []string{"enable"}, bridge: true},
+		{typed: []string{"yes", "", " Terminal "}},
+		{typed: []string{"cancel"}, err: context.Canceled},
+		{typed: []string{"yes"}, err: io.EOF},
+	} {
+		lines := make(chan inputLine, len(tc.typed))
+		for _, text := range tc.typed {
+			lines <- inputLine{text: text}
+		}
+		close(lines)
+		human := &terminalApprover{lines: lines, output: io.Discard}
+		bridge, err := human.chooseBridge(t.Context())
+		if bridge != tc.bridge || !errors.Is(err, tc.err) {
+			t.Errorf("%q: chooseBridge = %v, %v; want %v, %v", tc.typed, bridge, err, tc.bridge, tc.err)
+		}
+	}
+}
+
+func TestVisualClickCampaignRefusesThePlaceholderAnchor(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "examples", "visual-click.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := requireCapturedAnchor(filepath.Join("..", "..")); err == nil || !strings.Contains(err.Error(), "placeholder anchor") {
+		t.Fatalf("checked-in capability: err = %v, want a placeholder refusal", err)
+	}
+
+	var capability workflow.Capability
+	if err := json.Unmarshal(source, &capability); err != nil {
+		t.Fatal(err)
+	}
+	visual := capability.Targets["confirm"].Strategies[0].Visual
+	visual.PNGBase64, visual.SHA256 = testAnchorPNG(t)
+	if visual.SHA256 == placeholderAnchorSHA256 {
+		t.Fatal("the test anchor is the placeholder")
+	}
+	raw, err := json.Marshal(capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "examples"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "examples", "visual-click.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireCapturedAnchor(root); err != nil {
+		t.Fatalf("captured anchor was refused: %v", err)
+	}
+}

@@ -185,6 +185,11 @@ func runServe(ctx context.Context, rawOpts any, _ []string, stdin io.Reader, std
 	}
 	defer a.Close()
 	if opts.qualifyBridge {
+		// The bridge prints its bearer token. A pipe or a file on stderr is
+		// somebody's log, so the token goes to a terminal or nowhere.
+		if f, ok := stderr.(*os.File); !ok || !isTerminal(f) {
+			return errors.New("--qualify-bridge prints its bearer token to stderr and requires stderr to be a terminal")
+		}
 		_, stopBridge, err := startQualifyBridge(a, stderr, qualifybridge.Options{})
 		if err != nil {
 			return err

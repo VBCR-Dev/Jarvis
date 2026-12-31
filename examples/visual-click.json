@@ -3,7 +3,7 @@
   "id":"bank.visual-click",
   "revision":"1",
   "application":"jarvis-bank",
-  "description":"Create a simulated subaccount using a visual-anchor click on the reviewed confirmation control after explicit human approval.",
+  "description":"Create a simulated subaccount using a visual-anchor click on the reviewed confirmation control after explicit human approval. The checked-in anchor is a placeholder: replace it with one captured on the target host.",
   "parameters":[{"name":"member_id","type":"string","sensitive":true},{"name":"subaccount_name","type":"string","sensitive":true}],
   "targets":{
     "member":{"strategies":[{"role":"text_field","name":"Member ID"}],"rationale":"Member identifier field on the lookup form","stability":"semantic"},

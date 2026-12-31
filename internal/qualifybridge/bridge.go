@@ -12,7 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,7 +159,7 @@ func (s *Server) Addr() string { return s.listener.Addr().String() }
 // URL returns the base loopback HTTP URL (without token).
 func (s *Server) URL() string { return "http://" + s.Addr() }
 
-// Token returns the single-use per-campaign random bearer token.
+// Token returns the random bearer token. It is valid until Close.
 func (s *Server) Token() string { return s.token }
 
 // Events returns a channel signaled whenever an operator submits a control.
@@ -192,7 +192,28 @@ func (s *Server) Close(ctx context.Context) error {
 	if s == nil || s.httpSrv == nil {
 		return nil
 	}
-	return s.httpSrv.Shutdown(ctx)
+	if err := s.httpSrv.Shutdown(ctx); err != nil {
+		// A request that outlives ctx must not keep the endpoint open.
+		return errors.Join(err, s.httpSrv.Close())
+	}
+	return nil
+}
+
+// decide sends one approve or deny and records it under s.mu, so TrialDecisions
+// cannot return between the two and miss a decision the run already acted on.
+func (s *Server) decide(runID string, send func() error, record func(*trialDecision)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := send(); err != nil {
+		return err
+	}
+	d := s.decisions[runID]
+	if d == nil {
+		d = &trialDecision{}
+		s.decisions[runID] = d
+	}
+	record(d)
+	return nil
 }
 
 func (s *Server) signalEvent() {
@@ -354,6 +375,8 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	_, _ = io.WriteString(w, workbenchBridgeHTML)
 }
 
@@ -473,6 +496,17 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Every control names the run and epoch it was decided on. A request that
+	// left them out would act on whatever is current when it arrives.
+	if req.RunID == "" || req.Epoch != view.State.Epoch {
+		writeJSONError(w, http.StatusConflict, "control must name the current run_id and epoch")
+		return
+	}
+	if req.ObservationID != "" && (view.Observation == nil || req.ObservationID != view.Observation.ID) {
+		writeJSONError(w, http.StatusConflict, "stale observation")
+		return
+	}
+
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -497,18 +531,17 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			ActionID:      prompt.Form.ActionID,
 			ObservationID: prompt.Form.ObservationID,
 		}
-		if err := s.host.Control(ctx, runID, ctrl); err != nil {
+		// Recorded together with the control: the run can finish before Control
+		// returns, and the waiter reads the grants once it sees that.
+		err = s.decide(runID, func() error { return s.host.Control(ctx, runID, ctrl) }, func(d *trialDecision) {
+			if !slices.Contains(d.granted, prompt.Form.ActionID) {
+				d.granted = append(d.granted, prompt.Form.ActionID)
+			}
+		})
+		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
 		}
-		s.mu.Lock()
-		d := s.decisions[runID]
-		if d == nil {
-			d = &trialDecision{}
-			s.decisions[runID] = d
-		}
-		d.granted = append(d.granted, prompt.Form.ActionID)
-		s.mu.Unlock()
 		s.signalEvent()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": "approve", "action_id": prompt.Form.ActionID})
 
@@ -517,36 +550,21 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "run is not awaiting approval")
 			return
 		}
-		if req.Epoch != 0 && req.Epoch != view.State.Epoch {
-			writeJSONError(w, http.StatusConflict, "stale epoch")
-			return
-		}
 		ctrl := computer.Control{
 			Kind:          "deny",
 			Epoch:         view.State.Epoch,
 			ActionID:      view.PendingActionID,
 			ObservationID: view.State.Observation.ID,
 		}
-		if err := s.host.Control(ctx, runID, ctrl); err != nil {
+		err = s.decide(runID, func() error { return s.host.Control(ctx, runID, ctrl) }, func(d *trialDecision) { d.denied = true })
+		if err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
 		}
-		s.mu.Lock()
-		d := s.decisions[runID]
-		if d == nil {
-			d = &trialDecision{}
-			s.decisions[runID] = d
-		}
-		d.denied = true
-		s.mu.Unlock()
 		s.signalEvent()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": "deny"})
 
 	case "cancel":
-		if req.Epoch != 0 && req.Epoch != view.State.Epoch {
-			writeJSONError(w, http.StatusConflict, "stale epoch")
-			return
-		}
 		if err := s.host.Control(ctx, runID, computer.Control{Kind: "cancel", Epoch: view.State.Epoch}); err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -555,10 +573,6 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": "cancel"})
 
 	case "takeover":
-		if req.Epoch != 0 && req.Epoch != view.State.Epoch {
-			writeJSONError(w, http.StatusConflict, "stale epoch")
-			return
-		}
 		if err := s.host.Takeover(ctx, runID); err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -567,10 +581,6 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": "takeover"})
 
 	case "handback":
-		if req.Epoch != 0 && req.Epoch != view.State.Epoch {
-			writeJSONError(w, http.StatusConflict, "stale epoch")
-			return
-		}
 		if err := s.host.Handback(ctx, runID); err != nil {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -581,10 +591,6 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	case "human_act":
 		if view.State.Phase != workflow.Paused {
 			writeJSONError(w, http.StatusConflict, "human_act requires a paused run")
-			return
-		}
-		if req.Epoch != 0 && req.Epoch != view.State.Epoch {
-			writeJSONError(w, http.StatusConflict, "stale epoch")
 			return
 		}
 		spec := strings.TrimSpace(req.Spec)
@@ -608,6 +614,12 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// quoteSpec double-quotes s for an act spec. strconv.Quote is wrong here: the
+// spec parser drops the backslash of every escape, so "\n" would arrive as "n".
+func quoteSpec(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
 func buildSpecFromTarget(obs *computer.Observation, targetID, actionKind, text string) (string, error) {
 	if obs == nil {
 		return "", errors.New("current observation is unavailable")
@@ -627,7 +639,18 @@ func buildSpecFromTarget(obs *computer.Observation, targetID, actionKind, text s
 	if found == nil {
 		return "", fmt.Errorf("no enabled control with target_id %q", targetID)
 	}
-	quotedName := strconv.Quote(found.Name)
+	// ActHuman resolves a control by name and takes the first match, so a name
+	// two enabled controls share could act on the one the operator did not pick.
+	named := 0
+	for i := range obs.Nodes {
+		if obs.Nodes[i].Name == found.Name && obs.Nodes[i].Enabled {
+			named++
+		}
+	}
+	if named != 1 {
+		return "", fmt.Errorf("%d enabled controls are named %q; act on the native window instead", named, found.Name)
+	}
+	quotedName := quoteSpec(found.Name)
 	switch actionKind {
 	case "press", "click":
 		return actionKind + " " + quotedName, nil
@@ -635,7 +658,7 @@ func buildSpecFromTarget(obs *computer.Observation, targetID, actionKind, text s
 		if strings.TrimSpace(text) == "" {
 			return "", errors.New("set_value/type_text requires non-empty text")
 		}
-		return actionKind + " " + quotedName + " " + strconv.Quote(text), nil
+		return actionKind + " " + quotedName + " " + quoteSpec(text), nil
 	default:
 		return "", fmt.Errorf("unsupported action_kind %q", actionKind)
 	}
@@ -696,14 +719,14 @@ const workbenchBridgeHTML = `<!doctype html>
 <header>
   <h1>Jarvis Qualification Operator Bridge <span id="phase-badge" class="badge">disconnected</span></h1>
   <div class="token-bar">
-    <input id="token-input" type="password" placeholder="One-time session token" size="32">
+    <input id="token-input" type="password" placeholder="Session token" size="32">
     <button class="primary" onclick="connect()">Connect</button>
   </div>
 </header>
 <main>
   <section class="card">
     <h2>Masked Observation &amp; Visual Target</h2>
-    <div id="stage" class="stage"><span style="color:#94a3b8">Connect with the one-time token printed by cmd/qualify.</span></div>
+    <div id="stage" class="stage"><span style="color:#94a3b8">Connect with the session token printed when the bridge started.</span></div>
     <div id="approval-panel" style="display:none;margin-top:12px;">
       <h2>Approval Checkpoint</h2>
       <div id="visual-meta" class="meta"></div>
@@ -888,6 +911,7 @@ async function submitApproval() {
 async function sendControl(payload) {
   if (!lastSession) return;
   const body = Object.assign({ run_id: lastSession.run_id, epoch: lastSession.epoch }, payload);
+  if (body.target_id && lastSession.observation) body.observation_id = lastSession.observation.observation_id;
   const res = await fetch("/api/control", {
     method: "POST",
     headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },

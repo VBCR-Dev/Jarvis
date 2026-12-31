@@ -311,3 +311,104 @@ func TestBridgeLoopbackAuthMaskingAndVisualApproval(t *testing.T) {
 		t.Fatalf("expected 403 for agent-operated run, got %d", resp4.StatusCode)
 	}
 }
+
+func postControl(t *testing.T, srv *Server, req ControlRequest) int {
+	t.Helper()
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, srv.URL()+"/api/control", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+srv.Token())
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func pausedView() app.RunView {
+	return app.RunView{
+		RunID: "run-1",
+		State: workflow.State{RunID: "run-1", SessionID: "s", Epoch: 3, Phase: workflow.Paused},
+		Observation: &computer.Observation{
+			ID: "obs-1", Epoch: 3, Complete: true,
+			Nodes: []computer.Node{
+				{ID: "a", Role: "button", Name: "Confirm", Enabled: true},
+				{ID: "b", Role: "button", Name: "Confirm", Enabled: true},
+				{ID: "c", Role: "text_field", Name: `Note "x"`, Enabled: true, Editable: true},
+			},
+		},
+	}
+}
+
+func newTestBridge(t *testing.T, host Host, runID string) *Server {
+	t.Helper()
+	srv, err := New(host, Options{RunID: runID, Getenv: func(string) string { return "" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close(context.Background()) })
+	return srv
+}
+
+func TestControlsMustNameTheCurrentRunEpochAndObservation(t *testing.T) {
+	host := &fakeBridgeHost{view: pausedView()}
+	srv := newTestBridge(t, host, "")
+	for name, req := range map[string]ControlRequest{
+		"no epoch":          {Kind: "takeover", RunID: "run-1"},
+		"no run":            {Kind: "cancel", Epoch: 3},
+		"old epoch":         {Kind: "handback", RunID: "run-1", Epoch: 2},
+		"stale observation": {Kind: "human_act", RunID: "run-1", Epoch: 3, ObservationID: "obs-0", TargetID: "c", ActionKind: "set_value", Text: "x"},
+	} {
+		if status := postControl(t, srv, req); status != http.StatusConflict {
+			t.Errorf("%s: status %d, want 409", name, status)
+		}
+	}
+	if host.takeovers+host.handbacks+len(host.controls)+len(host.acts) != 0 {
+		t.Fatalf("a refused control reached the host: %+v", host)
+	}
+}
+
+func TestHumanActRefusesASharedNameAndKeepsTextExact(t *testing.T) {
+	host := &fakeBridgeHost{view: pausedView()}
+	srv := newTestBridge(t, host, "run-1")
+	// ActHuman resolves by name, so picking "b" would press "a".
+	if status := postControl(t, srv, ControlRequest{Kind: "human_act", RunID: "run-1", Epoch: 3, TargetID: "b", ActionKind: "press"}); status != http.StatusBadRequest {
+		t.Fatalf("ambiguous control: status %d, want 400", status)
+	}
+	text := "a\\b \"c\"\nd\u00a0é"
+	if status := postControl(t, srv, ControlRequest{Kind: "human_act", RunID: "run-1", Epoch: 3, ObservationID: "obs-1", TargetID: "c", ActionKind: "set_value", Text: text}); status != http.StatusOK {
+		t.Fatalf("status %d, want 200", status)
+	}
+	want := `set_value "Note \"x\"" "a\\b \"c\"` + "\nd\u00a0é" + `"`
+	if len(host.acts) != 1 || host.acts[0] != want {
+		t.Fatalf("acts = %q, want %q", host.acts, want)
+	}
+}
+
+func TestARepeatedApprovalIsRecordedOnce(t *testing.T) {
+	view, _ := visualClickView(t)
+	host := &fakeBridgeHost{view: view}
+	srv := newTestBridge(t, host, view.RunID)
+	policy := srv.privacyPolicy(view.Observation, ExpectedForm{})
+	masked := view
+	masked.Observation = sanitizeObservationForBridge(view.Observation, policy)
+	prompt, err := MakeApprovalPrompt(masked, view.RunID, ExpectedForm{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ControlRequest{Kind: "approve", RunID: view.RunID, Epoch: prompt.Form.Epoch, ActionID: prompt.Form.ActionID, ObservationID: prompt.Form.ObservationID, Digest: prompt.Digest}
+	for range 2 {
+		if status := postControl(t, srv, req); status != http.StatusOK {
+			t.Fatalf("status %d, want 200", status)
+		}
+	}
+	if granted, denied := srv.TrialDecisions(view.RunID); len(granted) != 1 || denied {
+		t.Fatalf("decisions = %v, %v; want one grant", granted, denied)
+	}
+}

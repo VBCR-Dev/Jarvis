@@ -75,31 +75,35 @@ func newTerminalApprover(ctx context.Context, input *os.File, output io.Writer) 
 	return &terminalApprover{lines, output}, nil
 }
 
-// confirmBridgeEnable requires explicit terminal confirmation before starting
-// the loopback workbench operator bridge.
-func (t *terminalApprover) confirmBridgeEnable(ctx context.Context) error {
-	if _, err := fmt.Fprint(t.output, "Enable local loopback (127.0.0.1) workbench session bridge for this campaign? Type 'enable' to continue or 'cancel' to abort.\n> "); err != nil {
-		return err
+// chooseBridge asks how this campaign's approvals are given: through the
+// loopback operator bridge, or by typing the bound command in this terminal.
+// The bridge starts only on an explicit "enable". Takeover needs the bridge; a
+// terminal campaign still cancels a run that pauses.
+func (t *terminalApprover) chooseBridge(ctx context.Context) (bool, error) {
+	if _, err := fmt.Fprint(t.output, "Type 'enable' to start the loopback (127.0.0.1) operator bridge for this campaign, 'terminal' to approve in this terminal instead, or 'cancel' to abort.\n> "); err != nil {
+		return false, err
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case line, ok := <-t.lines:
 			if !ok {
-				return io.EOF
+				return false, io.EOF
 			}
 			if line.err != nil {
-				return line.err
+				return false, line.err
 			}
 			switch strings.ToLower(strings.TrimSpace(line.text)) {
 			case "enable":
-				return nil
+				return true, nil
+			case "terminal":
+				return false, nil
 			case "cancel":
-				return context.Canceled
+				return false, context.Canceled
 			default:
-				if _, err := fmt.Fprintln(t.output, "Type 'enable' to start the local workbench bridge or 'cancel' to abort."); err != nil {
-					return err
+				if _, err := fmt.Fprintln(t.output, "Type 'enable', 'terminal' or 'cancel'."); err != nil {
+					return false, err
 				}
 			}
 		}
