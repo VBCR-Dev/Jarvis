@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -397,6 +398,9 @@ func privateLocations(productRoot string) []string {
 		filepath.Join(productRoot, ".devcouncil"),
 		filepath.Join(productRoot, "evidence", "private"),
 	}
+	if state, err := StateDir(); err == nil {
+		out = append(out, state) // the gateway's bearer token
+	}
 	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
 		for _, name := range defaultDeniedSandboxSegments {
 			out = append(out, filepath.Join(home, name))
@@ -410,7 +414,7 @@ func followed(path string) string {
 	path = filepath.Clean(path)
 	rest := ""
 	for dir := path; ; {
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
+		if real, err := realpath.Resolve(dir); err == nil {
 			return filepath.Join(real, rest)
 		}
 		parent := filepath.Dir(dir)
@@ -431,14 +435,22 @@ func pathWithin(path, dir string) bool {
 // reachesPrivateState reports a path that is, is inside, or holds private state. A
 // program told to read a folder reads what is under it, without naming it.
 func reachesPrivateState(path string, private []string) bool {
+	// Before anything opens it: opening a path on a share signs in to its server.
+	if onForeignShare(path, private) {
+		return true
+	}
 	path = followed(path)
 	if pathHitsDefaultDenied(path) {
 		return true
 	}
-	for _, place := range private {
-		if place = followed(place); pathWithin(path, place) || pathWithin(place, path) {
+	places := make([]string, len(private))
+	for i, place := range private {
+		if places[i] = followed(place); pathWithin(path, places[i]) || pathWithin(places[i], path) {
 			return true
 		}
+	}
+	if onForeignShare(path, places) {
+		return true
 	}
 	for _, name := range defaultDeniedSandboxSegments {
 		if _, err := os.Lstat(filepath.Join(path, name)); err == nil {
@@ -456,7 +468,7 @@ func (sp *ScriptPolicy) keepsOutOfPrivateState(productRoot string) error {
 	}
 	private := privateLocations(productRoot)
 	for _, root := range sp.AllowedRoots {
-		if reachesPrivateState(root, private) {
+		if slices.ContainsFunc(hostPaths(root, root), func(path string) bool { return reachesPrivateState(path, private) }) {
 			return fmt.Errorf("script_policy allowed_roots entry %q holds or reaches private state or credentials; name a folder without them", root)
 		}
 	}
@@ -472,13 +484,14 @@ func argumentPaths(arg string) []string {
 		out = append(out, value)
 	}
 	if strings.HasPrefix(arg, "-") {
-		if i := strings.IndexAny(arg, "./~"); i > 0 {
+		if i := strings.IndexAny(arg, "./~"); i > 0 && !restOfURL(arg[:i], arg[i:]) {
 			out = append(out, arg[i:])
 		}
 		if len(arg) > 2 {
 			out = append(out, arg[2:])
 		}
 	}
+	out = append(out, platformArgumentPaths(arg)...)
 	for _, path := range slices.Clone(out) {
 		if rest, ok := strings.CutPrefix(path, "@"); ok {
 			out = append(out, rest)
@@ -497,11 +510,10 @@ func refusePrivateArguments(dir string, args, private []string) error {
 			if path == "" || strings.ContainsRune(path, 0) {
 				continue
 			}
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(dir, path)
-			}
-			if reachesPrivateState(path, private) {
-				return errPrivateArgument
+			for _, path := range hostPaths(dir, path) {
+				if reachesPrivateState(path, private) {
+					return errPrivateArgument
+				}
 			}
 		}
 	}

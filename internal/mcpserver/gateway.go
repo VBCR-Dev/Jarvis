@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Jarvis/internal/app"
 )
 
 const (
@@ -214,47 +216,11 @@ func resolveTokenFile(explicit string, port int) (string, error) {
 	if explicit != "" {
 		return filepath.Clean(explicit), nil
 	}
-	dir, err := defaultStateDir()
+	dir, err := app.StateDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, fmt.Sprintf("mcp-%d.token", port)), nil
-}
-
-func defaultStateDir() (string, error) {
-	if env := strings.TrimSpace(os.Getenv("JARVIS_STATE_DIR")); env != "" {
-		if !filepath.IsAbs(env) {
-			return "", fmt.Errorf("JARVIS_STATE_DIR must be an absolute path, got %q", env)
-		}
-		return filepath.Clean(env), nil
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(home, "Library", "Application Support", "Jarvis"), nil
-	case "windows":
-		base := os.Getenv("LOCALAPPDATA")
-		if base == "" {
-			var err error
-			base, err = os.UserConfigDir()
-			if err != nil {
-				return "", err
-			}
-		}
-		return filepath.Join(base, "Jarvis"), nil
-	default:
-		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-			return filepath.Join(filepath.Clean(xdg), "jarvis"), nil
-		}
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(home, ".local", "state", "jarvis"), nil
-	}
 }
 
 // writeTokenFile installs the token with mode 0600 whatever the directory's own

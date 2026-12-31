@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
@@ -353,11 +354,11 @@ func (a *App) admitRunDecision(op string, params json.RawMessage) *serve.Error {
 // .local, which holds sensitive inputs, provider-private discovery sessions
 // and promotion records.
 func (a *App) agentPath(path string) error {
-	root, err := filepath.EvalSymlinks(a.cfg.Root)
+	root, err := realpath.Resolve(a.cfg.Root)
 	if err != nil {
 		return fmt.Errorf("product root is not readable: %w", err)
 	}
-	target, err := filepath.EvalSymlinks(a.resolve(path))
+	target, err := realpath.Resolve(a.resolve(path))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return errors.New("path does not exist")

@@ -32,7 +32,7 @@ var scriptInjectionDenyRules = []scriptHardDenyRule{
 	{
 		rule:    "script.injection.destructive_rm",
 		reason:  "destructive recursive delete on root or home is denied",
-		pattern: regexp.MustCompile(`(?i)\brm\s+(-\S+\s+)*-\S*r\S*\s+(-\S+\s+)*["']?(/|~|\$HOME|\$\{HOME\})`),
+		pattern: regexp.MustCompile(`(?i)\brm\s+(-\S+\s+)*-\S*r\S*\s+(-\S+\s+)*["']?(/|\\|[a-z]:|~|\$HOME|\$\{HOME\})`),
 	},
 	{
 		rule:    "script.injection.privilege_escalation",

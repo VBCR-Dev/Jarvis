@@ -387,7 +387,7 @@ func pathHasTraversal(p string) bool {
 func pathHitsDefaultDenied(p string) bool {
 	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
 		for _, denied := range defaultDeniedSandboxSegments {
-			if strings.EqualFold(seg, denied) {
+			if strings.EqualFold(nativeSegment(seg), denied) {
 				return true
 			}
 		}

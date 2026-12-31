@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/filelock"
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -151,8 +152,8 @@ func refuseKeyInsideLocal(absKey, workspaceRoot string) error {
 	if isUnderLocal(absKey, absRoot) {
 		return errors.New("private signing keys must not be stored inside the workspace .local/ directory")
 	}
-	resolvedRoot, rootErr := filepath.EvalSymlinks(absRoot)
-	resolvedKey, keyErr := filepath.EvalSymlinks(absKey)
+	resolvedRoot, rootErr := realpath.Resolve(absRoot)
+	resolvedKey, keyErr := realpath.Resolve(absKey)
 	if rootErr == nil && keyErr == nil && isUnderLocal(resolvedKey, resolvedRoot) {
 		return errors.New("private signing keys must not be stored inside the workspace .local/ directory")
 	}

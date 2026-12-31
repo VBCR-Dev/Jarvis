@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/Jarvis/internal/realpath"
 )
 
 const maxHeldOutFileBytes = 8 << 20
@@ -89,7 +91,7 @@ func verifyArtifactConfinementAndDigests(artifactsRoot string, artifacts []Artif
 	if err != nil {
 		return fmt.Errorf("resolve artifacts root: %w", err)
 	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
+	realRoot, err := realpath.Resolve(absRoot)
 	if err != nil {
 		return fmt.Errorf("eval artifacts root symlinks: %w", err)
 	}
@@ -115,7 +117,7 @@ func verifyArtifactConfinementAndDigests(artifactsRoot string, artifacts []Artif
 		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("artifact %q path %q escapes artifacts root", art.ID, art.Path)
 		}
-		realArt, evalErr := filepath.EvalSymlinks(joined)
+		realArt, evalErr := realpath.Resolve(joined)
 		if evalErr != nil {
 			return fmt.Errorf("artifact %q eval symlinks: %w", art.ID, evalErr)
 		}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -110,6 +112,22 @@ func TestHostPlaneCommandsMeetJarvisDenyRules(t *testing.T) {
 	}
 }
 
+// linkFolder makes link lead to the folder target. On Windows it is a junction,
+// which needs no privilege, so any program can leave one behind.
+func linkFolder(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J: %v: %s", err, out)
+		}
+	} else if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(link); err != nil {
+		t.Fatalf("the link does not lead anywhere: %v", err)
+	}
+}
+
 // A program that reads a folder reads what is in it, so a folder that holds
 // private state is as private as the state.
 func TestHostStepsStayOutOfPrivateState(t *testing.T) {
@@ -120,9 +138,7 @@ func TestHostStepsStayOutOfPrivateState(t *testing.T) {
 		}
 	}
 	link := filepath.Join(work, "link")
-	if err := os.Symlink(filepath.Join(product, ".local"), link); err != nil {
-		t.Skip(err)
-	}
+	linkFolder(t, filepath.Join(product, ".local"), link)
 	for root, ok := range map[string]bool{
 		product: false, filepath.Dir(product): false, filepath.Join(product, "evidence"): false, link: false,
 		filepath.Join(product, "docs"): true, work: true,
