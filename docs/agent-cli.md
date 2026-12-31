@@ -133,6 +133,13 @@ one JSON object per line to stdin:
 
 The rules:
 
+- **The policy decides whether an agent may change anything.** An agent-operated
+  replay or discovery refuses a capability with a `change` step unless the
+  reviewed policy sets `unattended_change: true`. The shipped
+  `policies/jarvis-bank.json` sets it to `false`, so the
+  `create-subaccount` example above is refused at admission until a human
+  reviews and changes that policy. Read-only capabilities are unaffected, and so
+  is `jarvis drift`, which never acts.
 - **Strict decoding.** Unknown, duplicate and case-variant member names are
   refused. Lines are capped at 64 KiB.
 - **Exact match.** `approve` and `deny` must name the pending gate exactly.

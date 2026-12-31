@@ -95,7 +95,12 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 	if err := a.ctx.Err(); err != nil {
 		return out, err
 	}
-	p, binding, err := a.CompileForTenant(capabilityPath, tenant)
+	binding, err := a.profile(tenant)
+	if err != nil {
+		return out, err
+	}
+	// Drift never acts, so the unattended rule for change steps does not apply.
+	p, binding, err := a.compileForBinding(capabilityPath, binding, false)
 	if err != nil {
 		return out, err
 	}
