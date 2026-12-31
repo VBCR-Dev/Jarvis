@@ -846,6 +846,9 @@ func (e *cleanedError) Is(target error) bool { return errors.Is(e.err, target) }
 
 func finishDiscoveryView(view *RunView, failure error) {
 	view.Finished = true
+	if failure == nil && view.DoneProof != nil {
+		failure = view.DoneProof.err()
+	}
 	if failure != nil {
 		view.Error = failure.Error()
 		if view.State.Phase != workflow.Unknown && view.State.Phase != workflow.Cancelled {

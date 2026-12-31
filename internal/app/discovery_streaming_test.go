@@ -36,6 +36,7 @@ type fakeStreamingDesktop struct {
 	approveID     string
 	axCh          chan computer.Observation
 	onAct         func(a computer.Action)
+	readback      func(a computer.Action) *computer.ActionReadback
 	actErr        error
 	observeMillis uint64
 }
@@ -137,12 +138,16 @@ func (d *fakeStreamingDesktop) Act(_ context.Context, s computer.Session, a comp
 	if axCh != nil {
 		axCh <- obs
 	}
-	return computer.Receipt{
+	receipt := computer.Receipt{
 		ActionID:           a.ActionID,
 		Delivery:           "sent",
 		DispatchedAtMillis: uint64(time.Now().UnixMilli()),
 		Verified:           true,
-	}, nil
+	}
+	if d.readback != nil {
+		receipt.Readback = d.readback(a)
+	}
+	return receipt, nil
 }
 
 func (d *fakeStreamingDesktop) Approve(_ context.Context, _ computer.Session, a computer.Action) (string, error) {

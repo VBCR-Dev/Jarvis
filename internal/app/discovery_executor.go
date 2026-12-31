@@ -75,7 +75,9 @@ type discoveryExecutor struct {
 	published bool
 	planned   bool // a dry run has written its plan
 	overlays  int
+	first     *computer.Observation // the screen before anything was done
 	last      *computer.Observation
+	readbacks []ReadbackVerdict
 	shown     *computer.Observation // the latest capture given to the model
 	result    computer.RunResult
 	stopErr   error
@@ -171,9 +173,40 @@ func (x *discoveryExecutor) runApproved(ctx context.Context, program *workflow.P
 	defer x.mu.Unlock()
 	capability := program.Capability()
 	x.spend(len(capability.Steps))
-	_, err := x.runProgram(ctx, program, capability)
-	return x.result, err
+	o, err := x.runProgram(ctx, program, capability)
+	if err != nil {
+		return x.result, err
+	}
+	x.last = o
+	if err := x.checkReadbacks(capability.Steps, capability.Targets); err != nil {
+		return x.result, err
+	}
+	return x.result, x.proveDone(ctx, capability.Steps, capability.Targets)
 }
+
+// checkReadbacks journals what the broker read back after the latest program's
+// steps. The first step it does not confirm is the error.
+func (x *discoveryExecutor) checkReadbacks(steps []workflow.Step, targets map[string]workflow.Selector) error {
+	var failed error
+	for _, v := range evaluateReadbacks(x.session.RunID, steps, targets, x.inputs, x.params, x.privacy, x.result.Receipts) {
+		x.readbacks = append(x.readbacks, v)
+		reason := v.Status
+		if v.Reason != "" {
+			reason += ": " + v.Reason
+		}
+		if err := x.record(computer.Record{Kind: "readback", Stage: "discovery_readback", StepKind: v.ActionKind, ActionID: x.session.RunID + ":" + v.StepID, Actor: "coordinator", Epoch: x.session.Epoch, Reason: x.clean(reason)}); err != nil {
+			return err
+		}
+		if failed == nil && !v.Passed {
+			failed = &readbackError{verdict: v}
+		}
+	}
+	return failed
+}
+
+type readbackError struct{ verdict ReadbackVerdict }
+
+func (e *readbackError) Error() string { return e.verdict.StepID + ": " + e.verdict.Reason }
 
 // lastResult is the result of the latest program that ran.
 func (x *discoveryExecutor) lastResult() computer.RunResult {
@@ -255,6 +288,9 @@ func (x *discoveryExecutor) capture(ctx context.Context) (computer.Observation, 
 	clock.SetStageTimes(start, end, end, end, end, end, end, end)
 	timing := x.noteClock(clock.Build())
 	x.last = &o
+	if x.first == nil && x.actions == 0 {
+		x.first = &o
+	}
 	x.noteScreen(o)
 	x.entry.mu.Lock()
 	x.entry.view.Observation = &o
@@ -352,6 +388,9 @@ func (x *discoveryExecutor) plan(ctx context.Context, planned []discoveryStepArg
 		return toolError("%s", x.clean(err.Error()))
 	}
 	if compiled.ConcludeOnly {
+		if open, label := observationHasOpenMenu(x.last); open && (x.mode == "" || x.mode.AllowsInput()) {
+			return toolError("%s", x.clean(fmt.Sprintf("cannot conclude while the menu %q is open", label)))
+		}
 		x.spend(compiled.ActionCount)
 		x.steps = append(x.steps, compiled.Steps...)
 		x.committed++
@@ -382,6 +421,16 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 		return toolError("%s", err)
 	}
 	dispatchEnd := time.Now()
+	last := compiled.Steps[len(compiled.Steps)-1]
+	unconfirmed := x.checkReadbacks(compiled.Steps, compiled.Targets)
+	var readback *readbackError
+	if errors.As(unconfirmed, &readback) {
+		// The steps before it did what they should.
+		i := slices.IndexFunc(compiled.Steps, func(s workflow.Step) bool { return s.ID == readback.verdict.StepID })
+		compiled.Steps = compiled.Steps[:i]
+	} else if unconfirmed != nil {
+		return toolError("%s", x.clean(unconfirmed.Error()))
+	}
 	x.keep(compiled)
 	if x.axPushed {
 		waitCtx, stop := context.WithTimeout(ctx, discoverySettleWait)
@@ -401,11 +450,16 @@ func (x *discoveryExecutor) runCompiled(ctx context.Context, compiled compiledDi
 	}
 	x.last = o
 	x.noteScreen(*o)
-	if err := x.recordStep("action_timing", "desktop_step", compiled.Steps[len(compiled.Steps)-1], compiled, dispatchStart, dispatchEnd, ""); err != nil {
+	if err := x.recordStep("action_timing", "desktop_step", last, compiled, dispatchStart, dispatchEnd, ""); err != nil {
 		return toolError("%s", x.clean(err.Error()))
 	}
 	res := x.show(*o)
 	out := discoveryToolResult{Result: res}
+	if readback != nil {
+		out.IsError = true
+		out.appendText(x.clean("not confirmed, and not kept from this step on: " + readback.Error()))
+		return out
+	}
 	x.verifySteps(ctx, compiled, o, &out)
 	return out
 }
@@ -548,6 +602,9 @@ func (x *discoveryExecutor) publishCapability(ctx context.Context, args discover
 		x.planned = true
 		x.committed++
 		return discoveryToolResult{Result: tools.Result{Text: fmt.Sprintf(`{"mode":%q,"published":false,"plan":%q,"note":"no step was carried out; run the discovery live to publish"}`, x.mode, plannedCapabilityFile)}}
+	}
+	if err := x.proveDone(ctx, x.steps, x.targets); err != nil {
+		return toolError("%s", x.clean(err.Error()))
 	}
 	data, err := x.publish(ctx, capability, x.result)
 	if err != nil {

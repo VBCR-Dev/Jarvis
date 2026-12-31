@@ -89,8 +89,10 @@ func (x *discoveryExecutor) holdForMode(compiled compiledDiscoveryPlan) (discove
 
 // keep adds steps to what the discovery may publish or plan.
 func (x *discoveryExecutor) keep(compiled compiledDiscoveryPlan) {
-	for name, selector := range compiled.Targets {
-		x.targets[name] = selector
+	for _, step := range compiled.Steps {
+		if selector, ok := compiled.Targets[step.Target]; ok {
+			x.targets[step.Target] = selector
+		}
 	}
 	x.steps = append(x.steps, compiled.Steps...)
 }

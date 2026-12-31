@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +150,9 @@ func TestEveryDiscoveryPathIsRecordedAndVerified(t *testing.T) {
 			}
 			if bundle.PolicySHA256 != policySHA || bundle.CapabilitySHA256 != published.Digest() || !bundle.JournalComplete || len(bundle.Actions) == 0 || len(bundle.Observations) == 0 {
 				t.Fatalf("bundle = %+v", bundle)
+			}
+			if view.DoneProof == nil || !view.DoneProof.Passed || !slices.ContainsFunc(bundle.Artifacts, func(a evidence.Artifact) bool { return a.Path == doneProofFile }) {
+				t.Fatalf("the last screen was not checked: %+v", view.DoneProof)
 			}
 			var binding map[string]any
 			read("binding.json", &binding)
