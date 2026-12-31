@@ -101,7 +101,13 @@ func TestDiscoveryFramesAreDurableAndJournalFailureBlocksAdmission(t *testing.T)
 	if bundle.JournalComplete {
 		t.Fatal("failed/unpublished discovery run marked journal_complete=true")
 	}
-	if len(bundle.Observations) != 1 || len(bundle.Artifacts) != 2 {
+	// dc-evidence refuses a whole bundle over a null list, or over an observation
+	// that names no recorded action. A frame seen before the first action stays
+	// an artifact only.
+	if strings.Contains(string(raw), ": null") {
+		t.Fatalf("bundle has a null list:\n%s", raw)
+	}
+	if len(bundle.Observations) != 0 || len(bundle.Artifacts) != 2 {
 		t.Fatalf("unexpected discovery bundle observations/artifacts: obs=%d artifacts=%d", len(bundle.Observations), len(bundle.Artifacts))
 	}
 	for _, artifact := range bundle.Artifacts {

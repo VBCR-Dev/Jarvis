@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -113,6 +114,14 @@ func (r *Recorder) SetProgram(p *workflow.Program, writeCapability bool) error {
 		return writeAtomic(filepath.Join(r.dir, "capability.json"), p.Bytes())
 	}
 	return nil
+}
+
+// admission returns the identity evidence is bound to: the epoch the session was
+// admitted at, which stays the bundle's epoch however far the live one advances.
+func (r *Recorder) admission() (epoch uint64, capabilitySHA256 string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bundle.Epoch, r.bundle.CapabilitySHA256
 }
 func (r *Recorder) SetSession(s computer.Session) {
 	r.mu.Lock()
@@ -235,7 +244,7 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 		}
 		o := *stored.Observation
 		isRead := record.StepKind == "extract" || record.StepKind == "assert" || record.StepKind == "branch" || record.StepKind == "wait"
-		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || record.Stage == "discovery_capture" || isRead {
+		if record.Stage == "observe_after" || record.Stage == "human_after" || record.Stage == "outcome_reconciliation" || (record.Stage == "discovery_capture" && record.ActionID != "") || isRead {
 			r.sequence++
 			facts := factsFromObservation(o)
 			r.bundle.Observations = append(r.bundle.Observations, evidence.Observation{Sequence: r.sequence, RunID: r.bundle.RunID, SessionID: r.bundle.SessionID, Epoch: record.Epoch, AfterActionID: record.ActionID, Facts: facts, ArtifactIDs: []string{artifacts[0].ID, artifacts[1].ID}})
@@ -286,21 +295,24 @@ func factsFromObservation(o computer.Observation) map[string]json.RawMessage {
 	}
 	return facts
 }
+
+// finalizeBundleLocked projects the bundle without changing the recorder, so a
+// flush for verification can be followed by a later finish. slices.Clone keeps
+// empty lists as [], which the verifier requires; null is a protocol error.
 func (r *Recorder) finalizeBundleLocked(result computer.RunResult, interventions []computer.InterventionRequest) evidence.Bundle {
 	bundle := r.bundle
-	bundle.Degraded = append([]string(nil), r.bundle.Degraded...)
-	bundle.Actions = append([]evidence.Action(nil), r.bundle.Actions...)
-	bundle.Observations = append([]evidence.Observation(nil), r.bundle.Observations...)
-	bundle.Artifacts = append([]evidence.Artifact(nil), r.bundle.Artifacts...)
-	if r.bundle.EpochTransitions == nil {
+	bundle.Degraded = slices.Clone(r.bundle.Degraded)
+	bundle.Actions = slices.Clone(r.bundle.Actions)
+	bundle.Observations = slices.Clone(r.bundle.Observations)
+	bundle.Artifacts = slices.Clone(r.bundle.Artifacts)
+	bundle.EpochTransitions = slices.Clone(r.bundle.EpochTransitions)
+	if bundle.EpochTransitions == nil {
 		bundle.EpochTransitions = []evidence.EpochTransition{}
-	} else {
-		bundle.EpochTransitions = append([]evidence.EpochTransition(nil), r.bundle.EpochTransitions...)
 	}
-	bundle.Interventions = append([]evidence.Intervention(nil), r.bundle.Interventions...)
-	bundle.HumanActions = append([]evidence.HumanAction(nil), r.bundle.HumanActions...)
-	bundle.Recoveries = append([]evidence.RecoveryApplied(nil), r.bundle.Recoveries...)
-	bundle.LocatorHits = append([]evidence.LocatorHit(nil), r.bundle.LocatorHits...)
+	bundle.Interventions = slices.Clone(r.bundle.Interventions)
+	bundle.HumanActions = slices.Clone(r.bundle.HumanActions)
+	bundle.Recoveries = slices.Clone(r.bundle.Recoveries)
+	bundle.LocatorHits = slices.Clone(r.bundle.LocatorHits)
 
 	terminalOK := result.Error == "" && (result.State.Phase == workflow.Completed || result.State.Phase == workflow.Concluded)
 	bundle.JournalComplete = terminalOK

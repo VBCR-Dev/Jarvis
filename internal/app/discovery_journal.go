@@ -12,6 +12,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
+// defaultDiscoveryContract asks for a successful outcome by kind, not by name:
+// the model chooses the outcome's id when it publishes.
 func defaultDiscoveryContract() ([]byte, error) {
 	contract := evidence.Contract{
 		SchemaVersion: 1,
@@ -19,7 +21,7 @@ func defaultDiscoveryContract() ([]byte, error) {
 		Criteria: []evidence.Criterion{
 			{
 				ID:       "outcome-success",
-				Fact:     "outcome.id",
+				Fact:     "outcome.kind",
 				Required: true,
 				Predicate: evidence.Predicate{
 					Op:    "equals",
@@ -148,6 +150,7 @@ func verifyDiscoveryBundle(ctx context.Context, verifier string, recorder *Recor
 	if err := recorder.Flush(result, nil); err != nil {
 		return evidence.Report{}, evidence.Request{}, err
 	}
+	epoch, _ := recorder.admission()
 	expected := evidence.Request{
 		Binary:           verifier,
 		ContractPath:     filepath.Join(evidenceDir, "contract.json"),
@@ -157,7 +160,7 @@ func verifyDiscoveryBundle(ctx context.Context, verifier string, recorder *Recor
 		CapabilitySHA256: published.Digest(),
 		RunID:            session.RunID,
 		SessionID:        session.ID,
-		Epoch:            session.Epoch,
+		Epoch:            epoch,
 	}
 	report, verifyErr := evidence.Verify(ctx, expected)
 	if verifyErr == nil || report.SchemaVersion != 0 || report.Verdict != "" || report.RunID != "" || len(report.Issues) > 0 || len(report.Criteria) > 0 || report.OK {

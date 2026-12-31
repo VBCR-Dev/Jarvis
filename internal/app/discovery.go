@@ -244,9 +244,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 	defer ts.Close(&failure, nil)
 	client, s := ts.Client(), ts.Session()
 	recorder.SetSession(s)
+	_, capabilitySHA := recorder.admission()
 	e.mu.Lock()
 	e.session = s
-	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: recorder.bundle.CapabilitySHA256, RunID: s.RunID, SessionID: s.ID, Epoch: s.Epoch}
+	e.expected = evidence.Request{Binary: a.cfg.Verifier, ContractPath: filepath.Join(e.view.EvidenceDir, "contract.json"), BundlePath: filepath.Join(e.view.EvidenceDir, "bundle.json"), ArtifactsRoot: e.view.EvidenceDir, ContractSHA256: digest(contract), CapabilitySHA256: capabilitySHA, RunID: s.RunID, SessionID: s.ID, Epoch: s.Epoch}
 	e.mu.Unlock()
 	unattended := a.cfg.Operator == OperatorAgent
 	scrubber := credentials.NewScrubber()
@@ -308,7 +309,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest) {
 				e.mu.Lock()
 				e.view.Observation = &sanitized
 				e.mu.Unlock()
-				if err = record(computer.Record{Kind: "observation", Stage: "discovery_capture", Epoch: s.Epoch, Actor: "discovery", Observation: &sanitized}); err != nil {
+				if err = record(computer.Record{Kind: "observation", Stage: "discovery_capture", Epoch: s.Epoch, Actor: "discovery", ActionID: recorder.lastActionID(), Observation: &sanitized}); err != nil {
 					return computer.Observation{}, err
 				}
 				return sanitized, nil
