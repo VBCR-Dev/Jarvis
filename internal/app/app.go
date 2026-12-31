@@ -1905,7 +1905,8 @@ type Diagnostic struct {
 	Qualification           string                        `json:"qualification"`
 	// Gusset is the Go-Rust FFI runtime self-test status: "ok", "not_linked"
 	// (a cgo-off build), or the failure. Live policy decisions run in Go
-	// fnmatch; a not_linked runtime is a fact about the build, not a fault.
+	// fnmatch, but text input needs the engine: not_linked fails a Unix build,
+	// which can link it, and is only a warning on Windows, which cannot.
 	Gusset string            `json:"gusset"`
 	Ready  bool              `json:"ready"`
 	Checks []DiagnosticCheck `json:"checks"`

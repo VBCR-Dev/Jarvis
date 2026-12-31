@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -328,8 +329,8 @@ func runGeminiLiveQualification(ctx context.Context, host geminiHost, opts gemin
 
 	// Stage 0 — Doctor & budget preflight.
 	diag := host.Doctor(ctx)
-	if !diag.Ready {
-		return recordIncomplete("stage0_doctor", "", "", "doctor reported host not ready for native discovery")
+	if err := hostReady(diag); err != nil {
+		return recordIncomplete("stage0_doctor", "", "", "doctor reported host not ready for native discovery: "+err.Error())
 	}
 	if !diag.GeminiConfigured {
 		return recordIncomplete("stage0_doctor", "", "", "Gemini credential unavailable in launch environment")
@@ -574,8 +575,8 @@ func runGeminiAssistQualification(ctx context.Context, host geminiHost, opts gem
 
 	// Preflight: doctor and campaign budget soft cap.
 	diag := host.Doctor(ctx)
-	if !diag.Ready {
-		return recordIncomplete("assist_preflight", "", "", "doctor reported host not ready for assisted recovery")
+	if err := hostReady(diag); err != nil {
+		return recordIncomplete("assist_preflight", "", "", "doctor reported host not ready for assisted recovery: "+err.Error())
 	}
 	if !diag.GeminiConfigured {
 		return recordIncomplete("assist_preflight", "", "", "Gemini credential unavailable in launch environment")
@@ -1155,4 +1156,28 @@ func sha256File(path string) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// hostReady names the core checks that keep a campaign from starting. A Unix
+// `go run ./cmd/qualify` does not link the FFI runtime; only text a person types
+// needs it, and these scenarios type none, so that alone does not refuse one.
+func hostReady(diag app.Diagnostic) error {
+	if diag.Ready {
+		return nil
+	}
+	failed, unlinked := []string{}, false
+	for _, check := range diag.Checks {
+		if check.Scope != app.DiagnosticScopeCore || check.Status != app.DiagnosticStatusFail {
+			continue
+		}
+		if check.ID == "gusset" && diag.Gusset == "not_linked" {
+			unlinked = true
+			continue
+		}
+		failed = append(failed, check.Label+": "+check.Detail)
+	}
+	if len(failed) == 0 && unlinked {
+		return nil
+	}
+	return errors.New(cmp.Or(strings.Join(failed, "; "), "no check says why"))
 }

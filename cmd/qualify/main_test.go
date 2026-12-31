@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -432,5 +433,24 @@ func TestTrialRungsAndRecoveriesReachTheCatalog(t *testing.T) {
 	}
 	if stability.MeanRungIndex != 0.5 || stability.RecoveriesPerRun != 0.5 {
 		t.Fatalf("unexpected stability: %+v", stability)
+	}
+}
+
+func TestOnlyAnUnlinkedEngineDoesNotStopACampaign(t *testing.T) {
+	check := func(id, status string) app.DiagnosticCheck {
+		return app.DiagnosticCheck{ID: id, Label: id, Scope: app.DiagnosticScopeCore, Status: status}
+	}
+	unlinked := app.Diagnostic{Gusset: "not_linked", Checks: []app.DiagnosticCheck{check("gusset", app.DiagnosticStatusFail), check("binaries", app.DiagnosticStatusPass)}}
+	if err := hostReady(unlinked); err != nil {
+		t.Fatal(err)
+	}
+	broken := unlinked
+	broken.Checks = append([]app.DiagnosticCheck{check("broker_probe", app.DiagnosticStatusFail)}, broken.Checks...)
+	if err := hostReady(broken); err == nil || !strings.Contains(err.Error(), "broker_probe") {
+		t.Fatalf("a failed broker probe passed: %v", err)
+	}
+	faulty := app.Diagnostic{Gusset: "failed: panic", Checks: []app.DiagnosticCheck{check("gusset", app.DiagnosticStatusFail)}}
+	if hostReady(faulty) == nil || hostReady(app.Diagnostic{}) == nil {
+		t.Fatal("a failed self-test, or a report without checks, passed")
 	}
 }

@@ -253,7 +253,7 @@ func TestAssistOptionsReplaceTheWholeDecider(t *testing.T) {
 
 func TestDoctorReportsEachProfileProvider(t *testing.T) {
 	base := Diagnostic{
-		Platform: "linux", Architecture: "amd64", Gusset: "not_linked",
+		Platform: "linux", Architecture: "amd64", Gusset: "ok",
 		Binaries: map[string]bool{"broker": true, "bank": true, "verifier": true},
 		Broker:   json.RawMessage(`{"protocol_version":1,"platform":"linux","session":"x11","accessibility":{"backend":"atspi","state":"enabled"},"screen_capture":{"backend":"x11_get_image","state":"available"}}`),
 	}

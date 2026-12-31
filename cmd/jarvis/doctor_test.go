@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
+	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 )
 
 func writeExecutableStub(t *testing.T, path, content string) {
@@ -86,7 +87,28 @@ printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_versio
 	originalArgs := os.Args
 	t.Cleanup(func() { os.Args = originalArgs })
 
-	// 1. Without --require-gemini, missing Gemini credential still exits 0 when core checks pass.
+	// A Unix build that does not link the engine (CGO_ENABLED=0) is not ready,
+	// and that is then the only core check that fails.
+	unlinked := gussetcheck.Matcher() == nil && (runtime.GOOS == "linux" || runtime.GOOS == "darwin")
+	readyReport := func(raw []byte, err error) doctorReport {
+		t.Helper()
+		var report doctorReport
+		if jsonErr := json.Unmarshal(raw, &report); jsonErr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", jsonErr, raw)
+		}
+		var exitErr *exitError
+		if unlinked != (errors.As(err, &exitErr) && exitErr.code == exitFailed) || (!unlinked && err != nil) || report.Ready == unlinked {
+			t.Fatalf("unlinked=%v: err=%v ready=%v checks=%+v", unlinked, err, report.Ready, report.Checks)
+		}
+		for _, check := range report.Checks {
+			if check.Scope == app.DiagnosticScopeCore && check.Status == app.DiagnosticStatusFail && check.ID != "gusset" {
+				t.Fatalf("unexpected core failure: %+v", check)
+			}
+		}
+		return report
+	}
+
+	// 1. Without --require-gemini, a missing Gemini credential fails nothing.
 	os.Args = []string{
 		"jarvis", "doctor",
 		"--root", dir,
@@ -95,15 +117,9 @@ printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_versio
 		"--verifier", verifierPath,
 	}
 	raw, err := captureStdout(t, run)
-	if err != nil {
-		t.Fatalf("expected doctor to succeed without --require-gemini, got err=%v out=%s", err, string(raw))
-	}
-	var report doctorReport
-	if err := json.Unmarshal(raw, &report); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, string(raw))
-	}
-	if !report.Ready || report.GeminiConfigured {
-		t.Fatalf("unexpected report: ready=%v gemini=%v checks=%+v", report.Ready, report.GeminiConfigured, report.Checks)
+	report := readyReport(raw, err)
+	if report.GeminiConfigured {
+		t.Fatalf("expected gemini_configured=false, checks=%+v", report.Checks)
 	}
 
 	// 2. With --require-gemini and no GEMINI_API_KEY, doctor writes JSON and exits 1.
@@ -128,18 +144,11 @@ printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_versio
 		t.Fatalf("expected gemini_configured=false, got true")
 	}
 
-	// 3. With --require-gemini and GEMINI_API_KEY set, doctor exits 0.
+	// 3. With --require-gemini and GEMINI_API_KEY set, that gate passes.
 	t.Setenv("GEMINI_API_KEY", "test-gemini-key-1234567890")
 	raw, err = captureStdout(t, run)
-	if err != nil {
-		t.Fatalf("expected doctor --require-gemini to pass with GEMINI_API_KEY, got err=%v out=%s", err, string(raw))
-	}
-	var configuredReport doctorReport
-	if err := json.Unmarshal(raw, &configuredReport); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, string(raw))
-	}
-	if !configuredReport.Ready || !configuredReport.GeminiConfigured {
-		t.Fatalf("unexpected configured report: ready=%v gemini=%v", configuredReport.Ready, configuredReport.GeminiConfigured)
+	if configured := readyReport(raw, err); !configured.GeminiConfigured {
+		t.Fatal("expected gemini_configured=true with GEMINI_API_KEY set")
 	}
 }
 

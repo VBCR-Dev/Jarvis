@@ -6211,6 +6211,11 @@ fn doctor_checklist_ui(ui: &mut egui::Ui, payload: Option<&Payload<DoctorReport>
                     BadgeTone::Ready,
                     "Go-Rust FFI runtime (gusset) passed self-test.".into(),
                 ),
+                "not_linked" if matches!(report.platform.as_str(), "darwin" | "linux") => (
+                    "Not Linked",
+                    BadgeTone::Error,
+                    "This build does not link the Go-Rust FFI runtime, so typed text is refused. Build with `go run ./cmd/dev build`.".into(),
+                ),
                 "not_linked" => (
                     "Not Linked",
                     BadgeTone::Neutral,

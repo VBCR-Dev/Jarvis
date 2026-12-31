@@ -461,7 +461,9 @@ shuts it down. On Linux and macOS
 `dev build` links it into `build/jarvis` and runs `build/jarvis gusset-check`
 (parity, the panic firewall and the `jarvis.safety` engine below) before the build
 counts. A Windows build, or `--engine=false`, is cgo-off: `gusset-check` exits non-zero with "engine is not
-linked", and `doctor` reports `"gusset": "not_linked"`.
+linked", and `doctor` reports `"gusset": "not_linked"`. That fails readiness on
+Linux and macOS, where the engine can be linked, and is a warning on Windows,
+where it cannot.
 
 The same archive carries Jarvis's own `jarvis-safety` crate
 (`desktop/crates/jarvis-safety`) under the opcode `jarvis.safety`; DevCouncil's

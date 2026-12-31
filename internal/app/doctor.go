@@ -153,13 +153,23 @@ func checkGusset(d Diagnostic) DiagnosticCheck {
 			Detail: "Go-Rust FFI runtime self-test passed.",
 		}
 	case "not_linked":
+		if platform := normalizedPlatform(d.Platform); platform == "linux" || platform == "darwin" {
+			return DiagnosticCheck{
+				ID:          "gusset",
+				Label:       "FFI runtime (gusset)",
+				Scope:       DiagnosticScopeCore,
+				Status:      DiagnosticStatusFail,
+				Detail:      "Go-Rust FFI runtime is not linked in this Unix build, so text a person asks Jarvis to type cannot be scanned and is refused.",
+				Remediation: "Build the host with `go run ./cmd/dev build`, which links libgusset with CGO_ENABLED=1.",
+			}
+		}
 		return DiagnosticCheck{
 			ID:          "gusset",
 			Label:       "FFI runtime (gusset)",
 			Scope:       DiagnosticScopeCore,
 			Status:      DiagnosticStatusWarn,
 			Detail:      "Go-Rust FFI runtime is not linked in this cgo-off build.",
-			Remediation: "This is expected for standard cgo-off builds. Build with CGO_ENABLED=1 and libgusset to enable the Go-Rust FFI runtime self-test.",
+			Remediation: "This is expected on Windows, which Gusset does not support yet: live policy decisions run in Go fnmatch, and text a person asks Jarvis to type is refused.",
 		}
 	default:
 		detail := d.Gusset
