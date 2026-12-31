@@ -95,6 +95,81 @@ func (p *LineParser) Feed(chunk string) ([]ParsedCommand, error) {
 	return p.drainCompleteLines()
 }
 
+// parsedLine is one command line for the live planner: a command, or the reason
+// the line could not be one.
+type parsedLine struct {
+	Raw     string
+	Command ParsedCommand
+	Err     error
+}
+
+// feedLines is Feed for a live model, whose text also holds prose. A line that is
+// not a command is ignored, and a malformed command is returned with its error so
+// the model can be told, without stopping the lines after it.
+func (p *LineParser) feedLines(chunk string) []parsedLine {
+	p.lineBuf += p.stripThinkIncremental(chunk, false)
+	var out []parsedLine
+	for {
+		nl := strings.IndexByte(p.lineBuf, '\n')
+		if nl < 0 {
+			return out
+		}
+		line := p.lineBuf[:nl]
+		p.lineBuf = p.lineBuf[nl+1:]
+		out = p.appendLine(out, line)
+	}
+}
+
+// flushLines ends the stream. An unclosed <think> block yields nothing.
+func (p *LineParser) flushLines() []parsedLine {
+	if p.inThink {
+		p.rawBuf, p.lineBuf = "", ""
+		return nil
+	}
+	line := p.lineBuf + p.rawBuf
+	p.rawBuf, p.lineBuf = "", ""
+	return p.appendLine(nil, line)
+}
+
+func (p *LineParser) appendLine(out []parsedLine, line string) []parsedLine {
+	line = strings.TrimSpace(line)
+	p.lineNum++
+	if !looksLikeCommand(line) {
+		return out
+	}
+	cmd, ok, err := p.parseLine(line, p.lineNum)
+	if err != nil {
+		return append(out, parsedLine{Raw: line, Err: err})
+	}
+	if ok {
+		out = append(out, parsedLine{Raw: line, Command: cmd})
+	}
+	return out
+}
+
+// looksLikeCommand separates a command from a sentence that starts with the same
+// word ("Observe the window", "Click the button").
+func looksLikeCommand(line string) bool {
+	verb, rest := splitVerb(line)
+	rest = strings.TrimSpace(rest)
+	switch strings.ToLower(verb) {
+	case "observe", "desktop_observe":
+		return rest == ""
+	case "done":
+		return true
+	case "step", "desktop_step", "publish", "capability_publish":
+		return strings.HasPrefix(rest, "{")
+	case "click", "double_click", "right_click", "move", "drag", "scroll", "wait":
+		return rest != "" && strings.ContainsRune("-0123456789", rune(rest[0]))
+	case "type":
+		return strings.HasPrefix(rest, "\"")
+	case "key", "hotkey":
+		return rest != "" && !strings.ContainsAny(rest, " \t")
+	default:
+		return false
+	}
+}
+
 // Flush finishes the stream, validating that no <think> block remains unclosed
 // and parsing any trailing command line without a final newline.
 func (p *LineParser) Flush() ([]ParsedCommand, error) {

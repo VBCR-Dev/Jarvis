@@ -13,9 +13,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
-// AXUpdateSource is an optional lightweight subscription hook that a
-// computer.Desktop implementation may expose to push accessibility element
-// table updates as they happen, eliminating fixed polling sleeps.
+// AXUpdateSource is an optional hook a computer.Desktop may implement to push
+// accessibility element-table updates as they happen. The pinned
+// computer.Client does not implement it, so with the native broker no push
+// subscription exists and captures use the bounded waits below.
 type AXUpdateSource interface {
 	SubscribeAX(ctx context.Context) (<-chan computer.Observation, error)
 }
@@ -48,7 +49,7 @@ func AXElementFingerprint(nodes []computer.Node) string {
 		if n.Identifier != nil {
 			idAttr = *n.Identifier
 		}
-		fmt.Fprintf(h, "%s|%s|%s|%s|%s|%t|%t", n.ID, n.Role, n.Name, val, idAttr, n.Enabled, n.Editable)
+		fmt.Fprintf(h, "%q|%q|%q|%q|%q|%t|%t", n.ID, n.Role, n.Name, val, idAttr, n.Enabled, n.Editable)
 		if n.Bounds != nil {
 			fmt.Fprintf(h, "|%.1f,%.1f,%.1f,%.1f", n.Bounds.X, n.Bounds.Y, n.Bounds.Width, n.Bounds.Height)
 		}
@@ -75,8 +76,7 @@ func NewAXWakeup() *AXWakeup {
 	}
 }
 
-// Notify records a sanitized observation and immediately wakes all waiters if
-// ax.elements changed or a new observation arrived. Returns true if the AX
+// Notify records a sanitized observation and wakes every waiter. Returns true if the AX
 // element fingerprint changed relative to the previous observation.
 func (w *AXWakeup) Notify(obs computer.Observation) bool {
 	fp := AXElementFingerprint(obs.Nodes)
@@ -187,47 +187,32 @@ func AttachAXSource(ctx context.Context, desktop any, privacy computer.PrivacyPo
 	return true
 }
 
-// observeWithAXWakeup captures a sanitized observation, waking immediately on
-// AX element notifications instead of sleeping on a fixed 100ms retry timer.
+// observeWithAXWakeup captures a sanitized observation, retrying a failed
+// capture twice. Between attempts it waits at most 100ms, or less when a pushed
+// accessibility update arrives. A pushed update only shortens the wait: the
+// result is always a fresh capture of the session, never the pushed tree.
 func observeWithAXWakeup(ctx context.Context, observer reconciliationObserver, s computer.Session, privacy computer.PrivacyPolicy, wakeup *AXWakeup) (computer.Observation, error) {
-	var lastErr error
+	if wakeup == nil {
+		wakeup = NewAXWakeup()
+	}
+	var last error
 	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			c, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			_, _ = wakeup.WaitNext(c)
+			cancel()
+		}
+		if err := ctx.Err(); err != nil {
+			return computer.Observation{}, err
+		}
 		c, cancel := context.WithTimeout(ctx, 8*time.Second)
 		raw, err := observer.Observe(c, s)
 		cancel()
-		if err == nil {
-			sanitized, err := computer.Sanitize(raw, privacy)
-			if err != nil {
-				return computer.Observation{}, err
-			}
-			if wakeup != nil {
-				wakeup.Notify(sanitized)
-			}
-			return sanitized, nil
+		if err != nil {
+			last = err
+			continue
 		}
-		lastErr = err
-		if attempt == 2 {
-			break
-		}
-		// Wait for an AX wakeup notification rather than sleeping unconditionally;
-		// use a short bounded safety fallback only if no AX push arrives.
-		if wakeup != nil {
-			waitCtx, waitCancel := context.WithTimeout(ctx, 100*time.Millisecond)
-			obs, waitErr := wakeup.WaitNext(waitCtx)
-			waitCancel()
-			if waitErr == nil {
-				return obs, nil
-			}
-			if ctx.Err() != nil {
-				return computer.Observation{}, ctx.Err()
-			}
-		} else {
-			select {
-			case <-ctx.Done():
-				return computer.Observation{}, ctx.Err()
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
+		return computer.Sanitize(raw, privacy)
 	}
-	return computer.Observation{}, lastErr
+	return computer.Observation{}, last
 }

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/decide"
 	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -45,6 +46,7 @@ type App struct {
 	client         *computer.Client
 	credentials    *credentials.Resolver
 	assistProvider func() llm.Provider
+	decideRouter   *decide.Router
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`

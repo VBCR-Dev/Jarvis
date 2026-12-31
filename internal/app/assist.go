@@ -57,6 +57,17 @@ func eligibleSafeRecoveryTargets(observation *computer.Observation) []string {
 	return targets
 }
 
+type assistanceEvidence struct {
+	FastPath        bool            `json:"fast_path"`
+	FastPathTarget  string          `json:"fast_path_target,omitempty"`
+	ModelCalls      int             `json:"model_calls"`
+	Model           string          `json:"model,omitempty"`
+	EligibleTargets []string        `json:"eligible_targets"`
+	Admitted        bool            `json:"admitted"`
+	Error           string          `json:"error,omitempty"`
+	Events          []session.Event `json:"events,omitempty"`
+}
+
 func computeAssistanceReadiness(e *runEntry, state workflow.State, observation *computer.Observation, hasLive bool, geminiConfigured bool) AssistanceReadiness {
 	return computeAssistanceReadinessFrom(e.assisted, e.view.Finished, e.assistanceRunning, e.assistanceUsed, state, observation, hasLive, geminiConfigured)
 }
@@ -80,9 +91,6 @@ func computeAssistanceReadinessFrom(assisted, finished, running, used bool, stat
 	if running {
 		r.BlockingReasons = append(r.BlockingReasons, "assisted recovery is already running")
 	}
-	if !geminiConfigured {
-		r.BlockingReasons = append(r.BlockingReasons, "Gemini credential unavailable")
-	}
 	freshObservation := observation != nil && observation.Complete && observation.Epoch == state.Epoch
 	if !freshObservation {
 		r.BlockingReasons = append(r.BlockingReasons, "fresh paused observation required; refresh first")
@@ -91,6 +99,11 @@ func computeAssistanceReadinessFrom(assisted, finished, running, used bool, stat
 		if len(r.EligibleTargets) == 0 {
 			r.BlockingReasons = append(r.BlockingReasons, "no unique enabled Back or Dismiss button is observed")
 		}
+	}
+	// A unique single Back or Dismiss target executes via the deterministic
+	// no-model fast path; multiple eligible targets require Gemini to choose.
+	if len(r.EligibleTargets) != 1 && !geminiConfigured {
+		r.BlockingReasons = append(r.BlockingReasons, "Gemini credential unavailable")
 	}
 	r.Eligible = len(r.BlockingReasons) == 0
 	return r
@@ -193,6 +206,80 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = errors.New("fresh paused observation required; refresh first")
 		return
 	}
+	eligible := eligibleSafeRecoveryTargets(observation)
+	admitting := false
+	admitSafeRecovery := func(callCtx context.Context, targetName string) error {
+		if targetName != "Back" && targetName != "Dismiss" {
+			return errors.New("recovery target is outside the safe allowlist")
+		}
+		matches := []computer.Node{}
+		for _, n := range observation.Nodes {
+			if n.Role == "button" && n.Name == targetName && n.Enabled {
+				matches = append(matches, n)
+			}
+		}
+		if len(matches) != 1 {
+			return errors.New("safe recovery target is missing or ambiguous")
+		}
+		e.mu.Lock()
+		if callCtx.Err() != nil || childCtx.Err() != nil {
+			e.mu.Unlock()
+			return errors.New("assisted recovery was canceled")
+		}
+		if e.assistanceUsed || admitted || admitting {
+			e.mu.Unlock()
+			return errors.New("one recovery action already admitted")
+		}
+		admitting = true
+		e.mu.Unlock()
+		current := run.Snapshot()
+		if current.Epoch != state.Epoch || current.Phase != workflow.Paused {
+			e.mu.Lock()
+			admitting = false
+			e.mu.Unlock()
+			return errors.New("control epoch or phase changed")
+		}
+		actionID := state.RunID + ":assisted"
+		action := computer.Action{ActionID: actionID, ObservationID: observation.ID, TargetID: matches[0].ID, Kind: "press", Effect: "read"}
+		if err := run.Send(callCtx, computer.Control{Kind: "assisted_action", Epoch: state.Epoch, ActionID: actionID, ObservationID: observation.ID, Action: action}); err != nil {
+			e.mu.Lock()
+			admitting = false
+			e.mu.Unlock()
+			return err
+		}
+		e.mu.Lock()
+		admitted = true
+		e.assistanceUsed = true
+		e.mu.Unlock()
+		return nil
+	}
+
+	// Deterministic no-model fast path: when exactly one enabled Back or Dismiss
+	// button exists, admit it directly without invoking gemini-3.8-flash while
+	// Manvi still enforces validateRecovery and revalidateHumanAction.
+	if len(eligible) == 1 {
+		targetName := eligible[0]
+		if err := admitSafeRecovery(ctx, targetName); err != nil {
+			failure = err
+		}
+		if evidenceDir != "" {
+			ev := assistanceEvidence{
+				FastPath:        true,
+				FastPathTarget:  targetName,
+				ModelCalls:      0,
+				EligibleTargets: eligible,
+				Admitted:        admitted,
+			}
+			if failure != nil {
+				ev.Error = failure.Error()
+			}
+			if err := writeJSON(filepath.Join(evidenceDir, "assistance.json"), ev); err != nil && failure == nil {
+				failure = err
+			}
+		}
+		return
+	}
+
 	imageBytes, err := base64.StdEncoding.DecodeString(observation.Screenshot.Base64)
 	if err != nil {
 		failure = err
@@ -211,7 +298,6 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 	}
 	b := bus.New()
 	registry := tools.NewRegistry(b)
-	admitting := false
 	if err = registry.Register(tools.Tool{Schema: llm.ToolSchema{Name: "safe_recovery", Description: "Press one currently observed Back or Dismiss button. This cannot approve or change an account.", InputSchema: json.RawMessage(`{"type":"object","properties":{"name":{"type":"string","enum":["Back","Dismiss"]}},"required":["name"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, c tools.Call) tools.Result {
 		var args struct {
 			Name string `json:"name"`
@@ -219,48 +305,9 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		if err := workflow.DecodeStrict(c.Arguments, &args); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		if args.Name != "Back" && args.Name != "Dismiss" {
-			return tools.Result{Text: "recovery target is outside the safe allowlist", IsError: true}
-		}
-		matches := []computer.Node{}
-		for _, n := range observation.Nodes {
-			if n.Role == "button" && n.Name == args.Name && n.Enabled {
-				matches = append(matches, n)
-			}
-		}
-		if len(matches) != 1 {
-			return tools.Result{Text: "safe recovery target is missing or ambiguous", IsError: true}
-		}
-		e.mu.Lock()
-		if ctx.Err() != nil || childCtx.Err() != nil {
-			e.mu.Unlock()
-			return tools.Result{Text: "assisted recovery was canceled", IsError: true}
-		}
-		if e.assistanceUsed || admitted || admitting {
-			e.mu.Unlock()
-			return tools.Result{Text: "one recovery action already admitted", IsError: true}
-		}
-		admitting = true
-		e.mu.Unlock()
-		current := run.Snapshot()
-		if current.Epoch != state.Epoch || current.Phase != workflow.Paused {
-			e.mu.Lock()
-			admitting = false
-			e.mu.Unlock()
-			return tools.Result{Text: "control epoch or phase changed", IsError: true}
-		}
-		actionID := state.RunID + ":assisted"
-		action := computer.Action{ActionID: actionID, ObservationID: observation.ID, TargetID: matches[0].ID, Kind: "press", Effect: "read"}
-		if err := run.Send(ctx, computer.Control{Kind: "assisted_action", Epoch: state.Epoch, ActionID: actionID, ObservationID: observation.ID, Action: action}); err != nil {
-			e.mu.Lock()
-			admitting = false
-			e.mu.Unlock()
+		if err := admitSafeRecovery(ctx, args.Name); err != nil {
 			return tools.Result{Text: err.Error(), IsError: true}
 		}
-		e.mu.Lock()
-		admitted = true
-		e.assistanceUsed = true
-		e.mu.Unlock()
 		return tools.Result{Text: "Safe recovery command admitted. It does not establish a successful checkpoint; a fresh observation and canonical resume are required."}
 	}}); err != nil {
 		failure = err
@@ -282,7 +329,7 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = err
 		return
 	}
-	_, err = loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: string(text)}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
+	outcome, err := loop.Run(ctx, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: string(text)}, llm.ImageBlock{MediaType: "image/png", Data: imageBytes}}})
 	if err != nil {
 		failure = err
 	}
@@ -294,7 +341,18 @@ func (a *App) assist(e *runEntry, childCtx context.Context, childCancel context.
 		failure = err
 	}
 	if err == nil && evidenceDir != "" {
-		if err = writeJSON(filepath.Join(evidenceDir, "assistance.json"), public); err != nil && failure == nil {
+		ev := assistanceEvidence{
+			FastPath:        false,
+			ModelCalls:      outcome.Steps,
+			Model:           DiscoveryModel,
+			EligibleTargets: eligible,
+			Admitted:        admitted,
+			Events:          public,
+		}
+		if failure != nil {
+			ev.Error = failure.Error()
+		}
+		if err = writeJSON(filepath.Join(evidenceDir, "assistance.json"), ev); err != nil && failure == nil {
 			failure = err
 		}
 	}

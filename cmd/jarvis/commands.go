@@ -289,8 +289,8 @@ var commandRegistry = []*commandSpec{
 			fs.StringVar(&o.inputs, "inputs", "scenarios/m1001.inputs.json", "typed input JSON")
 			addTargetFlags(fs, &o.targetFlags)
 			fs.StringVar(&o.task, "task", "Look up the member balance, extract it as money in USD, and publish a reusable balance capability.", "discovery objective")
-			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live) or fixture (recorded Manvi mock-wire transcript; evidence labelled not live)")
-			fs.StringVar(&o.fixture, "fixture", "", "path to recorded discovery tool transcript for --provider fixture (default: bundled testdata)")
+			fs.StringVar(&o.provider, "provider", "gemini", "discovery LLM: gemini (live), fixture (recorded Manvi mock-wire transcript) or stream-fixture (recorded line commands); fixture evidence is labelled not live")
+			fs.StringVar(&o.fixture, "fixture", "", "path to the recorded transcript for --provider fixture or stream-fixture (default: bundled testdata)")
 			fs.StringVar(&o.resumeSession, "resume-session", "", "private saved Gemini journal for continuation")
 			addRunWatchFlags(fs, &o.runWatchFlags)
 			return o

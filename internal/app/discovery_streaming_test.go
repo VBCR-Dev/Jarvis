@@ -13,14 +13,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
@@ -35,6 +36,7 @@ type fakeStreamingDesktop struct {
 	approveID     string
 	axCh          chan computer.Observation
 	onAct         func(a computer.Action)
+	actErr        error
 	observeMillis uint64
 }
 
@@ -46,15 +48,17 @@ func newFakeStreamingDesktop(t *testing.T, withAXPush bool) *fakeStreamingDeskto
 	}
 	memberVal := ""
 	balanceVal := "$0.00"
-	b := computer.Bounds{X: 10, Y: 10, Width: 80, Height: 20}
+	statusVal := "Ready"
+	at := func(y float64) *computer.Bounds { return &computer.Bounds{X: 0, Y: y, Width: 100, Height: 15} }
 	d := &fakeStreamingDesktop{
 		pngBase64: base64.StdEncoding.EncodeToString(buf.Bytes()),
 		approveID: "approval-human-1",
 		nodes: []computer.Node{
-			{ID: "n-member", Role: "text_field", Name: "Member ID", Value: &memberVal, Bounds: &b, Enabled: true, Editable: true},
-			{ID: "n-search", Role: "button", Name: "Search", Bounds: &b, Enabled: true},
-			{ID: "n-balance", Role: "text_field", Name: "Balance", Value: &balanceVal, Bounds: &b, Enabled: true},
-			{ID: "n-confirm", Role: "button", Name: "Confirm creation", Bounds: &b, Enabled: true},
+			{ID: "n-member", Role: "text_field", Name: "Member ID", Value: &memberVal, Bounds: at(0), Enabled: true, Editable: true},
+			{ID: "n-search", Role: "button", Name: "Search", Bounds: at(20), Enabled: true},
+			{ID: "n-balance", Role: "text_field", Name: "Balance", Value: &balanceVal, Bounds: at(40), Enabled: true},
+			{ID: "n-confirm", Role: "button", Name: "Confirm creation", Bounds: at(60), Enabled: true},
+			{ID: "n-status", Role: "text_field", Name: "Status", Value: &statusVal, Enabled: true},
 		},
 	}
 	if withAXPush {
@@ -115,6 +119,10 @@ func (d *fakeStreamingDesktop) Resolve(_ context.Context, _ computer.Session, _ 
 func (d *fakeStreamingDesktop) Act(_ context.Context, s computer.Session, a computer.Action) (computer.Receipt, error) {
 	d.mu.Lock()
 	d.actions = append(d.actions, a)
+	if err := d.actErr; err != nil {
+		d.mu.Unlock()
+		return computer.Receipt{}, err
+	}
 	if a.TargetID == "n-search" {
 		v := "$42.50"
 		d.nodes[2].Value = &v
@@ -131,7 +139,7 @@ func (d *fakeStreamingDesktop) Act(_ context.Context, s computer.Session, a comp
 	}
 	return computer.Receipt{
 		ActionID:           a.ActionID,
-		Delivery:           "delivered",
+		Delivery:           "sent",
 		DispatchedAtMillis: uint64(time.Now().UnixMilli()),
 		Verified:           true,
 	}, nil
@@ -151,12 +159,16 @@ func (d *fakeStreamingDesktop) Control(_ context.Context, s computer.Session, _ 
 	return s, nil
 }
 
+func (d *fakeStreamingDesktop) Focus(_ context.Context, s computer.Session) (computer.Session, error) {
+	return s, nil
+}
+
 func (d *fakeStreamingDesktop) Resume(_ context.Context, s computer.Session, _ string) (computer.Session, error) {
 	return s, nil
 }
 
 func (d *fakeStreamingDesktop) HumanAct(_ context.Context, _ computer.Session, a computer.Action) (computer.Receipt, error) {
-	return computer.Receipt{ActionID: a.ActionID, Delivery: "delivered", Verified: true}, nil
+	return computer.Receipt{ActionID: a.ActionID, Delivery: "sent", Verified: true}, nil
 }
 
 func testBankSession() computer.Session {
@@ -167,7 +179,7 @@ func testBankSession() computer.Session {
 		Window: computer.Window{
 			PID:             4242,
 			ID:              99,
-			Title:           "North Bank",
+			Title:           "Jarvis Bank — North Cooperative",
 			ProcessIdentity: "bank-demo",
 			Bounds:          computer.Bounds{Width: 100, Height: 80},
 			Foreground:      true,
@@ -176,7 +188,19 @@ func testBankSession() computer.Session {
 	}
 }
 
-func TestStreamingDiscoveryDispatchesBeforeEOFAndPublishesCapability(t *testing.T) {
+// lineRun drives the real agent loop, planner wrapper and executor over a fake
+// desktop. Steps go through computer.StartRun exactly as in a live discovery.
+type lineRun struct {
+	exec       *discoveryExecutor
+	entry      *runEntry
+	log        *session.Log
+	records    []computer.Record
+	reconciled []Reconciliation
+	run        func(ctx context.Context, task string) (agent.Outcome, fastPathOutcome, error)
+}
+
+func newLineRun(t *testing.T, desktop *fakeStreamingDesktop, provider llm.Provider, splitter *splitDecider) *lineRun {
+	t.Helper()
 	root := t.TempDir()
 	evidenceDir := filepath.Join(root, "evidence")
 	if err := os.MkdirAll(evidenceDir, 0o700); err != nil {
@@ -186,279 +210,338 @@ func TestStreamingDiscoveryDispatchesBeforeEOFAndPublishesCapability(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	t.Cleanup(func() { _ = a.Close() })
+	const secret = "SECRET-MEMBER-999"
+	s := testBankSession()
+	privacy := computer.PrivacyPolicy{PID: s.Window.PID, WindowID: s.Window.ID, Watched: []string{secret}}
+	clean := func(text string) string { return redactWatched(text, privacy.Watched) }
+	r := &lineRun{log: session.NewLog(), entry: &runEntry{
+		startedAt: time.Now().UTC(),
+		done:      make(chan struct{}),
+		session:   s,
+		view:      RunView{RunID: s.RunID, EvidenceDir: evidenceDir, DiscoveryProgress: &DiscoveryProgress{}},
+	}}
+	r.log.SetSensitiveScrubber(clean)
+	lastAction := ""
+	r.exec = &discoveryExecutor{
+		desktop: desktop, session: s, privacy: privacy, application: "jarvis-bank", task: "task",
+		params: []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}},
+		inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: secret}},
+		clean:  clean, entry: r.entry,
+		record: func(rec computer.Record) error {
+			r.records = append(r.records, rec)
+			if rec.Kind == "action_started" {
+				lastAction = rec.ActionID
+			}
+			return nil
+		},
+		lastAction: func() string { return lastAction },
+		persist:    func(rec Reconciliation) error { r.reconciled = append(r.reconciled, rec); return nil },
+		publish: func(c workflow.Capability) ([]byte, error) {
+			return writePublishedCapability(a, evidenceDir, c)
+		},
+		splitter: splitter, frameGate: newLumaFrameGate(), targets: map[string]workflow.Selector{},
+	}
+	r.run = func(ctx context.Context, task string) (agent.Outcome, fastPathOutcome, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r.exec.cancel = cancel
+		r.exec.startAXWakeup(ctx)
+		b := bus.New()
+		registry := tools.NewRegistry(b)
+		registry.SetScrubber(clean)
+		planner := newLinePlanner(provider, r.exec, clean)
+		if err := registerDiscoveryTools(registry, r.exec, planner); err != nil {
+			t.Fatal(err)
+		}
+		return runDiscoveryTask(ctx, discoveryTask{text: task, policy: testBankPolicy(), model: DiscoveryModel, exec: r.exec, planner: planner}, b, r.log, registry)
+	}
+	return r
+}
 
+func (d *fakeStreamingDesktop) acted() []computer.Action {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]computer.Action(nil), d.actions...)
+}
+
+func lineTurns(turns ...StreamLineTurn) *StreamLineReplayProvider {
+	return NewStreamLineReplayProvider(StreamLineFixture{Turns: turns})
+}
+
+const searchLine = `step {"kind":"press","name":"Search","rationale":"Search button","stability":"semantic"}` + "\n"
+
+func TestStreamingDiscoveryDispatchesBeforeEOFAndPublishesCapability(t *testing.T) {
 	provider, err := DecodeStreamLineFixture(defaultStreamingDiscoveryFixture, defaultStreamingDiscoveryFixtureName)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	var (
-		chunksYielded     atomic.Int32
-		firstActionChunks int32 = -1
-	)
-	provider.OnChunkYielded = func(_, _ int, _ string) {
-		chunksYielded.Add(1)
-	}
-
 	desktop := newFakeStreamingDesktop(t, true)
-	desktop.onAct = func(_ computer.Action) {
-		if firstActionChunks < 0 {
-			firstActionChunks = chunksYielded.Load()
+	// The last chunk is held back until the first action, so an action that
+	// waited for the end of the stream could never happen.
+	acted := make(chan struct{})
+	var once sync.Once
+	desktop.onAct = func(computer.Action) { once.Do(func() { close(acted) }) }
+	provider.OnChunkYielded = func(_, chunk int, _ string) {
+		if chunk == 4 {
+			select {
+			case <-acted:
+			case <-time.After(10 * time.Second):
+				t.Error("no action was dispatched while the stream was open")
+			}
 		}
 	}
-
-	s := testBankSession()
-	inputs := map[string]workflow.Value{"member_id": {Type: "string", Text: "SECRET-MEMBER-999"}}
-	params := []workflow.Parameter{{Name: "member_id", Type: "string", Sensitive: true}}
-	privacy := computer.PrivacyPolicy{
-		PID:      s.Window.PID,
-		WindowID: s.Window.ID,
-		Watched:  []string{"SECRET-MEMBER-999"},
+	split := newSplitDecider(
+		answerWith("done", map[decisionKind]string{decisionStepDone: "done"}),
+		answerWith("risk", map[decisionKind]string{decisionRisk: "safe", decisionNeedsReplan: "continue"}),
+	)
+	r := newLineRun(t, desktop, provider, split)
+	if _, _, err := r.run(context.Background(), "Look up member balance"); err != nil {
+		t.Fatalf("run: %v", err)
 	}
-	clean := func(text string) string { return redactWatched(text, privacy.Watched) }
-
-	e := &runEntry{
-		startedAt: time.Now().UTC(),
-		done:      make(chan struct{}),
-		view: RunView{
-			RunID:       s.RunID,
-			EvidenceDir: evidenceDir,
-			DiscoveryProgress: &DiscoveryProgress{
-				MaxModelSteps: discoveryMaxModelSteps,
-				MaxActions:    discoveryMaxActions,
-				Budget:        discoveryBudgetSummary(budget.Snapshot{}),
-			},
-		},
+	if !r.exec.isPublished() || len(provider.Requests()) != 1 {
+		t.Fatalf("published=%v requests=%d", r.exec.isPublished(), len(provider.Requests()))
 	}
-	log := session.NewLog()
-	log.SetSensitiveScrubber(clean)
-
-	var recorded []computer.Record
-	outcome, err := runStreamingDiscovery(context.Background(), streamingPlannerConfig{
-		Provider:     provider,
-		Models:       resolveDiscoveryModels(DiscoveryRequest{}),
-		SystemPrompt: discoverySystemPrompt(DiscoveryPromptRevision),
-		Desktop:      desktop,
-		Session:      &s,
-		Privacy:      privacy,
-		Application:  "jarvis-bank",
-		Params:       params,
-		Inputs:       inputs,
-		Scrubber:     clean,
-		Record: func(r computer.Record) error {
-			recorded = append(recorded, r)
-			return nil
-		},
-		Publish: func(cap workflow.Capability) ([]byte, error) {
-			return writePublishedCapability(a, e, cap)
-		},
-		Log:    log,
-		Entry:  e,
-		Wakeup: NewAXWakeup(),
-		Decider: &SplitDecider{
-			DoneDecider: funcDecider{fn: func(_ context.Context, qs []DecisionQuestion) ([]DecisionAnswer, error) {
-				out := make([]DecisionAnswer, len(qs))
-				for i, q := range qs {
-					out[i] = DecisionAnswer{Kind: q.Kind, Verdict: true, Reason: "ax updated", Model: DiscoveryDoneModel}
-				}
-				return out, nil
-			}},
-			RiskDecider: funcDecider{fn: func(_ context.Context, qs []DecisionQuestion) ([]DecisionAnswer, error) {
-				out := make([]DecisionAnswer, len(qs))
-				for i, q := range qs {
-					out[i] = DecisionAnswer{Kind: q.Kind, Verdict: false, Reason: "safe", Model: DiscoveryRiskModel}
-				}
-				return out, nil
-			}},
-		},
-	}, "Look up member balance\nAvailable input references: member_id")
+	if len(provider.Requests()[0].Tools) != 4 {
+		t.Fatalf("planner was offered %d tools", len(provider.Requests()[0].Tools))
+	}
+	if got := desktop.acted(); len(got) != 2 || got[0].Kind != "set_value" || got[1].Kind != "press" {
+		t.Fatalf("actions = %+v, want one set_value and one press", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(r.entry.view.EvidenceDir, "discovered-capability.json"))
 	if err != nil {
-		t.Fatalf("runStreamingDiscovery: %v", err)
+		t.Fatal(err)
 	}
-	if !outcome.Published {
-		t.Fatal("expected capability to be published")
+	program, err := workflow.Compile(raw)
+	if err != nil || program.Capability().ID != "bank.balance" {
+		t.Fatalf("published capability: %v", err)
 	}
-
-	// Verify first UI action dispatched BEFORE the stream reached EOF (all 7 chunks).
-	totalChunks := chunksYielded.Load()
-	if firstActionChunks <= 0 || firstActionChunks >= totalChunks {
-		t.Fatalf("first action dispatched at chunk %d of %d, want strictly before EOF", firstActionChunks, totalChunks)
-	}
-
-	// Verify published schema v1 capability and discovered-capability.json artifact.
-	capBytes, err := os.ReadFile(filepath.Join(evidenceDir, "discovered-capability.json"))
+	events, err := json.Marshal(r.log.Events())
 	if err != nil {
-		t.Fatalf("missing discovered-capability.json: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := workflow.Compile(capBytes); err != nil {
-		t.Fatalf("discovered-capability.json failed workflow.Compile: %v", err)
+	records, err := json.Marshal(r.records)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if outcome.Capability.SchemaVersion != 1 || outcome.Capability.ID != "bank.balance" {
-		t.Fatalf("unexpected published capability: %+v", outcome.Capability)
+	for name, text := range map[string]string{"session log": string(events), "records": string(records)} {
+		if strings.Contains(text, "SECRET-MEMBER-999") {
+			t.Fatalf("sensitive input leaked into the %s", name)
+		}
 	}
-
-	// Verify sensitive value never leaked into session log or records.
-	rawLog, _ := json.Marshal(log.Events())
-	if strings.Contains(string(rawLog), "SECRET-MEMBER-999") {
-		t.Fatal("sensitive input leaked into session log")
+	if !strings.Contains(string(events), "step_done=done") {
+		t.Fatal("the decider's advice did not reach the planner")
 	}
-	rawRecs, _ := json.Marshal(recorded)
-	if strings.Contains(string(rawRecs), "SECRET-MEMBER-999") {
-		t.Fatal("sensitive input leaked into computer records")
-	}
-	if _, err := session.RestoreLog(log.Events()); err != nil {
-		t.Fatalf("session.RestoreLog failed: %v", err)
+	if _, err := session.RestoreLog(r.log.Events()); err != nil {
+		t.Fatalf("session.RestoreLog: %v", err)
 	}
 }
 
 func TestStreamingDiscoveryChangeEffectRequiresHumanApproval(t *testing.T) {
-	desktop := newFakeStreamingDesktop(t, false)
-	desktop.approveErr = errors.New("operator denied confirmation")
-
-	provider := NewStreamLineReplayProvider(StreamLineFixture{
-		Turns: []StreamLineTurn{
-			{
-				Chunks: []string{
-					"observe\n",
-					`step {"kind":"press","name":"Confirm creation","rationale":"Final account creation button","stability":"semantic"}` + "\n",
-				},
-			},
-		},
-	})
-	s := testBankSession()
-	_, err := runStreamingDiscovery(context.Background(), streamingPlannerConfig{
-		Provider:    provider,
-		Desktop:     desktop,
-		Session:     &s,
-		Privacy:     computer.PrivacyPolicy{PID: s.Window.PID, WindowID: s.Window.ID},
-		Application: "jarvis-bank",
-	}, "create account")
-	if err == nil || !strings.Contains(err.Error(), "human approval required") {
-		t.Fatalf("err = %v, want human approval required", err)
-	}
-	if len(desktop.approvals) != 1 {
-		t.Fatalf("approvals = %d, want 1", len(desktop.approvals))
-	}
-	if len(desktop.actions) != 0 {
-		t.Fatalf("change-effect action ran speculatively without approval: %+v", desktop.actions)
+	for name, line := range map[string]string{
+		"named":         `step {"kind":"press","name":"Confirm creation","rationale":"Create","stability":"semantic"}`,
+		"by strategy":   `step {"kind":"press","name":"Next","strategies":[{"role":"button","name":"confirm creation"}],"rationale":"Next","stability":"semantic"}`,
+		"by coordinate": "click 95 70",
+	} {
+		t.Run(name, func(t *testing.T) {
+			desktop := newFakeStreamingDesktop(t, false)
+			if name == "by strategy" {
+				desktop.nodes[3].Name = "confirm creation"
+			}
+			r := newLineRun(t, desktop, lineTurns(StreamLineTurn{Chunks: []string{"observe\n", line + "\n"}}), nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			finished := make(chan error, 1)
+			go func() { _, _, err := r.run(ctx, "create account"); finished <- err }()
+			waitForCondition(t, 10*time.Second, "approval gate", func() bool {
+				r.entry.mu.Lock()
+				run := r.entry.run
+				r.entry.mu.Unlock()
+				return run != nil && run.Snapshot().Phase == workflow.AwaitingApproval
+			})
+			if got := desktop.acted(); len(got) != 0 {
+				t.Fatalf("change ran without a human: %+v", got)
+			}
+			r.entry.mu.Lock()
+			run, program := r.entry.run, r.entry.program
+			r.entry.mu.Unlock()
+			state := run.Snapshot()
+			if err := run.Send(ctx, computer.Control{Kind: "deny", Epoch: state.Epoch, ActionID: state.ActionID(program), ObservationID: state.Observation.ID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-finished; err == nil {
+				t.Fatal("denied change reported success")
+			}
+			if len(desktop.acted()) != 0 || len(desktop.approvals) != 0 {
+				t.Fatalf("denied change reached the desktop: acts=%d grants=%d", len(desktop.actions), len(desktop.approvals))
+			}
+		})
 	}
 }
 
-func TestStreamDropPreDispatchRetriesOnceAutomatically(t *testing.T) {
+func TestStreamDropPreDispatchRetriesAutomatically(t *testing.T) {
 	desktop := newFakeStreamingDesktop(t, false)
-	provider := NewStreamLineReplayProvider(StreamLineFixture{
-		Turns: []StreamLineTurn{
-			{
-				// Drops immediately before any desktop action is dispatched.
-				Chunks:       []string{"<think>planning...</think>\n"},
-				DropAfterIdx: 1,
-				DropErr:      "tls: bad record mac",
-			},
-			{
-				Chunks: []string{
-					"observe\n",
-					`step {"kind":"press","name":"Search","rationale":"Search button","stability":"semantic"}` + "\n",
-					"done\n",
-				},
-				Usage: llm.Usage{InputTokens: 15, OutputTokens: 10},
-			},
-		},
-	})
-
-	s := testBankSession()
-	outcome, err := runStreamingDiscovery(context.Background(), streamingPlannerConfig{
-		Provider:    provider,
-		Desktop:     desktop,
-		Session:     &s,
-		Privacy:     computer.PrivacyPolicy{PID: s.Window.PID, WindowID: s.Window.ID},
-		Application: "jarvis-bank",
-	}, "search member")
-	if err != nil {
-		t.Fatalf("expected pre-dispatch TLS drop retry to succeed, got: %v", err)
+	provider := lineTurns(
+		StreamLineTurn{Chunks: []string{"<think>planning...</think>\n", "observe\n", "x"}, DropAfterIdx: 2, DropErr: "tls: bad record mac"},
+		StreamLineTurn{Chunks: []string{"observe\n", searchLine}},
+		StreamLineTurn{Chunks: []string{"Finished.\n"}},
+	)
+	r := newLineRun(t, desktop, provider, nil)
+	if _, _, err := r.run(context.Background(), "search the member"); err != nil {
+		t.Fatalf("a drop before any step must be retried: %v", err)
 	}
-	if outcome.StreamRetries != 1 {
-		t.Fatalf("StreamRetries = %d, want 1", outcome.StreamRetries)
+	if n := countStreamRetries(r.log.Events()); n != 1 {
+		t.Fatalf("stream retries = %d, want 1", n)
 	}
-	if len(desktop.actions) != 1 {
-		t.Fatalf("desktop actions = %d, want 1", len(desktop.actions))
+	if got := desktop.acted(); len(got) != 1 {
+		t.Fatalf("actions = %+v, want one", got)
 	}
 }
 
 func TestStreamDropPostAckNeverReplaysAndInvokesReconciliation(t *testing.T) {
 	desktop := newFakeStreamingDesktop(t, false)
-	provider := NewStreamLineReplayProvider(StreamLineFixture{
-		Turns: []StreamLineTurn{
-			{
-				Chunks: []string{
-					"observe\n",
-					`step {"kind":"press","name":"Search","rationale":"Search button","stability":"semantic"}` + "\n",
-					`step {"kind":"extract","name":"Balance","output":"balance","output_type":"money","rationale":"Balance field","stability":"semantic"}` + "\n",
-				},
-				// Drop AFTER chunk 1 (Search press) has already been dispatched and acked.
-				DropAfterIdx: 2,
-				DropErr:      "unexpected EOF",
-			},
-			{
-				// This second turn must NEVER be consumed because post-ack replay is forbidden.
-				Chunks: []string{"done\n"},
-			},
-		},
-	})
-
-	s := testBankSession()
-	e := &runEntry{
-		startedAt: time.Now().UTC(),
-		done:      make(chan struct{}),
-		view:      RunView{RunID: s.RunID},
-	}
-	var (
-		warnings   []computer.Record
-		reconciled *Reconciliation
+	provider := lineTurns(
+		StreamLineTurn{Chunks: []string{"observe\n", searchLine, searchLine}, DropAfterIdx: 2, DropErr: "unexpected EOF"},
+		StreamLineTurn{Chunks: []string{searchLine}},
 	)
-	outcome, err := runStreamingDiscovery(context.Background(), streamingPlannerConfig{
-		Provider:    provider,
-		Desktop:     desktop,
-		Session:     &s,
-		Privacy:     computer.PrivacyPolicy{PID: s.Window.PID, WindowID: s.Window.ID},
-		Application: "jarvis-bank",
-		Entry:       e,
-		Record: func(r computer.Record) error {
-			if r.Kind == "warning" {
-				warnings = append(warnings, r)
-			}
-			return nil
-		},
-		PersistReconc: func(r Reconciliation) error {
-			cp := r
-			reconciled = &cp
-			return nil
-		},
-	}, "search member")
-	if err == nil {
-		t.Fatal("expected error on post-ack stream drop")
+	r := newLineRun(t, desktop, provider, nil)
+	_, _, err := r.run(context.Background(), "search the member")
+	if err == nil || !strings.Contains(err.Error(), "not replayed") {
+		t.Fatalf("err = %v", err)
 	}
-	if !outcome.PostAckStreamDrop || !outcome.Reconciled {
-		t.Fatalf("expected PostAckStreamDrop=true Reconciled=true, got %+v", outcome)
+	if n := len(provider.Requests()); n != 1 {
+		t.Fatalf("provider requests = %d, want 1", n)
 	}
-	if outcome.StreamRetries != 0 {
-		t.Fatalf("StreamRetries = %d, want 0 (never replay after ack)", outcome.StreamRetries)
+	if got := desktop.acted(); len(got) != 1 {
+		t.Fatalf("actions = %+v, want one", got)
 	}
-	if len(desktop.actions) != 1 {
-		t.Fatalf("desktop actions = %d, want 1 (must not replay)", len(desktop.actions))
+	warned := 0
+	for _, rec := range r.records {
+		if rec.Kind == "warning" && rec.Stage == "stream_drop_post_ack" {
+			warned++
+		}
 	}
-	if len(provider.Requests()) != 1 {
-		t.Fatalf("provider requests = %d, want 1 (second turn must not be requested)", len(provider.Requests()))
+	if warned != 1 || len(r.reconciled) != 1 || r.reconciled[0].Status != "observed" || r.reconciled[0].Acceptance != "incomplete" {
+		t.Fatalf("warnings=%d reconciliation=%+v", warned, r.reconciled)
 	}
-	if len(warnings) != 1 || warnings[0].Stage != "stream_drop_post_ack" {
-		t.Fatalf("expected stream_drop_post_ack warning, got %+v", warnings)
+	if r.entry.view.State.Phase != workflow.Unknown {
+		t.Fatalf("phase = %q, want unknown", r.entry.view.State.Phase)
 	}
-	if reconciled == nil || reconciled.Status != "observed" || reconciled.Acceptance != "incomplete" {
-		t.Fatalf("expected observed incomplete reconciliation, got %+v", reconciled)
+	if again := r.exec.execute(context.Background(), "desktop_step", json.RawMessage(strings.TrimPrefix(strings.TrimSpace(searchLine), "step "))); !again.IsError {
+		t.Fatal("a step ran after the outcome became unknown")
 	}
-	if e.view.State.Phase != workflow.Unknown {
-		t.Fatalf("view.State.Phase = %q, want %q", e.view.State.Phase, workflow.Unknown)
+}
+
+func TestStreamedLinesStopAfterAFailureOrReplan(t *testing.T) {
+	t.Run("failure is fed back", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		provider := lineTurns(
+			StreamLineTurn{Chunks: []string{"Observe the window first.\nobserve\ntype \"literal\"\n", searchLine}},
+			StreamLineTurn{Chunks: []string{"All finished.\n"}},
+		)
+		r := newLineRun(t, desktop, provider, nil)
+		if _, _, err := r.run(context.Background(), "search the member"); err != nil {
+			t.Fatal(err)
+		}
+		if got := desktop.acted(); len(got) != 0 {
+			t.Fatalf("a line after a failed one ran: %+v", got)
+		}
+		history, err := json.Marshal(provider.Requests()[1].Messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(history), "type is not available") || !strings.Contains(string(history), "not run: an earlier command") {
+			t.Fatalf("the model was not told why: %s", history)
+		}
+	})
+	t.Run("replan", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		split := newSplitDecider(nil, answerWith("risk", map[decisionKind]string{decisionRisk: "safe", decisionNeedsReplan: "replan"}))
+		r := newLineRun(t, desktop, lineTurns(StreamLineTurn{Chunks: []string{searchLine, searchLine}}, StreamLineTurn{Chunks: []string{"ok\n"}}), split)
+		if _, _, err := r.run(context.Background(), "search the member"); err != nil {
+			t.Fatal(err)
+		}
+		if got := desktop.acted(); len(got) != 1 {
+			t.Fatalf("actions = %d, want 1 before the replan", len(got))
+		}
+	})
+	t.Run("risky step is not dispatched", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		split := newSplitDecider(nil, answerWith("risk", map[decisionKind]string{decisionRisk: "risky"}))
+		r := newLineRun(t, desktop, lineTurns(StreamLineTurn{Chunks: []string{searchLine}}, StreamLineTurn{Chunks: []string{"ok\n"}}), split)
+		if _, _, err := r.run(context.Background(), "search the member"); err != nil {
+			t.Fatal(err)
+		}
+		if got := desktop.acted(); len(got) != 0 {
+			t.Fatalf("flagged step ran: %+v", got)
+		}
+	})
+}
+
+func TestStreamedClickResolvesToTheNamedControl(t *testing.T) {
+	desktop := newFakeStreamingDesktop(t, false)
+	provider := lineTurns(StreamLineTurn{Chunks: []string{"click 5 5\n"}}, StreamLineTurn{Chunks: []string{"observe\nclick 5 25\n"}}, StreamLineTurn{Chunks: []string{"ok\n"}})
+	r := newLineRun(t, desktop, provider, nil)
+	if _, _, err := r.run(context.Background(), "search the member"); err != nil {
+		t.Fatal(err)
 	}
+	// The first click has no observation to resolve against.
+	if got := desktop.acted(); len(got) != 1 || got[0].TargetID != "n-search" || got[0].Kind != "press" || got[0].X != nil {
+		t.Fatalf("actions = %+v", got)
+	}
+}
+
+func TestDiscoveryFastPathRunsOneCommandWithoutAModel(t *testing.T) {
+	t.Run("executed", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		provider := lineTurns()
+		r := newLineRun(t, desktop, provider, nil)
+		_, fast, err := r.run(context.Background(), "press Search")
+		if err != nil || !fast.completed || fast.hits != 1 || len(provider.Requests()) != 0 {
+			t.Fatalf("fast=%+v err=%v requests=%d", fast, err, len(provider.Requests()))
+		}
+		if got := desktop.acted(); len(got) != 1 || got[0].TargetID != "n-search" {
+			t.Fatalf("actions = %+v", got)
+		}
+	})
+	t.Run("scroll", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		r := newLineRun(t, desktop, lineTurns(), nil)
+		if _, fast, err := r.run(context.Background(), "scroll down 4 in Search"); err != nil || !fast.completed {
+			t.Fatalf("fast=%+v err=%v", fast, err)
+		}
+		if got := desktop.acted(); len(got) != 1 || got[0].Kind != "scroll" || got[0].ScrollY == nil || *got[0].ScrollY != 4 {
+			t.Fatalf("actions = %+v", got)
+		}
+	})
+	t.Run("a failed action keeps its cause and is not retried", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		desktop.actErr = errors.New("broker refused the press")
+		provider := lineTurns(StreamLineTurn{Chunks: []string{searchLine}})
+		r := newLineRun(t, desktop, provider, nil)
+		_, fast, err := r.run(context.Background(), "press Search")
+		if err == nil || !strings.Contains(err.Error(), "discovery stopped after executed step") || fast.completed {
+			t.Fatalf("fast=%+v err=%v", fast, err)
+		}
+		if len(provider.Requests()) != 0 {
+			t.Fatal("the planner ran after a failed action")
+		}
+	})
+	t.Run("a target hint reaches the planner", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		provider := lineTurns(StreamLineTurn{Chunks: []string{"ok\n"}})
+		split := newSplitDecider(nil, answerWith("risk", map[decisionKind]string{decisionRouteTarget: "Search"}))
+		r := newLineRun(t, desktop, provider, split)
+		if _, fast, err := r.run(context.Background(), "press the lookup button"); err != nil || fast.completed {
+			t.Fatalf("fast=%+v err=%v", fast, err)
+		}
+		if text := provider.Requests()[0].Messages[0].Text(); !strings.Contains(text, `Advisory: the task may mean the control "Search"`) {
+			t.Fatalf("no hint in %q", text)
+		}
+		if len(desktop.acted()) != 0 {
+			t.Fatal("a routed target acted by itself")
+		}
+	})
 }
 
 func TestAXWakeupTriggersImmediatelyWithout100msSleep(t *testing.T) {

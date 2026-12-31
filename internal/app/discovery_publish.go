@@ -25,6 +25,7 @@ type discoveryStepArgs struct {
 	Next       string              `json:"next"`
 	Otherwise  string              `json:"otherwise"`
 	Predicate  workflow.Predicate  `json:"predicate"`
+	ScrollY    int64               `json:"scroll_y,omitempty"`
 }
 
 type discoveryPublishArgs struct {
@@ -36,7 +37,7 @@ type discoveryPublishArgs struct {
 	Recoveries  []workflow.Recovery   `json:"recoveries"`
 }
 
-const desktopStepSchema = `{"type":"object","properties":{"kind":{"type":"string","enum":["press","set_value","extract","wait","branch","conclude"]},"name":{"type":"string"},"parameter":{"type":"string"},"output":{"type":"string"},"output_type":{"type":"string","enum":["string","money"]},"rationale":{"type":"string"},"stability":{"type":"string","enum":["semantic","identifier","visual"]},"strategies":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string"},"name":{"type":"string"},"identifier":{"type":"string"},"ancestor":{"type":"string"}},"additionalProperties":false}},"outcome":{"type":"string"},"next":{"type":"string"},"otherwise":{"type":"string"},"predicate":{"type":"object","properties":{"op":{"type":"string","enum":["equals","contains","not_equals","exists"]},"expected":{"type":"object","properties":{"source":{"type":"string","enum":["literal","input","output"]},"key":{"type":"string"},"literal":{"type":"object","properties":{"type":{"type":"string"},"text":{"type":"string"},"integer":{"type":"integer"},"boolean":{"type":"boolean"}},"additionalProperties":false}},"additionalProperties":false}},"additionalProperties":false}},"required":["kind"],"additionalProperties":false}`
+const desktopStepSchema = `{"type":"object","properties":{"kind":{"type":"string","enum":["press","click","scroll","set_value","extract","wait","branch","conclude"]},"name":{"type":"string"},"parameter":{"type":"string"},"scroll_y":{"type":"integer","minimum":-20,"maximum":20},"output":{"type":"string"},"output_type":{"type":"string","enum":["string","money"]},"rationale":{"type":"string"},"stability":{"type":"string","enum":["semantic","identifier","visual"]},"strategies":{"type":"array","items":{"type":"object","properties":{"role":{"type":"string"},"name":{"type":"string"},"identifier":{"type":"string"},"ancestor":{"type":"string"}},"additionalProperties":false}},"outcome":{"type":"string"},"next":{"type":"string"},"otherwise":{"type":"string"},"predicate":{"type":"object","properties":{"op":{"type":"string","enum":["equals","contains","not_equals","exists"]},"expected":{"type":"object","properties":{"source":{"type":"string","enum":["literal","input","output"]},"key":{"type":"string"},"literal":{"type":"object","properties":{"type":{"type":"string"},"text":{"type":"string"},"integer":{"type":"integer"},"boolean":{"type":"boolean"}},"additionalProperties":false}},"additionalProperties":false}},"additionalProperties":false}},"required":["kind"],"additionalProperties":false}`
 
 const capabilityPublishSchema = `{"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"string"},"description":{"type":"string"},"outputs":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","boolean","money"]},"currency":{"type":"string"},"description":{"type":"string"}},"required":["name","type","description"],"additionalProperties":false}},"outcomes":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string","enum":["success","business"]},"description":{"type":"string"},"outputs":{"type":"array","items":{"type":"string"}}},"required":["id","kind","description","outputs"],"additionalProperties":false}},"recoveries":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"when":{"type":"object","properties":{"target":{"type":"string"},"predicate":{"type":"object"}},"required":["target","predicate"],"additionalProperties":false},"action":{"type":"object","properties":{"kind":{"type":"string","enum":["press"]},"target":{"type":"string"}},"required":["kind","target"],"additionalProperties":false},"max":{"type":"integer"}},"required":["id","when","action","max"],"additionalProperties":false}}},"required":["id","revision","description","outputs","outcomes"],"additionalProperties":false}`
 
@@ -52,6 +53,9 @@ func discoverySystemPrompt(revision string) string {
 		"Recoveries are optional, read-only press actions for known interstitials, and must name declared targets.",
 		"Never claim dispatch proves business success. Human approvals are external; never ask tools to bypass them.",
 		"Publish only after fresh observation confirms the result. Output names must be unique.",
+		"Instead of a tool call you may write one command per line as plain text; each line runs as soon as it is complete and its result comes back as a tool result.",
+		"The commands are: observe | step {desktop_step arguments as one-line JSON} | publish {capability_publish arguments as one-line JSON} | click X Y (screenshot pixels, resolved to the named control there) | wait MILLISECONDS | done.",
+		"After a command fails, the later lines of the same answer are not run. Never send one action both as a line and as a tool call.",
 		"schema_version stays 1. Prompt revision: " + revision,
 	}, " ")
 }
@@ -101,13 +105,29 @@ func discoveryMicroTarget(ladder workflow.Selector) workflow.Selector {
 	return ladder.Primary()
 }
 
+// namesAccountChange reports whether a step can reach the control that creates an
+// account, by its name or by any strategy of its ladder. Such a step is a change
+// and waits for a human.
+func namesAccountChange(args discoveryStepArgs) bool {
+	const control = "Confirm creation"
+	if strings.EqualFold(strings.TrimSpace(args.Name), control) {
+		return true
+	}
+	for _, s := range args.Strategies {
+		if strings.EqualFold(strings.TrimSpace(s.Name), control) {
+			return true
+		}
+	}
+	return false
+}
+
 func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map[string]workflow.Value) (workflow.Step, error) {
 	step := workflow.Step{ID: id, Kind: args.Kind, Target: target, Effect: "read", Next: args.Next, Otherwise: args.Otherwise, Outcome: args.Outcome, Predicate: args.Predicate}
-	if args.Name == "Confirm creation" {
+	if namesAccountChange(args) {
 		step.Effect = "change"
 	}
 	switch args.Kind {
-	case "press", "set_value", "extract", "wait", "branch":
+	case "press", "click", "set_value", "scroll", "extract", "wait", "branch":
 		if target == "" {
 			return workflow.Step{}, errors.New("step needs a target")
 		}
@@ -119,6 +139,12 @@ func discoveryStepFromArgs(id, target string, args discoveryStepArgs, inputs map
 		}
 	default:
 		return workflow.Step{}, fmt.Errorf("unsupported step kind %q", args.Kind)
+	}
+	if args.Kind == "scroll" {
+		if args.ScrollY == 0 || args.ScrollY < -20 || args.ScrollY > 20 {
+			return workflow.Step{}, errors.New("invalid scroll_y value")
+		}
+		step.Input = workflow.Ref{Source: "literal", Literal: workflow.Value{Type: "integer", Integer: args.ScrollY}}
 	}
 	if args.Kind == "set_value" {
 		if _, ok := inputs[args.Parameter]; !ok {

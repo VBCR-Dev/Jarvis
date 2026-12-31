@@ -92,7 +92,7 @@ flowchart TD
 
     subgraph Host["Manvi Orchestration & Workflow Engine"]
         HOST_MOD["Manvi Host Module\n(Session management, context cancellation)"]
-        DISC["Gemini Discovery Loop\n(gemini-3.8-flash, jarvis-desktop-v2 prompt)"]
+        DISC["Gemini Discovery Loop\n(gemini-3.8-flash, jarvis-desktop-v3 prompt)"]
         LEDGER["Campaign Budget Ledger\n($25 hard spend cap, reserve-settle lifecycle)"]
         COMPILER["Canonical Compiler\n(Validates parameters, targets, step order)"]
         REDUCER["Pure Workflow Reducer\n(Deterministic state machine, zero model calls)"]
@@ -315,9 +315,15 @@ Enter a Gemini credential in the workbench, or set `GEMINI_API_KEY` in the proce
 ./build/jarvis discover --tenant north --resume-session .local/discovery/RUN_ID/session.json --task 'Continue from a fresh scoped observation.'
 ```
 
-Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. For live Gemini runs, the initial model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v2`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. The conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
+Use `--provider fixture` (optionally `--fixture PATH`, defaulting to the bundled transcript) for offline mock-wire rehearsals labelled `not live`. For live Gemini runs, the initial model is `gemini-3.8-flash`, prompt revision `jarvis-desktop-v3`. A durable $25 campaign ledger reserves the maximum configured input/output charge before every actual HTTP attempt, including transport retries. Unknown/rejected attempts retain reservations; validated usage settles the successful attempt. The conservative rates are $1.50/M input and $7.50/M output including thinking, above the September 2026 promotional rates. This governs this campaign's admission, not unrelated account spending. [Google pricing](https://ai.google.dev/gemini-api/docs/pricing)
 
-Enable `--assisted` or the workbench checkbox for one explicitly requested safe model recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
+The planner may answer with tool calls or with one command per line (`observe`, `step {json}`, `publish {json}`, `click X Y`, `wait MS`, `done`). A complete line runs while the rest of the answer is still streaming, through the same compiled one-step run as a tool call, so a change still waits for a human. A line that names a raw point is resolved to the enabled button there; raw typing, keys and drags are refused. If the model connection drops before any step ran, the request is retried. After a step ran it is never sent again: the run ends `unknown` with one reconciliation capture. `--provider stream-fixture` rehearses this offline from a recorded line transcript, also labelled `not live`.
+
+Live runs also ask a small model whether a planned read-only step is risky and, after each step, whether it took effect and whether to plan again (`done_model` and `risk_model` in the discovery request; default `gemini-2.5-flash-lite`, on the same campaign ledger). A risk answer can only refuse a step. None of these answers approves anything, and a missing answer changes nothing. `discovery.json` records every answer. The line protocol and these checks have been tested against recorded and fake models only, not against live Gemini.
+
+A task that is a single plain command, such as `press Search`, `fill Member ID with member_id` or `scroll down 4 in Member ID`, runs without a model when the policy allows its target and exactly one matching control is enabled. Anything else goes to the planner. An unchanged screenshot is not sent to the model again; the accessibility tree always is. The host can use pushed accessibility updates to shorten its waits, but the pinned native client does not push any, so today it captures after each step as before.
+
+Enable `--assisted` or the workbench checkbox for one explicitly requested safe recovery while paused. The only recovery choices are a unique enabled Back or Dismiss button. When exactly one of them is available it is pressed without a model call and without a Gemini credential; with both, the model chooses. Recovery stays paused, records actor `model_recovery`, and requires canonical checkpoint resume. Matching scores never grant approval.
 
 ## Evidence and offline replay
 

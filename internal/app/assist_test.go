@@ -273,7 +273,12 @@ func TestAssistanceReadinessDiagnostics(t *testing.T) {
 }
 
 func TestCancelAssistAbortsSlowRecoveryAndPreservesAttempt(t *testing.T) {
-	nodes := []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}}
+	// Two eligible targets (Back and Dismiss) require the LLM-backed path so we
+	// can verify cancellation while the model stream is in flight.
+	nodes := []computer.Node{
+		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
+	}
 	a, _, fake, runCanceled := newAssistTestApp(t, true, nodes)
 
 	started := make(chan struct{})
@@ -363,7 +368,12 @@ func TestCancelAssistAbortsSlowRecoveryAndPreservesAttempt(t *testing.T) {
 }
 
 func TestCancelRunImmediatelyAbortsActiveRecovery(t *testing.T) {
-	nodes := []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}}
+	// Two eligible targets (Back and Dismiss) require the LLM-backed path so we
+	// can verify run cancellation aborts an active model call.
+	nodes := []computer.Node{
+		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
+	}
 	a, _, _, runCanceled := newAssistTestApp(t, true, nodes)
 
 	started := make(chan struct{})
@@ -456,7 +466,12 @@ func TestSafeRecoveryAdmittedBeforeCancelMarksUsedAndBlocksSecondAttempt(t *test
 }
 
 func TestSafeRecoveryCanceledBeforeSendPreventsLateAction(t *testing.T) {
-	nodes := []computer.Node{{ID: "btn-back", Role: "button", Name: "Back", Enabled: true}}
+	// Two eligible targets (Back and Dismiss) route through assistProvider so
+	// canceling during the model response prevents a late send.
+	nodes := []computer.Node{
+		{ID: "btn-back", Role: "button", Name: "Back", Enabled: true},
+		{ID: "btn-dismiss", Role: "button", Name: "Dismiss", Enabled: true},
+	}
 	a, _, fake, _ := newAssistTestApp(t, true, nodes)
 
 	a.assistProvider = func() llm.Provider {
