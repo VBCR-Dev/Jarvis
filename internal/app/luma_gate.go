@@ -3,12 +3,13 @@ package app
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"sync"
 
+	"github.com/bharathvbcr/Jarvis/internal/axdiff"
 	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -28,7 +29,8 @@ type lumaDiff struct {
 	DirtyBounds *computer.PixelRect `json:"dirty_bounds,omitempty"`
 }
 
-// lumaFrameGate says whether the model already has a frame. Only an identical
+// lumaFrameGate knows what the model already has of the screen: the controls,
+// which it sends as changes, and the frame. Only an identical
 // one is withheld: the 256x160 BT.601 luma grid (threshold 6, as in Manvi's
 // computer.LumaGate) samples points and brightness, so it misses a small label
 // and a change of hue alone. It reports where a changed frame differs.
@@ -43,6 +45,8 @@ type lumaFrameGate struct {
 	prev      []uint8
 	prevSum   [sha256.Size]byte
 	skips     int
+	// ax encodes the controls against the last tree the model was given.
+	ax *axdiff.Encoder
 }
 
 func newLumaFrameGate() *lumaFrameGate {
@@ -50,6 +54,7 @@ func newLumaFrameGate() *lumaFrameGate {
 		width:     lumaGridWidth,
 		height:    lumaGridHeight,
 		threshold: lumaExcursionThreshold,
+		ax:        axdiff.NewEncoder(),
 	}
 }
 
@@ -61,6 +66,9 @@ func (g *lumaFrameGate) reset() {
 	g.hasPrev = false
 	g.prev = nil
 	g.prevW, g.prevH = 0, 0
+	if g.ax != nil {
+		g.ax = axdiff.NewEncoder()
+	}
 	g.mu.Unlock()
 }
 
@@ -210,12 +218,18 @@ func (g *lumaFrameGate) evaluatePNG(pngBytes []byte) (lumaDiff, error) {
 	return g.evaluateImage(img, sha256.Sum256(pngBytes)), nil
 }
 
-type discoveryObservationPayload struct {
-	computer.Observation
-	FrameStatus string              `json:"frame_status"`
-	Unchanged   bool                `json:"unchanged,omitempty"`
-	DirtyCells  int                 `json:"dirty_cells"`
-	DirtyBounds *computer.PixelRect `json:"dirty_bounds,omitempty"`
+// encode gives the controls as changes against the last tree the model got, or
+// in full without a gate.
+func (g *lumaFrameGate) encode(o computer.Observation) string {
+	if g == nil {
+		return axdiff.NewEncoder().Encode(o).Text
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ax == nil {
+		g.ax = axdiff.NewEncoder()
+	}
+	return g.ax.Encode(o).Text
 }
 
 // formatDiscoveryObservationResult applies the frame gate to a sanitized
@@ -225,40 +239,26 @@ type discoveryObservationPayload struct {
 // A heartbeat frame is attached even when nothing changed, and so is one that
 // does not decode.
 func formatDiscoveryObservationResult(o computer.Observation, gate *lumaFrameGate) (tools.Result, lumaDiff) {
+	diff := lumaDiff{Changed: true}
 	pngBytes, err := capture.PNG(o)
 	if err != nil {
-		return tools.Result{Text: err.Error(), IsError: true}, lumaDiff{Changed: true}
+		return tools.Result{Text: err.Error(), IsError: true}, diff
 	}
-	o = capture.WithoutPixels(o)
-	diff := lumaDiff{Changed: true}
 	if gate != nil && len(pngBytes) > 0 {
 		if evaluated, evalErr := gate.evaluatePNG(pngBytes); evalErr == nil {
 			diff = evaluated
 		}
 	}
-	payload := discoveryObservationPayload{
-		Observation: o,
-		FrameStatus: "changed",
-		Unchanged:   !diff.Changed,
-		DirtyCells:  diff.DirtyCells,
-		DirtyBounds: diff.DirtyBounds,
-	}
+	status := "changed"
 	if !diff.Changed {
-		payload.FrameStatus = "unchanged"
+		status = "unchanged"
 	}
-	if !diff.Changed && !o.Heartbeat {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return tools.Result{Text: err.Error(), IsError: true}, diff
-		}
-		return tools.Result{Content: llm.Content{llm.TextBlock{Text: string(raw)}}}, diff
+	text := fmt.Sprintf("%s frame_status=%s dirty_cells=%d", gate.encode(o), status, diff.DirtyCells)
+	if b := diff.DirtyBounds; b != nil {
+		text += fmt.Sprintf(" dirty_bounds=%d,%d,%dx%d", b.X, b.Y, b.Width, b.Height)
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return tools.Result{Text: err.Error(), IsError: true}, diff
-	}
-	content := llm.Content{llm.TextBlock{Text: string(raw)}}
-	if len(pngBytes) > 0 {
+	content := llm.Content{llm.TextBlock{Text: text}}
+	if len(pngBytes) > 0 && (diff.Changed || o.Heartbeat) {
 		content = append(content, llm.ImageBlock{MediaType: "image/png", Data: pngBytes})
 	}
 	return tools.Result{Content: content}, diff

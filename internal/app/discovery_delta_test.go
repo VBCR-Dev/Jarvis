@@ -44,7 +44,7 @@ func TestFrameGateWithholdsOnlyFramesTheModelHas(t *testing.T) {
 		t.Fatalf("a duplicate image was sent: %d blocks", len(got))
 	}
 	text := got[0].(llm.TextBlock).Text
-	for _, want := range []string{`"verified_t":1400`, `"changed_rect":[]`, `"frame_status":"unchanged"`} {
+	for _, want := range []string{"verified_t=1400", "changed_rect=[]", "frame_status=unchanged", "[AX DELTA]"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the observation misses %s: %s", want, text)
 		}
@@ -53,6 +53,11 @@ func TestFrameGateWithholdsOnlyFramesTheModelHas(t *testing.T) {
 	heartbeat.ID, heartbeat.Heartbeat = "obs-3", true
 	if got := blocks(heartbeat); len(got) != 2 {
 		t.Fatalf("a heartbeat did not refresh the image: %d blocks", len(got))
+	}
+	// A result that never reached the model takes its tree with it.
+	gate.reset()
+	if got := blocks(unchanged); len(got) != 2 || !strings.HasPrefix(got[0].(llm.TextBlock).Text, "[AX SNAPSHOT]") {
+		t.Fatalf("a delta was sent against a tree the model does not have: %v", got[0])
 	}
 }
 

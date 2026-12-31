@@ -83,7 +83,7 @@ func TestLumaGateDiscoveryObserveSkipsUnchangedPNGAndDetectsExcursion(t *testing
 		t.Fatalf("unchanged capture content blocks = %d, want 1 (text only, no PNG)", len(res2.Content))
 	}
 	txt, ok := res2.Content[0].(llm.TextBlock)
-	if !ok || !strings.Contains(txt.Text, `"frame_status":"unchanged"`) || !strings.Contains(txt.Text, `"dirty_cells":0`) {
+	if !ok || !strings.Contains(txt.Text, "frame_status=unchanged") || !strings.Contains(txt.Text, "dirty_cells=0") {
 		t.Fatalf("unchanged payload missing status: %+v", res2.Content[0])
 	}
 	if gate.skipCount() != 1 {

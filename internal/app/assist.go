@@ -2,13 +2,13 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Jarvis/internal/axdiff"
 	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Jarvis/internal/llmrouter"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
@@ -458,13 +458,7 @@ func (a *App) assist(e *runEntry, decider DeciderConfig, childCtx context.Contex
 	}
 
 	obsCopy := capture.WithoutPixels(*observation)
-	text, err := json.Marshal(obsCopy)
-	if err != nil {
-		failure = err
-		return
-	}
-
-	contextText := string(text)
+	contextText := axdiff.EncodeCompact(obsCopy)
 	if memory := a.memoryPromptContext(ctx, appName, tenant, "recovery Back Dismiss", clean); memory != "" {
 		contextText = memory + "\n\n" + contextText
 	}

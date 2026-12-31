@@ -318,7 +318,7 @@ type Price struct {
 
 // Price table revisions recorded in the evidence.
 const (
-	GeminiPriceRevision  = "google-standard-2027-conservative-2026-09-09"
+	GeminiPriceRevision  = "google-standard-2027-conservative-cached-2026-12-30"
 	CatalogPriceRevision = "manvi-pricing-catalog-v1"
 	CustomPriceRevision  = "profile-custom-pricing"
 	CeilingPriceRevision = "jarvis-unknown-model-ceiling-v1"
@@ -327,9 +327,10 @@ const (
 )
 
 // GeminiPrices are the conservative campaign rates in nano-USD per token.
-// Cached input is charged at the full input rate and reasoning is added on top
-// of output, so a charge can only be over-stated.
-var GeminiPrices = budget.Prices{Rates: budget.Rates{Input: 1500, Output: 7500, CacheWrite: 1500, CacheRead: 1500}}
+// Cached input is charged at a quarter of the input rate, which is still above
+// Google's list price for the models served here (PriceOf takes the dearer), and
+// reasoning is added on top of output, so a charge can only be over-stated.
+var GeminiPrices = budget.Prices{Rates: budget.Rates{Input: 1500, Output: 7500, CacheWrite: 1500, CacheRead: 375}}
 
 // ceilingPrices apply to a billable model no table prices: the highest rates in
 // Manvi's catalogue. A wrong guess then ends a campaign early instead of

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jarvis verify` requires `--verifier-sha256`; `--allow-unlocked` restores the unlocked check for local debugging. Runs and `jarvis.evidence.verify` pin the verifier, contract, capability and policy digests at start and verify against them.
 - Human `set_value` and `type_text` acts are scanned by the in-process `jarvis.safety` engine and refused when it is not linked, which includes every Windows build.
 
+- Discovery and assisted recovery send the controls on the screen as compact text: one full `[AX SNAPSHOT]`, then `[AX DELTA]` results with what changed. An image the model already has is not sent again, and prompt cache hints are set for the providers that take them.
+- Cached Gemini input is charged at a quarter of the input rate (price table `google-standard-2027-conservative-cached-2026-12-30`); `jarvis.budget.get` names the table, and `cache_hit_rate` in a discovery says how much of the input was cached.
 - Observations name a tagged `surface` instead of `window`, nodes a `handle` instead of `native_path`, and the screenshot may be absent, in evidence files, `jarvis.frame.get` and run views. Evidence recorded in the old shape can still be opened by Jarvis and the workbench.
 - `jarvis.memory.purge` also rebuilds the full-text index and empties the write-ahead log; `scrubbed: false` says another process was using the database and the log may still hold deleted text.
 - The qualification bridge takes a `human_act` only by `target_id`; it no longer accepts an act spec.

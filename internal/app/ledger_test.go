@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
@@ -19,13 +20,13 @@ func TestOpenCampaignLedgerUnifiesAssistAndDiscovery(t *testing.T) {
 	if ledger.Limit() != campaignLedgerSoftCap || campaignLedgerSoftCap != 25_000_000_000 {
 		t.Fatalf("soft cap drifted: limit=%d", ledger.Limit())
 	}
-	if campaignLedgerPrices.Input != 1500 || campaignLedgerPrices.Output != 7500 {
+	if campaignLedgerPrices.Input != 1500 || campaignLedgerPrices.Output != 7500 || campaignLedgerPrices.CacheRead != 375 {
 		t.Fatalf("prices=%+v", campaignLedgerPrices)
 	}
 	if err := campaignLedgerPrices.Validate(); err != nil {
 		t.Fatalf("campaign prices cannot bound a charge: %v", err)
 	}
-	if campaignPriceRevision != "google-standard-2027-conservative-2026-09-09" {
+	if campaignPriceRevision != "google-standard-2027-conservative-cached-2026-12-30" {
 		t.Fatalf("revision=%s", campaignPriceRevision)
 	}
 }
@@ -54,6 +55,8 @@ func TestDefaultPlannerIsMeterable(t *testing.T) {
 		t.Fatal("the default planner publishes no prices")
 	} else if got, ok := pricer.PriceOf(DiscoveryModel); !ok || got != campaignLedgerPrices {
 		t.Fatalf("PriceOf = %+v, %v", got, ok)
+	} else if listed, ok := gemini.PriceOf(DiscoveryModel); !ok || got.CacheRead >= got.Input || got.CacheRead < listed.CacheRead {
+		t.Fatalf("cached input is charged at %d, list price %+v", got.CacheRead, listed)
 	}
 	if gated, ok := metered.Inner.(transport.AttemptGatedProvider); !ok || !gated.AttemptGateSupported() {
 		t.Fatal("the default planner hides the attempt gate")
