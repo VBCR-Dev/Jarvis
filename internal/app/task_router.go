@@ -158,6 +158,7 @@ func (r TaskRunRequest) discovery() DiscoveryRequest {
 		TimeoutMS:        min(r.TimeoutMS, MaxDiscoveryTimeout.Milliseconds()),
 		Mode:             r.Mode,
 		skipCatalogRoute: true,
+		skipAutoDistill:  true,
 	}
 }
 
@@ -371,6 +372,12 @@ func (a *App) collectRoutingCandidates(tenant string, binding tenantBinding) ([]
 		if strings.TrimSpace(c.Description) != "" {
 			descs = append(descs, c.Description)
 		}
+		contractPath := ""
+		if rel, relErr := companionContractRelPath(ce.ID, ce.Revision); relErr == nil {
+			if _, statErr := readBounded(a.resolve(rel), workflow.MaxArtifactBytes); statErr == nil {
+				contractPath = rel
+			}
+		}
 		out = append(out, TaskMemoryEntry{
 			Tenant:            tenant,
 			Application:       c.Application,
@@ -380,6 +387,7 @@ func (a *App) collectRoutingCandidates(tenant string, binding tenantBinding) ([]
 			Revision:          ce.Revision,
 			CapabilitySHA256:  ce.SHA256,
 			CapabilityPath:    ce.Path,
+			ContractPath:      contractPath,
 			Parameters:        c.Parameters,
 			ReadOnly:          isReadOnlyCapability(c),
 			WindowFingerprint: FingerprintFromCapability(binding.Profile.WindowTitle, c),
@@ -449,8 +457,16 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	}
 	contractPath := req.ContractPath
 	if contractPath == "" {
-		if contractPath, err = a.contractForTask(match.CapabilityID, req.Inputs); err != nil {
-			return res, err
+		if bundled, bundledErr := a.contractForTask(match.CapabilityID, req.Inputs); bundledErr == nil {
+			contractPath = bundled
+		} else if match.Entry.ContractPath != "" {
+			if _, readErr := readBounded(a.resolve(match.Entry.ContractPath), workflow.MaxArtifactBytes); readErr == nil {
+				contractPath = match.Entry.ContractPath
+			} else {
+				return res, fmt.Errorf("%w (companion contract %s unreadable: %v)", bundledErr, match.Entry.ContractPath, readErr)
+			}
+		} else {
+			return res, bundledErr
 		}
 	}
 	prog, err := a.Compile(match.CapabilityPath)
