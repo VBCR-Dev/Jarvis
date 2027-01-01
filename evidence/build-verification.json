@@ -1,9 +1,8 @@
 {
   "schema_version": 1,
-  "recorded_date": "2026-12-31",
-  "platform": "darwin/arm64",
-  "jarvis_source_revision": "1eaf987dadafddba69aabab7178892c3d1082956",
-  "jarvis_source_scope": "Only the upstream revisions and the upstream.lock.json entry are refreshed to match the current lockfile. The build/* digests and the checks below were recorded on 2026-09-09 at this source revision against earlier pins (Manvi 4818dc2, DevCouncil 4ccadc6) and have not been re-run; release archives are generated and attested per tag by release.yml.",
+  "recorded_date": "2027-01-01",
+  "platform": "linux/amd64",
+  "jarvis_source_revision": "3b88dffbf7e8aecec7dc8e7255d2af4e1ff77f53",
   "upstream": {
     "manvi": "ed7db3a0816791a066611cd3816a3cae0a93cc43",
     "devcouncil": "14a8fe710f90b4392aa60ba48d9d58b49196d5c6",
@@ -12,144 +11,53 @@
   "files": [
     {
       "path": "build/jarvis",
-      "sha256": "859f6596b17d608c3a7ab07958cff7f479e362d37671670361f1e25cd52f5a4c"
+      "sha256": "68556b43ab33ce17a47ffc5fe625df0e75a83fabd62cc105876a57a1aff67bea",
+      "bytes": 36770432
     },
     {
       "path": "build/jarvis-bank",
-      "sha256": "f8ba7ed94bb164223653e6cea1d81085e74368d5363ef0caefcfef367ee2f2d4"
+      "sha256": "13c3821fa1672bf340e59ae9fa6b11953ad1f359dc7843aa626b0d1d192fadf6",
+      "bytes": 343373712
     },
     {
       "path": "build/jarvis-workbench",
-      "sha256": "c5329204bffeac7d59230001b5bd7b2ae6a47d9ad56272b7cdfd0b93bc3053cd"
+      "sha256": "64d967ed0f4037aa17acbd78ab0e5ff57f1f9ffdd742469a5805c987067bfaec",
+      "bytes": 368491856
     },
     {
       "path": "build/manvi-desktop",
-      "sha256": "48af525f0e8cc659efbeadbf589b857d3f9258cb3b7ce7ad9a376522dd018214"
+      "sha256": "78880ebbf098eebc72ba841af12a6671e3e81f3a63af391a5868b8afbe7584a8",
+      "bytes": 111831296
     },
     {
       "path": "build/dcverify",
-      "sha256": "1711f07f47af8508775d0b76e863eb90a04bf73501b20d6d45675c86c2433fab"
+      "sha256": "72179d65fb574aef59c523a0790f9c1a7d570bb17fc210eebcd872dd63b18527",
+      "bytes": 29466200
     },
     {
-      "path": "build/jarvis-qualify",
-      "sha256": "f437421c23bf7c1df52de162a78ba240100957fdbeda52cffa0ca0ded6c9cc25"
+      "path": "build/dc-compat",
+      "sha256": "eeb41dbf57864d9bbfcea578f3bd18335abb04b2bf4e8c782b9b2dffbdb546cb",
+      "bytes": 7532936
     },
     {
       "path": "build/upstream/Manvi.bundle",
-      "sha256": "ab172f1f4443a2f15b8f646dde6b339c7160be41ce492917a0fd17c3fd224f1e"
+      "sha256": "82a4ca500039c2657b39f5123ffce176b5652b45a7a26062dfd7827ef87508c4",
+      "bytes": 50392203
     },
     {
       "path": "build/upstream/DevCouncil.bundle",
-      "sha256": "0ba17be68ad1d89ae2f6cd96f4b69ef928ac2415851aefc252f08afafbb1635f"
+      "sha256": "2edb0b4d887c0b96648db38f2ee1c9119d0e6f0edcac043c950617b98f87358b",
+      "bytes": 81554669
+    },
+    {
+      "path": "build/upstream/gusset.bundle",
+      "sha256": "42082cb1f090db156e2b43909e2a777fba10c593561e76ff96939b814297cbfc",
+      "bytes": 5154238
     },
     {
       "path": "upstream.lock.json",
       "sha256": "994ca07a79cefb3d2ab14555c36b4becea9180567d74a0782f8a3bc47de5475b",
       "bytes": 434
     }
-  ],
-  "checks": [
-    {
-      "command": "go test ./...",
-      "workspace": "Pinned Manvi/manvi",
-      "status": "passed",
-      "tested_packages": 50
-    },
-    {
-      "command": "go run ./cmd/dev build --manvi PINNED_MANVI --devcouncil PINNED_DEVCOUNCIL",
-      "status": "passed"
-    },
-    {
-      "command": "go run ./cmd/dev test --manvi PINNED_MANVI --devcouncil PINNED_DEVCOUNCIL",
-      "status": "passed",
-      "scope": "Jarvis Go; Manvi workflow, computer, budget, session, tools, replay, Gemini, transport, agent and serve; both Rust workspaces; evidence and verifier tests; offline dependency boundaries"
-    },
-    {
-      "command": "go test -race ./...",
-      "workspace": "Jarvis",
-      "status": "passed"
-    },
-    {
-      "command": "go vet ./...",
-      "workspace": "Jarvis",
-      "status": "passed"
-    },
-    {
-      "command": "cargo test --locked --workspace",
-      "workspace": "Jarvis/desktop",
-      "status": "passed",
-      "passed": 58,
-      "ignored": 1
-    },
-    {
-      "command": "cargo test -p jarvis-workbench real_backend_handshake_catalog_and_compiler_error -- --ignored --nocapture",
-      "status": "passed",
-      "scope": "Real backend, compiler, catalog, asynchronous failure jobs and native visual fixture; no input or provider"
-    },
-    {
-      "command": "cargo test --locked --workspace",
-      "workspace": "Manvi/native",
-      "status": "passed",
-      "passed": 40
-    },
-    {
-      "command": "cargo clippy --locked --workspace --all-targets -- -D warnings",
-      "workspaces": [
-        "Jarvis/desktop",
-        "Manvi/native"
-      ],
-      "status": "passed"
-    },
-    {
-      "command": "cargo fmt --all -- --check",
-      "workspaces": [
-        "Jarvis/desktop",
-        "Manvi/native"
-      ],
-      "status": "passed"
-    },
-    {
-      "command": "cargo check --locked -p manvi-desktop --target aarch64-pc-windows-msvc",
-      "status": "passed",
-      "runtime": false
-    },
-    {
-      "command": "cargo check --locked -p manvi-desktop --target aarch64-unknown-linux-gnu",
-      "status": "passed",
-      "runtime": false
-    },
-    {
-      "command": "GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/jarvis",
-      "status": "passed",
-      "runtime": false
-    },
-    {
-      "command": "GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/jarvis",
-      "status": "passed",
-      "runtime": false
-    },
-    {
-      "command": "DEVC_COUNCIL_EVIDENCE_ROOT=PINNED_DEVCOUNCIL go test ./devcouncil -run TestEvidenceRustCompatibility -count=1",
-      "status": "passed"
-    },
-    {
-      "command": "go run ./cmd/dev bundle-sources --manvi PINNED_MANVI --devcouncil PINNED_DEVCOUNCIL",
-      "status": "passed",
-      "scope": "Verified Git bundles"
-    },
-    {
-      "command": "GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off /installed/go1.26.6/bin/go run ./cmd/dev bootstrap",
-      "status": "passed",
-      "scope": "Fresh actual checkouts restored from local Git bundles, followed by check-pins. The system Go launcher initially failed because disabling the checksum database prevents automatic toolchain acquisition; invoking installed Go 1.26.6 fixed the setup."
-    }
-  ],
-  "native_qualification": "Separate campaign reports bind their own executable hashes; build checks are not desktop qualification.",
-  "open_gates": [
-    "Live Gemini multimodal continuation and assisted recovery",
-    "Genuine human-approved creation, takeover, visual click and post-commit fault campaigns",
-    "Workbench Accessibility and Screen Recording permissions",
-    "Linux refreshed runtime blocked by UTM startup crash",
-    "Windows runtime deferred by user",
-    "Continuous external-input monitoring and Windows/X11 listener implementation"
   ]
 }
