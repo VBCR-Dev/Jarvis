@@ -199,3 +199,139 @@ func TestCatalogRouteThatDriftsStopsAndIsRemembered(t *testing.T) {
 		t.Fatalf("drifted = %v, %v", drifted, err)
 	}
 }
+
+func TestSemanticWaitForAndWaitGoneWakeEarlyAndSkipOnTimeout(t *testing.T) {
+	t.Run("wait_for wakes early on AXWakeup push", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, true)
+		provider := lineTurns(
+			StreamLineTurn{Chunks: []string{"wait_for \"Approved\" 4000\n", searchLine}},
+			StreamLineTurn{Chunks: []string{"ok\n"}},
+		)
+		r := newLineRun(t, desktop, provider, nil)
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			desktop.mu.Lock()
+			v := "Approved"
+			desktop.nodes[4].Value = &v
+			obs := desktop.snapshotLocked(r.exec.session)
+			ch := desktop.axCh
+			desktop.mu.Unlock()
+			ch <- obs
+		}()
+		start := time.Now()
+		if _, _, err := r.run(context.Background(), "wait for approval then search"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("wait_for did not wake early on AX push: took %v", elapsed)
+		}
+		if got := desktop.acted(); len(got) != 1 || got[0].TargetID != "n-search" {
+			t.Fatalf("trailing command after wait_for did not run: %+v", got)
+		}
+	})
+
+	t.Run("wait_gone wakes early on bounded capture fallback", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		loading := "Loading..."
+		desktop.nodes[4].Value = &loading
+		provider := lineTurns(
+			StreamLineTurn{Chunks: []string{"wait_gone \"Loading...\" 4000\n", searchLine}},
+			StreamLineTurn{Chunks: []string{"ok\n"}},
+		)
+		r := newLineRun(t, desktop, provider, nil)
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			desktop.mu.Lock()
+			done := "Ready"
+			desktop.nodes[4].Value = &done
+			desktop.mu.Unlock()
+		}()
+		start := time.Now()
+		if _, _, err := r.run(context.Background(), "wait for spinner to vanish then search"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("wait_gone did not wake early on fallback capture: took %v", elapsed)
+		}
+		if got := desktop.acted(); len(got) != 1 || got[0].TargetID != "n-search" {
+			t.Fatalf("trailing command after wait_gone did not run: %+v", got)
+		}
+	})
+
+	t.Run("wait_timeout sets skip and aborts trailing batched commands", func(t *testing.T) {
+		desktop := newFakeStreamingDesktop(t, false)
+		provider := lineTurns(
+			StreamLineTurn{Chunks: []string{"wait_for \"NeverAppears\" 60\n", searchLine}},
+			StreamLineTurn{Chunks: []string{"ok\n"}},
+		)
+		r := newLineRun(t, desktop, provider, nil)
+		if _, _, err := r.run(context.Background(), "wait then search"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if got := desktop.acted(); len(got) != 0 {
+			t.Fatalf("trailing command ran after wait_timeout: %+v", got)
+		}
+		history, err := json.Marshal(provider.Requests()[1].Messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(history), "wait_timeout") || !strings.Contains(string(history), "not run") {
+			t.Fatalf("expected wait_timeout and skipped trailing line in history: %s", history)
+		}
+	})
+}
+
+func TestActBatchRejectsMalformedMultiCallBeforeAnyStepRuns(t *testing.T) {
+	desktop := newFakeStreamingDesktop(t, false)
+	provider := &structuredReplayProvider{
+		name:  ProviderAnthropic,
+		model: "claude-opus-5-6",
+		responses: []llm.Response{
+			{
+				StopReason: llm.StopToolUse,
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "bad-1",
+							Name:      "act_batch",
+							Arguments: json.RawMessage(`{"steps":["step {\"kind\":\"press\",\"name\":\"Search\",\"rationale\":\"Search button\",\"stability\":\"semantic\"}"]}`),
+						},
+						llm.ToolCallBlock{
+							ID:        "bad-2",
+							Name:      "finish",
+							Arguments: json.RawMessage(`{"answer":"done"}`),
+						},
+					},
+				},
+			},
+			{
+				StopReason: llm.StopToolUse,
+				Message: llm.Message{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{
+							ID:        "dup-1",
+							Name:      "act_batch",
+							Arguments: json.RawMessage(`{"steps":["observe"],"steps":["step {\"kind\":\"press\",\"name\":\"Search\",\"rationale\":\"Search button\",\"stability\":\"semantic\"}"]}`),
+						},
+					},
+				},
+			},
+			{
+				StopReason: llm.StopEndTurn,
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}},
+				},
+			},
+		},
+	}
+	r := newLineRun(t, desktop, provider, nil)
+	if _, _, err := r.run(context.Background(), "search with opus"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := desktop.acted(); len(got) != 0 {
+		t.Fatalf("actions executed despite multi-call / duplicate-key rejection: %+v", got)
+	}
+}

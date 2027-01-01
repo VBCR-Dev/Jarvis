@@ -58,7 +58,7 @@ func discoverySystemPrompt(revision string) string {
 		"Never claim dispatch proves business success. Human approvals are external; never ask tools to bypass them.",
 		"Publish only after fresh observation confirms the result. Output names must be unique.",
 		"Instead of a tool call you may write one command per line as plain text; each line runs as soon as it is complete and its result comes back as a tool result.",
-		"The commands are: observe | step {desktop_step arguments as one-line JSON} | publish {capability_publish arguments as one-line JSON} | click X Y (screenshot pixels, resolved to the named control there) | wait MILLISECONDS | done.",
+		"The commands are: observe | step {desktop_step arguments as one-line JSON} | publish {capability_publish arguments as one-line JSON} | click X Y (screenshot pixels, resolved to the named control there) | wait MILLISECONDS | wait_for \"text\" [MS] | wait_gone \"text\" [MS] | done.",
 		"After a command fails, the later lines of the same answer are not run. Never send one action both as a line and as a tool call.",
 		"schema_version stays 1. Prompt revision: " + revision,
 	}, " ")
