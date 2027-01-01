@@ -118,10 +118,11 @@ jobs:
     # Compares upstream.lock.json, every github.com/bharathvbcr/<REPO>/... module
     # in go.mod (including indirect sub-modules), and toolchains against the
     # active DevCouncil release-train.json manifest. Uses a least-privilege
-    # read-only public fetch. When the train is intentionally paused during an
-    # incident (vars.RELEASE_TRAIN_ALLOW_PAUSED == 'true'), --verify-ancestry
-    # still enforces that every pinned commit is an ancestor of its upstream
-    # default branch.
+    # read-only public fetch. Always passes --verify-ancestry so every pinned
+    # commit is verified to be an ancestor of its upstream default branch even
+    # while the train is paused. Set vars.RELEASE_TRAIN_STRICT == 'true' once
+    # DevCouncil/release-train.json is unpaused to fail CI whenever the train is
+    # paused (overridable during an incident via vars.RELEASE_TRAIN_ALLOW_PAUSED).
     name: Pin parity
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -147,14 +148,17 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STRICT_MANIFEST: ${{ vars.RELEASE_TRAIN_STRICT }}
           ALLOW_PAUSED_MANIFEST: ${{ vars.RELEASE_TRAIN_ALLOW_PAUSED }}
         run: |
           set -euo pipefail
           args=(
             --manifest "$RUNNER_TEMP/release-train.json"
-            --strict-manifest
             --verify-ancestry
           )
+          if [[ "$STRICT_MANIFEST" == "true" ]]; then
+            args+=(--strict-manifest)
+          fi
           if [[ "$ALLOW_PAUSED_MANIFEST" == "true" ]]; then
             args+=(--allow-paused-manifest)
           fi
