@@ -546,6 +546,13 @@ func (a *App) RunTaskWatched(ctx context.Context, req TaskRunRequest, watch Task
 	if err := a.taskMemory.SetDrifted(match.Entry, true); err != nil {
 		drift = errors.Join(drift, err)
 	}
+	a.recordReplayDriftTelemetry(ctx, HintKey{
+		Application:      binding.Profile.Application,
+		Tenant:           req.Tenant,
+		CapabilityID:     match.CapabilityID,
+		Revision:         match.Revision,
+		CapabilitySHA256: match.Entry.CapabilitySHA256,
+	}, binding.Profile.Application, req.Tenant, view, computer.PrivacyPolicy{})
 	if req.Unattended {
 		return res, fmt.Errorf("%w; an unattended task is not discovered again, because its steps would run without approval", drift)
 	}

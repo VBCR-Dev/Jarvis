@@ -65,16 +65,28 @@ type QuirkRecord struct {
 	DecayAt     time.Time `json:"decay_at,omitempty"`
 }
 
+// SelectorOutcome records a single selector hit, fallback hit, or failure
+// observation for selector_stats accounting and drift quirk derivation.
+type SelectorOutcome struct {
+	Target        string
+	StrategyIndex uint64
+	Fallback      bool
+	Failed        bool
+	Kind          string
+	Reason        string
+}
+
 // RunIngestion bundles all sanitized artifacts from a finished run to persist
 // atomically into SQLite.
 type RunIngestion struct {
-	Profile     *ProfileRecord
-	Run         RunRecord
-	Frames      []FrameSnapshot
-	LocatorHits []evidence.LocatorHit
-	Recoveries  []evidence.RecoveryApplied
-	Quirks      []QuirkRecord
-	Guard       WriteGuard
+	Profile          *ProfileRecord
+	Run              RunRecord
+	Frames           []FrameSnapshot
+	LocatorHits      []evidence.LocatorHit
+	SelectorOutcomes []SelectorOutcome
+	Recoveries       []evidence.RecoveryApplied
+	Quirks           []QuirkRecord
+	Guard            WriteGuard
 }
 
 // UpsertProfile records or updates a reviewed desktop profile in app_profiles.
@@ -202,6 +214,17 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 			return err
 		}
 	}
+	for _, o := range in.SelectorOutcomes {
+		if err := in.Guard.ValidateText("selector.target", o.Target); err != nil {
+			return err
+		}
+		if err := in.Guard.ValidateText("selector.kind", o.Kind); err != nil {
+			return err
+		}
+		if err := in.Guard.ValidateText("selector.reason", o.Reason); err != nil {
+			return err
+		}
+	}
 	quirks := append([]QuirkRecord(nil), in.Quirks...)
 	for _, rec := range in.Recoveries {
 		cue := fmt.Sprintf("recovery:%s", rec.ID)
@@ -216,22 +239,29 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 			SourceRunID: in.Run.RunID,
 		})
 	}
-	// Derive drift quirks from fallback strategy hits (StrategyIndex > 0).
+	// Derive drift quirks from fallback strategy hits and selector failures.
 	seenDrift := map[string]bool{}
+	for _, q := range quirks {
+		if q.Kind == "drift" && q.Cue != "" {
+			seenDrift[q.Cue] = true
+		}
+	}
 	for _, h := range in.LocatorHits {
-		if h.StrategyIndex > 0 && h.Target != "" && !seenDrift[h.Target] {
-			seenDrift[h.Target] = true
+		cue := fmt.Sprintf("drift:%s", h.Target)
+		if h.StrategyIndex > 0 && h.Target != "" && !seenDrift[cue] {
+			seenDrift[cue] = true
 			quirks = append(quirks, QuirkRecord{
 				Application: in.Run.Application,
 				Tenant:      in.Run.Tenant,
 				Kind:        "drift",
-				Cue:         fmt.Sprintf("drift:%s", h.Target),
+				Cue:         cue,
 				Description: fmt.Sprintf("Target %q required fallback strategy rung %d; primary selector may have drifted.", h.Target, h.StrategyIndex),
 				Confidence:  0.70,
 				SourceRunID: in.Run.RunID,
 			})
 		}
 	}
+	quirks = appendDriftQuirksFromOutcomes(quirks, seenDrift, in.Run.Application, in.Run.Tenant, in.Run.RunID, in.SelectorOutcomes)
 	for i := range quirks {
 		if err := validateQuirk(&quirks[i], in.Guard); err != nil {
 			return err
@@ -302,7 +332,7 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 		return fmt.Errorf("upsert runs: %w", err)
 	}
 
-	if len(in.LocatorHits) > 0 {
+	if len(in.LocatorHits) > 0 || len(in.SelectorOutcomes) > 0 {
 		seenAt := finishedAt.UTC().Format(timeLayout)
 		for _, h := range in.LocatorHits {
 			if h.Target == "" {
@@ -312,24 +342,12 @@ func (s *Store) IngestRun(ctx context.Context, in RunIngestion) error {
 			if h.StrategyIndex > 0 {
 				fallbackInc = 1
 			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO selector_stats (
-					application, tenant, target, strategy_index,
-					hits, fallback_hits, failures, reliability_score,
-					last_run_id, last_seen_at
-				) VALUES (?, ?, ?, ?, 1, ?, 0, ?, ?, ?)
-				ON CONFLICT(application, tenant, target, strategy_index) DO UPDATE SET
-					hits = selector_stats.hits + 1,
-					fallback_hits = selector_stats.fallback_hits + excluded.fallback_hits,
-					reliability_score = CAST(selector_stats.hits + 1 - (selector_stats.fallback_hits + excluded.fallback_hits) * 0.25 AS REAL)
-						/ CAST(selector_stats.hits + 1 + selector_stats.failures AS REAL),
-					last_run_id = excluded.last_run_id,
-					last_seen_at = excluded.last_seen_at
-			`,
-				in.Run.Application, in.Run.Tenant, h.Target, int64(h.StrategyIndex),
-				fallbackInc, initialReliability(h.StrategyIndex),
-				in.Run.RunID, seenAt,
-			); err != nil {
+			if err := upsertSelectorStatTx(ctx, tx, in.Run.Application, in.Run.Tenant, h.Target, h.StrategyIndex, 1, fallbackInc, 0, in.Run.RunID, seenAt); err != nil {
+				return fmt.Errorf("upsert selector_stats: %w", err)
+			}
+		}
+		for _, o := range in.SelectorOutcomes {
+			if err := upsertSelectorOutcomeTx(ctx, tx, in.Run.Application, in.Run.Tenant, in.Run.RunID, seenAt, o); err != nil {
 				return fmt.Errorf("upsert selector_stats: %w", err)
 			}
 		}
@@ -421,6 +439,170 @@ func (s *Store) ingestFrameBatch(ctx context.Context, run RunRecord, frames []Fr
 		return fmt.Errorf("prune bounded tables: %w", err)
 	}
 	return tx.Commit()
+}
+
+// RecordSelectorOutcomes atomically persists standalone selector telemetry
+// (such as App.Drift checks or replay drift pauses) into selector_stats and
+// app_quirks while enforcing bounded per-application caps.
+func (s *Store) RecordSelectorOutcomes(ctx context.Context, application, tenant, runID string, outcomes []SelectorOutcome, quirks []QuirkRecord, guard WriteGuard) error {
+	application = strings.TrimSpace(application)
+	tenant = strings.TrimSpace(tenant)
+	if application == "" || tenant == "" {
+		return errors.New("application and tenant are required for selector telemetry")
+	}
+	if len(outcomes) == 0 && len(quirks) == 0 {
+		return nil
+	}
+	for field, val := range map[string]string{
+		"selector.application": application,
+		"selector.tenant":      tenant,
+	} {
+		if err := guard.ValidateText(field, val); err != nil {
+			return err
+		}
+	}
+	if err := (WriteGuard{}).ValidateText("selector.run_id", runID); err != nil {
+		return err
+	}
+	for _, o := range outcomes {
+		if err := guard.ValidateText("selector.target", o.Target); err != nil {
+			return err
+		}
+		if err := guard.ValidateText("selector.kind", o.Kind); err != nil {
+			return err
+		}
+		if err := guard.ValidateText("selector.reason", o.Reason); err != nil {
+			return err
+		}
+	}
+	allQuirks := append([]QuirkRecord(nil), quirks...)
+	seenDrift := map[string]bool{}
+	for _, q := range allQuirks {
+		if q.Kind == "drift" && q.Cue != "" {
+			seenDrift[q.Cue] = true
+		}
+	}
+	allQuirks = appendDriftQuirksFromOutcomes(allQuirks, seenDrift, application, tenant, runID, outcomes)
+	for i := range allQuirks {
+		if err := validateQuirk(&allQuirks[i], guard); err != nil {
+			return err
+		}
+	}
+
+	seenAt := time.Now().UTC().Format(timeLayout)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, o := range outcomes {
+		if err := upsertSelectorOutcomeTx(ctx, tx, application, tenant, runID, seenAt, o); err != nil {
+			return fmt.Errorf("upsert selector_stats: %w", err)
+		}
+	}
+	for _, q := range allQuirks {
+		if _, err := upsertQuirkTx(ctx, tx, q); err != nil {
+			return fmt.Errorf("upsert quirk: %w", err)
+		}
+	}
+	if err := pruneSelectorsTx(ctx, tx, application); err != nil {
+		return fmt.Errorf("prune selector_stats: %w", err)
+	}
+	if err := pruneQuirksTx(ctx, tx, application); err != nil {
+		return fmt.Errorf("prune app_quirks: %w", err)
+	}
+	return tx.Commit()
+}
+
+func appendDriftQuirksFromOutcomes(quirks []QuirkRecord, seenDrift map[string]bool, application, tenant, runID string, outcomes []SelectorOutcome) []QuirkRecord {
+	for _, o := range outcomes {
+		if o.Target == "" {
+			continue
+		}
+		cue := fmt.Sprintf("drift:%s", o.Target)
+		if seenDrift[cue] {
+			continue
+		}
+		if o.Failed {
+			seenDrift[cue] = true
+			desc := fmt.Sprintf("Target %q selector rung %d failed", o.Target, o.StrategyIndex)
+			if o.Kind != "" {
+				desc += fmt.Sprintf(" (%s)", o.Kind)
+			}
+			if o.Reason != "" {
+				desc += ": " + o.Reason
+			}
+			desc += "."
+			quirks = append(quirks, QuirkRecord{
+				Application: application,
+				Tenant:      tenant,
+				Kind:        "drift",
+				Cue:         cue,
+				Description: desc,
+				Confidence:  0.80,
+				SourceRunID: runID,
+			})
+		} else if o.Fallback || o.StrategyIndex > 0 {
+			seenDrift[cue] = true
+			quirks = append(quirks, QuirkRecord{
+				Application: application,
+				Tenant:      tenant,
+				Kind:        "drift",
+				Cue:         cue,
+				Description: fmt.Sprintf("Target %q required fallback strategy rung %d; primary selector may have drifted.", o.Target, o.StrategyIndex),
+				Confidence:  0.70,
+				SourceRunID: runID,
+			})
+		}
+	}
+	return quirks
+}
+
+func upsertSelectorOutcomeTx(ctx context.Context, tx *sql.Tx, application, tenant, runID, seenAt string, o SelectorOutcome) error {
+	if o.Target == "" {
+		return nil
+	}
+	if o.Failed {
+		return upsertSelectorStatTx(ctx, tx, application, tenant, o.Target, o.StrategyIndex, 0, 0, 1, runID, seenAt)
+	}
+	fallbackInc := 0
+	if o.Fallback || o.StrategyIndex > 0 {
+		fallbackInc = 1
+	}
+	return upsertSelectorStatTx(ctx, tx, application, tenant, o.Target, o.StrategyIndex, 1, fallbackInc, 0, runID, seenAt)
+}
+
+func upsertSelectorStatTx(ctx context.Context, tx *sql.Tx, application, tenant, target string, strategyIndex uint64, hitsInc, fallbackInc, failInc int, runID, seenAt string) error {
+	initScore := 0.0
+	if hitsInc > 0 {
+		initScore = initialReliability(strategyIndex)
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO selector_stats (
+			application, tenant, target, strategy_index,
+			hits, fallback_hits, failures, reliability_score,
+			last_run_id, last_seen_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(application, tenant, target, strategy_index) DO UPDATE SET
+			hits = selector_stats.hits + excluded.hits,
+			fallback_hits = selector_stats.fallback_hits + excluded.fallback_hits,
+			failures = selector_stats.failures + excluded.failures,
+			reliability_score = MAX(0.0, CAST(selector_stats.hits + excluded.hits - (selector_stats.fallback_hits + excluded.fallback_hits) * 0.25 AS REAL)
+				/ CAST(selector_stats.hits + excluded.hits + selector_stats.failures + excluded.failures AS REAL)),
+			last_run_id = CASE
+				WHEN excluded.last_run_id != '' THEN excluded.last_run_id
+				ELSE selector_stats.last_run_id
+			END,
+			last_seen_at = excluded.last_seen_at
+	`,
+		application, tenant, target, int64(strategyIndex),
+		hitsInc, fallbackInc, failInc, initScore,
+		runID, seenAt,
+	)
+	return err
 }
 
 func initialReliability(strategyIndex uint64) float64 {
@@ -548,7 +730,21 @@ func pruneBoundedTx(ctx context.Context, tx *sql.Tx, application string) error {
 	`, application, DefaultMaxNodesPerApp); err != nil {
 		return err
 	}
+	if err := pruneSelectorsTx(ctx, tx, application); err != nil {
+		return err
+	}
 	return pruneQuirksTx(ctx, tx, application)
+}
+
+func pruneSelectorsTx(ctx context.Context, tx *sql.Tx, application string) error {
+	_, err := tx.ExecContext(ctx, `
+		DELETE FROM selector_stats WHERE rowid IN (
+			SELECT rowid FROM selector_stats WHERE application = ?
+			ORDER BY last_seen_at DESC, (hits + failures) DESC, target ASC, strategy_index ASC
+			LIMIT -1 OFFSET ?
+		)
+	`, application, DefaultMaxSelectorsPerApp)
+	return err
 }
 
 func pruneQuirksTx(ctx context.Context, tx *sql.Tx, application string) error {

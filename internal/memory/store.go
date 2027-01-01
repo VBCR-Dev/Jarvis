@@ -42,6 +42,9 @@ const (
 	// DefaultMaxQuirksPerApp caps stored quirk rows per application.
 	DefaultMaxQuirksPerApp = 1000
 
+	// DefaultMaxSelectorsPerApp caps stored selector_stats rows per application.
+	DefaultMaxSelectorsPerApp = 2000
+
 	// DefaultQuirkTTL is the default decay horizon for auto-recorded quirks.
 	DefaultQuirkTTL = 30 * 24 * time.Hour
 

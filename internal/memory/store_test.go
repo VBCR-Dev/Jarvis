@@ -479,3 +479,189 @@ func TestARunIsRecordedEvenWhenItsFramesAreNot(t *testing.T) {
 		t.Fatalf("runs = %+v (%v), nodes = %d", list, listErr, nodes)
 	}
 }
+
+func TestSelectorFailureAccountingAndReliabilityScore(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	// Run 1: 2 primary hits and 1 failure on "search" rung 0 -> score = 2/3.
+	if err := store.IngestRun(ctx, RunIngestion{
+		Run: RunRecord{RunID: "run-1", Application: "jarvis-bank", Tenant: "north", Kind: "replay", Phase: "completed", Finished: true},
+		SelectorOutcomes: []SelectorOutcome{
+			{Target: "search", StrategyIndex: 0, Kind: "hit"},
+			{Target: "search", StrategyIndex: 0, Kind: "hit"},
+			{Target: "search", StrategyIndex: 0, Failed: true, Kind: "observe_failed", Reason: "timeout"},
+		},
+	}); err != nil {
+		t.Fatalf("IngestRun: %v", err)
+	}
+
+	// Standalone drift failure on "balance" rung 0 -> 0 hits, 1 failure, score = 0.0.
+	if err := store.RecordSelectorOutcomes(ctx, "jarvis-bank", "north", "drift-1", []SelectorOutcome{
+		{Target: "balance", StrategyIndex: 0, Failed: true, Kind: "drift_missing", Reason: "missing"},
+	}, nil, WriteGuard{}); err != nil {
+		t.Fatalf("RecordSelectorOutcomes: %v", err)
+	}
+
+	stats, err := store.ListSelectors(ctx, SelectorFilter{Application: "jarvis-bank", Tenant: "north"})
+	if err != nil {
+		t.Fatalf("ListSelectors: %v", err)
+	}
+	byTarget := map[string]SelectorStat{}
+	for _, st := range stats {
+		byTarget[st.Target] = st
+	}
+	search, ok := byTarget["search"]
+	if !ok {
+		t.Fatalf("missing search selector stat: %+v", stats)
+	}
+	if search.Hits != 2 || search.Failures != 1 {
+		t.Fatalf("search hits=%d failures=%d, want 2 and 1", search.Hits, search.Failures)
+	}
+	if search.ReliabilityScore < 0.66 || search.ReliabilityScore > 0.67 {
+		t.Fatalf("search reliability_score = %f, want ~0.667", search.ReliabilityScore)
+	}
+	balance, ok := byTarget["balance"]
+	if !ok {
+		t.Fatalf("missing balance selector stat: %+v", stats)
+	}
+	if balance.Hits != 0 || balance.Failures != 1 || balance.ReliabilityScore != 0 {
+		t.Fatalf("balance stat = %+v, want hits=0 failures=1 score=0", balance)
+	}
+
+	// Verify drift quirks were recorded for both failed targets.
+	res, err := store.QueryContext(ctx, QueryOptions{Application: "jarvis-bank", Tenant: "north"})
+	if err != nil {
+		t.Fatalf("QueryContext: %v", err)
+	}
+	driftCues := map[string]bool{}
+	for _, q := range res.Quirks {
+		if q.Kind == "drift" {
+			driftCues[q.Cue] = true
+		}
+	}
+	if !driftCues["drift:search"] || !driftCues["drift:balance"] {
+		t.Fatalf("expected drift quirks for search and balance, got %+v", res.Quirks)
+	}
+}
+
+func TestListSelectorsAndFormatPromptContextFilterDegraded(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	// Healthy selector: 3 hits, 1 failure -> 0.75.
+	// Degraded selector: 1 hit, 3 failures -> 0.25.
+	if err := store.RecordSelectorOutcomes(ctx, "jarvis-bank", "north", "run-filter", []SelectorOutcome{
+		{Target: "healthy_btn", StrategyIndex: 0, Kind: "hit"},
+		{Target: "healthy_btn", StrategyIndex: 0, Kind: "hit"},
+		{Target: "healthy_btn", StrategyIndex: 0, Kind: "hit"},
+		{Target: "healthy_btn", StrategyIndex: 0, Failed: true, Kind: "observe_failed"},
+		{Target: "broken_btn", StrategyIndex: 0, Kind: "hit"},
+		{Target: "broken_btn", StrategyIndex: 0, Failed: true, Kind: "missing"},
+		{Target: "broken_btn", StrategyIndex: 0, Failed: true, Kind: "missing"},
+		{Target: "broken_btn", StrategyIndex: 0, Failed: true, Kind: "missing"},
+	}, nil, WriteGuard{}); err != nil {
+		t.Fatal(err)
+	}
+
+	filtered, err := store.ListSelectors(ctx, SelectorFilter{
+		Application:    "jarvis-bank",
+		Tenant:         "north",
+		MinReliability: DefaultMinPromptSelectorReliability,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered) != 1 || filtered[0].Target != "healthy_btn" {
+		t.Fatalf("filtered selectors = %+v, want only healthy_btn", filtered)
+	}
+
+	// FormatPromptContext also filters out degraded selectors even if passed unfiltered.
+	all, err := store.ListSelectors(ctx, SelectorFilter{Application: "jarvis-bank", Tenant: "north"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := FormatPromptContext(ContextResult{
+		Application: "jarvis-bank",
+		Tenant:      "north",
+		Selectors:   all,
+	}, 0)
+	if !strings.Contains(prompt, "target=healthy_btn") || !strings.Contains(prompt, "failures=1") {
+		t.Fatalf("prompt missing healthy selector or failure count:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "target=broken_btn") {
+		t.Fatalf("prompt leaked degraded selector:\n%s", prompt)
+	}
+
+	// When only degraded selectors are present with no quirks or UI paths, return "".
+	emptyPrompt := FormatPromptContext(ContextResult{
+		Application: "jarvis-bank",
+		Tenant:      "north",
+		Selectors:   []SelectorStat{{Target: "broken_btn", Hits: 0, Failures: 2, ReliabilityScore: 0.0}},
+	}, 0)
+	if emptyPrompt != "" {
+		t.Fatalf("expected empty prompt for degraded-only context, got:\n%s", emptyPrompt)
+	}
+}
+
+func TestPruneBoundedTxCapsSelectorsPerApp(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	// Seed DefaultMaxSelectorsPerApp + 25 rows for app-a and 3 rows for app-b.
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Add(-time.Hour)
+	for i := 0; i < DefaultMaxSelectorsPerApp+25; i++ {
+		seenAt := base.Add(time.Duration(i) * time.Millisecond).Format(timeLayout)
+		if err := upsertSelectorStatTx(ctx, tx, "app-a", "north", fmt.Sprintf("target-%04d", i), 0, 1, 0, 0, "run-seed", seenAt); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		seenAt := base.Format(timeLayout)
+		if err := upsertSelectorStatTx(ctx, tx, "app-b", "north", fmt.Sprintf("other-%d", i), 0, 1, 0, 0, "run-seed", seenAt); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger pruneBoundedTx via IngestRun for app-a.
+	if err := store.IngestRun(ctx, RunIngestion{
+		Run: RunRecord{RunID: "run-prune", Application: "app-a", Tenant: "north", Kind: "replay", Phase: "completed", Finished: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var countA, countB int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM selector_stats WHERE application = 'app-a'`).Scan(&countA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM selector_stats WHERE application = 'app-b'`).Scan(&countB); err != nil {
+		t.Fatal(err)
+	}
+	if countA != DefaultMaxSelectorsPerApp {
+		t.Fatalf("app-a selector_stats count = %d, want %d", countA, DefaultMaxSelectorsPerApp)
+	}
+	if countB != 3 {
+		t.Fatalf("app-b selector_stats count = %d, want 3", countB)
+	}
+}

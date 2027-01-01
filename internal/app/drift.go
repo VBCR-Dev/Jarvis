@@ -178,7 +178,7 @@ func (a *App) Drift(ctx context.Context, capabilityPath, tenant string, pid uint
 		settle = settleSample(time.Since(opened), waited, retries)
 	}
 	report := BuildDriftReport(p, tenant, binding.OverlayPath, windowTitle, obs)
-	// Advisory, like the hints a run records.
-	_, _ = a.hints.RecordDrift(key, report, settle, p.Capability().Limits)
+	// Advisory, like the hints a run records. Updates both HintStore and MemoryStore.
+	a.recordDriftTelemetry(ctx, key, binding, report, settle, p.Capability().Limits, runID)
 	return report, nil
 }

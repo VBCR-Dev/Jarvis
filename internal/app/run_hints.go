@@ -364,6 +364,56 @@ func (t *TargetHints) hit(rung int, path []uint32, now string) {
 	t.UpdatedAt = now
 }
 
+// demote removes stale success counts and cached native paths for a broken
+// rung (or all rungs when rung < 0) so BuildHints stops prioritizing it.
+func (t *TargetHints) demote(rung int, now string) bool {
+	changed := false
+	if rung < 0 {
+		if len(t.RungSuccesses) > 0 {
+			t.RungSuccesses = nil
+			changed = true
+		}
+		if len(t.NativePaths) > 0 {
+			t.NativePaths = nil
+			changed = true
+		}
+		if changed {
+			t.UpdatedAt = now
+		}
+		return changed
+	}
+	if _, ok := t.RungSuccesses[rung]; ok {
+		delete(t.RungSuccesses, rung)
+		if len(t.RungSuccesses) == 0 {
+			t.RungSuccesses = nil
+		}
+		changed = true
+	}
+	if _, ok := t.NativePaths[rung]; ok {
+		delete(t.NativePaths, rung)
+		if len(t.NativePaths) == 0 {
+			t.NativePaths = nil
+		}
+		changed = true
+	}
+	if changed {
+		t.UpdatedAt = now
+	}
+	return changed
+}
+
+// demoteBelow clears earlier rungs that were skipped before a higher rung
+// resolved or became ambiguous during a ladder walk.
+func (t *TargetHints) demoteBelow(rung int, now string) bool {
+	changed := false
+	for r := 0; r < rung; r++ {
+		if t.demote(r, now) {
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (s *SettleStats) add(sampleMS int64, limits workflow.Limits) {
 	if sampleMS <= 0 {
 		return
@@ -412,19 +462,85 @@ func (entry *HintEntry) learnRecovery(cand RecoveryCandidate, now string) {
 	})
 }
 
-// RecordDrift folds a read-only drift check into the entry for key.
+// RecordDrift folds a read-only drift check into the entry for key, promoting
+// working rungs and demoting rungs confirmed missing or ambiguous.
 func (s *HintStore) RecordDrift(key HintKey, report DriftReport, settleMS int64, limits workflow.Limits) (string, error) {
 	return s.update(key, func(entry *HintEntry, now string) {
 		for _, d := range report.Targets {
+			if d.Target == "" {
+				continue
+			}
 			if !d.Found || d.Ambiguous || d.StrategyIndex < 0 {
+				t, ok := entry.Targets[d.Target]
+				if !ok {
+					continue
+				}
+				if d.Ambiguous && d.StrategyIndex >= 0 {
+					t.demoteBelow(d.StrategyIndex, now)
+					t.demote(d.StrategyIndex, now)
+				} else if d.StrategyIndex >= 0 {
+					t.demote(d.StrategyIndex, now)
+				} else {
+					t.demote(-1, now)
+				}
+				entry.Targets[d.Target] = t
 				continue
 			}
 			t := entry.Targets[d.Target]
+			if d.StrategyIndex > 0 {
+				t.demoteBelow(d.StrategyIndex, now)
+			}
 			t.hit(d.StrategyIndex, d.NodeNativePath, now)
 			entry.Targets[d.Target] = t
 		}
 		entry.Settle.add(settleMS, limits)
 	})
+}
+
+// RecordSelectorFailures demotes rungs that failed during replay drift in an
+// existing hint entry without creating empty entries or widening reviewed rungs.
+func (s *HintStore) RecordSelectorFailures(key HintKey, outcomes []SelectorOutcome) (string, error) {
+	if err := key.validate(); err != nil {
+		return "", err
+	}
+	if len(outcomes) == 0 {
+		return "", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := lockLocalState(filepath.Join(s.Root, "hints.lock"))
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	entry, existingDigest, exists, err := s.loadLocked(key)
+	if err != nil || !exists {
+		return existingDigest, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	changed := false
+	for _, o := range outcomes {
+		if !o.IsFailure() || o.Target == "" {
+			continue
+		}
+		t, ok := entry.Targets[o.Target]
+		if !ok {
+			continue
+		}
+		if t.demote(o.StrategyIndex, now) {
+			entry.Targets[o.Target] = t
+			changed = true
+		}
+	}
+	if !changed {
+		return existingDigest, nil
+	}
+	entry.UpdatedAt = now
+	d, err := hintEntryDigest(entry)
+	if err != nil {
+		return "", err
+	}
+	return d, writeJSON(s.pathFor(key), hintEnvelope{SchemaVersion: hintSchemaVersion, Entry: entry, Digest: d})
 }
 
 // RecordVisualAnchor keeps an anchor a person made for target.

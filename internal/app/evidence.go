@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +28,10 @@ type Recorder struct {
 	seenRecovery map[string]bool
 	// recovery is an automatic recovery whose effect has not been captured yet,
 	// and heldRead the read step it interrupted, which reads the screen anew.
-	recovery string
-	heldRead string
-	closed   bool
+	recovery         string
+	heldRead         string
+	selectorOutcomes []SelectorOutcome
+	closed           bool
 }
 
 type pendingHumanAction struct {
@@ -194,6 +196,29 @@ func (r *Recorder) SetPolicySHA256(policySHA256 string) {
 	defer r.mu.Unlock()
 	r.bundle.PolicySHA256 = policySHA256
 }
+
+// SelectorOutcomes returns a snapshot of all selector hits and failures
+// observed during the run without altering the evidence.Bundle wire format.
+func (r *Recorder) SelectorOutcomes() []SelectorOutcome {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]SelectorOutcome, len(r.selectorOutcomes))
+	for i, o := range r.selectorOutcomes {
+		o.NativePath = slices.Clone(o.NativePath)
+		out[i] = o
+	}
+	return out
+}
+
+func (r *Recorder) stepTargetLocked(actionID string) string {
+	if r.program == nil || actionID == "" {
+		return ""
+	}
+	return stepTargetForAction(r.program.Capability(), r.bundle.RunID, actionID)
+}
 func (r *Recorder) Record(record computer.Record) error {
 	_, err := r.record(record)
 	return err
@@ -252,23 +277,64 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 			r.bundle.Actions[i].Disposition = disposition
 		}
 	}
-	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete && record.Event.Observation.Matches == 1 {
-		for _, step := range r.program.Capability().Steps {
-			base := r.bundle.RunID + ":" + step.ID
-			if (record.ActionID == base || strings.HasPrefix(record.ActionID, base+":dispatch:")) && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
-				i := r.actionIndex(record.ActionID)
-				if i < 0 {
-					return "", errors.New("read result has no durable admission")
+	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observed" && record.Event.Observation.Complete {
+		if record.Event.Observation.Matches == 1 {
+			for _, step := range r.program.Capability().Steps {
+				base := r.bundle.RunID + ":" + step.ID
+				if (record.ActionID == base || strings.HasPrefix(record.ActionID, base+":dispatch:")) && (step.Kind == "extract" || step.Kind == "assert" || step.Kind == "branch" || step.Kind == "wait") {
+					i := r.actionIndex(record.ActionID)
+					if i < 0 {
+						return "", errors.New("read result has no durable admission")
+					}
+					r.bundle.Actions[i].Disposition = "succeeded"
 				}
-				r.bundle.Actions[i].Disposition = "succeeded"
 			}
-		}
-		if target := record.Event.Observation.Target; target != "" {
-			r.sideSequence++
-			r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
+			if target := record.Event.Observation.Target; target != "" {
+				rung := compiledRung(record)
+				r.sideSequence++
+				r.bundle.LocatorHits = append(r.bundle.LocatorHits, evidence.LocatorHit{
+					Target:        target,
+					StrategyIndex: uint64(rung),
+					Sequence:      r.sideSequence,
+				})
+				kind := SelectorOutcomeHit
+				if rung > 0 {
+					kind = SelectorOutcomeFallbackHit
+				}
+				r.selectorOutcomes = append(r.selectorOutcomes, SelectorOutcome{
+					Target:        target,
+					StrategyIndex: rung,
+					Kind:          kind,
+					Matches:       1,
+					RunID:         r.bundle.RunID,
+				})
+			}
+		} else if target := cmp.Or(record.Event.Observation.Target, record.Target, r.stepTargetLocked(cmp.Or(record.ActionID, record.Event.ActionID))); target != "" {
+			kind := SelectorOutcomeMissing
+			if record.Event.Observation.Matches > 1 {
+				kind = SelectorOutcomeAmbiguous
+			}
+			r.selectorOutcomes = append(r.selectorOutcomes, SelectorOutcome{
 				Target:        target,
-				StrategyIndex: uint64(compiledRung(record)),
-				Sequence:      r.sideSequence,
+				StrategyIndex: compiledRung(record),
+				Kind:          kind,
+				Matches:       record.Event.Observation.Matches,
+				Reason:        cmp.Or(record.Event.Observation.Reason, record.Event.Reason),
+				FailureCode:   record.Event.FailureCode,
+				RunID:         r.bundle.RunID,
+			})
+		}
+	}
+	if record.Kind == "event" && record.Event != nil && record.Event.Kind == "observe_failed" {
+		if target := cmp.Or(record.Event.Observation.Target, record.Target, r.stepTargetLocked(cmp.Or(record.ActionID, record.Event.ActionID))); target != "" {
+			r.selectorOutcomes = append(r.selectorOutcomes, SelectorOutcome{
+				Target:        target,
+				StrategyIndex: compiledRung(record),
+				Kind:          SelectorOutcomeObserveFailed,
+				Matches:       record.Event.Observation.Matches,
+				Reason:        cmp.Or(record.Event.Observation.Reason, record.Event.Reason),
+				FailureCode:   record.Event.FailureCode,
+				RunID:         r.bundle.RunID,
 			})
 		}
 	}
@@ -304,6 +370,14 @@ func (r *Recorder) record(record computer.Record) (string, error) {
 						Target:        target,
 						StrategyIndex: uint64(rung),
 						Sequence:      r.sideSequence,
+					})
+					r.selectorOutcomes = append(r.selectorOutcomes, SelectorOutcome{
+						Target:        target,
+						StrategyIndex: rung,
+						Kind:          SelectorOutcomeFallbackHit,
+						Matches:       1,
+						NativePath:    slices.Clone(record.NativePath),
+						RunID:         r.bundle.RunID,
 					})
 				}
 			}

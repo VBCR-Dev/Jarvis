@@ -412,8 +412,10 @@ func stopOnDrift(e *runEntry) (stop func()) {
 // run ended that way.
 func (a *App) rememberDrift(req DiscoveryRequest, profile Profile, e *runEntry, entry catalog.Entry) bool {
 	e.mu.Lock()
-	drifted := replayDrifted(e.view)
-	capability := e.view.Capability
+	view := e.view
+	privacy := e.privacy
+	drifted := replayDrifted(view)
+	capability := view.Capability
 	e.mu.Unlock()
 	if !drifted {
 		return false
@@ -430,5 +432,12 @@ func (a *App) rememberDrift(req DiscoveryRequest, profile Profile, e *runEntry, 
 		Parameters:       capability.Parameters,
 		ReadOnly:         true,
 	}, true)
+	a.recordReplayDriftTelemetry(a.ctx, HintKey{
+		Application:      profile.Application,
+		Tenant:           req.Tenant,
+		CapabilityID:     entry.ID,
+		Revision:         entry.Revision,
+		CapabilitySHA256: entry.SHA256,
+	}, profile.Application, req.Tenant, view, privacy)
 	return true
 }

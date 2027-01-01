@@ -16,9 +16,12 @@ import (
 const (
 	// DefaultPromptMaxBytes bounds injected memory context in model prompts.
 	DefaultPromptMaxBytes = 3500
-	defaultTopKQuirks     = 6
-	defaultTopKPaths      = 10
-	defaultTopKSelectors  = 10
+	// DefaultMinPromptSelectorReliability filters out degraded selectors from
+	// prompt context so discovery and assisted recovery see only healthy rungs.
+	DefaultMinPromptSelectorReliability = 0.5
+	defaultTopKQuirks                   = 6
+	defaultTopKPaths                    = 10
+	defaultTopKSelectors                = 10
 )
 
 // SelectorStat summarizes historical locator reliability for one target rung.
@@ -46,13 +49,14 @@ type UIPathSummary struct {
 
 // QueryOptions scopes a ranked memory query for discovery, assist, or operators.
 type QueryOptions struct {
-	Application    string `json:"application"`
-	Tenant         string `json:"tenant,omitempty"`
-	Query          string `json:"query,omitempty"`
-	MaxQuirks      int    `json:"max_quirks,omitempty"`
-	MaxPaths       int    `json:"max_paths,omitempty"`
-	MaxSelectors   int    `json:"max_selectors,omitempty"`
-	IncludeExpired bool   `json:"include_expired,omitempty"`
+	Application    string  `json:"application"`
+	Tenant         string  `json:"tenant,omitempty"`
+	Query          string  `json:"query,omitempty"`
+	MaxQuirks      int     `json:"max_quirks,omitempty"`
+	MaxPaths       int     `json:"max_paths,omitempty"`
+	MaxSelectors   int     `json:"max_selectors,omitempty"`
+	MinReliability float64 `json:"min_reliability,omitempty"`
+	IncludeExpired bool    `json:"include_expired,omitempty"`
 }
 
 // ContextResult is the ranked memory snapshot returned by QueryContext.
@@ -82,10 +86,11 @@ type RunListResult struct {
 
 // SelectorFilter scopes historical selector telemetry queries.
 type SelectorFilter struct {
-	Application string `json:"application,omitempty"`
-	Tenant      string `json:"tenant,omitempty"`
-	Target      string `json:"target,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
+	Application    string  `json:"application,omitempty"`
+	Tenant         string  `json:"tenant,omitempty"`
+	Target         string  `json:"target,omitempty"`
+	MinReliability float64 `json:"min_reliability,omitempty"`
+	Limit          int     `json:"limit,omitempty"`
 }
 
 // PurgeOptions controls human-invoked maintenance purges.
@@ -157,9 +162,10 @@ func (s *Store) QueryContext(ctx context.Context, opts QueryOptions) (ContextRes
 	res.Quirks = quirks
 
 	selectors, err := s.ListSelectors(ctx, SelectorFilter{
-		Application: opts.Application,
-		Tenant:      opts.Tenant,
-		Limit:       maxSelectors,
+		Application:    opts.Application,
+		Tenant:         opts.Tenant,
+		MinReliability: opts.MinReliability,
+		Limit:          maxSelectors,
 	})
 	if err != nil {
 		return res, err
@@ -430,6 +436,10 @@ func (s *Store) ListSelectors(ctx context.Context, f SelectorFilter) ([]Selector
 		where = append(where, `target = ?`)
 		args = append(args, f.Target)
 	}
+	if f.MinReliability > 0 {
+		where = append(where, `reliability_score >= ?`)
+		args = append(args, f.MinReliability)
+	}
 	whereClause := ""
 	if len(where) > 0 {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
@@ -567,7 +577,13 @@ func (s *Store) commitPurge(ctx context.Context, tx *sql.Tx, out *PurgeResult) e
 // FormatPromptContext renders a bounded, fenced untrusted-reference block for
 // model prompts (discovery and assisted recovery). Returns "" when empty.
 func FormatPromptContext(res ContextResult, maxBytes int) string {
-	if len(res.Quirks) == 0 && len(res.Selectors) == 0 && len(res.UIPaths) == 0 {
+	reliableSelectors := make([]SelectorStat, 0, len(res.Selectors))
+	for _, st := range res.Selectors {
+		if st.ReliabilityScore >= DefaultMinPromptSelectorReliability {
+			reliableSelectors = append(reliableSelectors, st)
+		}
+	}
+	if len(res.Quirks) == 0 && len(reliableSelectors) == 0 && len(res.UIPaths) == 0 {
 		return ""
 	}
 	if maxBytes <= 0 {
@@ -603,10 +619,10 @@ func FormatPromptContext(res ContextResult, maxBytes int) string {
 			}
 		}
 	}
-	if len(res.Selectors) > 0 {
+	if len(reliableSelectors) > 0 {
 		if appendLine("\nReliable selectors:\n") {
-			for _, st := range res.Selectors {
-				line := fmt.Sprintf("- target=%s rung=%d reliability=%.2f hits=%d fallbacks=%d\n", sanitizeFence(st.Target), st.StrategyIndex, st.ReliabilityScore, st.Hits, st.FallbackHits)
+			for _, st := range reliableSelectors {
+				line := fmt.Sprintf("- target=%s rung=%d reliability=%.2f hits=%d fallbacks=%d failures=%d\n", sanitizeFence(st.Target), st.StrategyIndex, st.ReliabilityScore, st.Hits, st.FallbackHits, st.Failures)
 				if !appendLine(line) {
 					break
 				}
@@ -704,10 +720,10 @@ func (s *Store) ExportLessonsMarkdown(ctx context.Context, root string, opts Exp
 	if len(res.Selectors) == 0 {
 		md.WriteString("_No selector telemetry recorded._\n\n")
 	} else {
-		md.WriteString("| Target | Rung | Hits | Fallbacks | Reliability |\n")
-		md.WriteString("| --- | ---: | ---: | ---: | ---: |\n")
+		md.WriteString("| Target | Rung | Hits | Fallbacks | Failures | Reliability |\n")
+		md.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
 		for _, st := range res.Selectors {
-			md.WriteString(fmt.Sprintf("| `%s` | %d | %d | %d | %.2f |\n", st.Target, st.StrategyIndex, st.Hits, st.FallbackHits, st.ReliabilityScore))
+			md.WriteString(fmt.Sprintf("| `%s` | %d | %d | %d | %d | %.2f |\n", st.Target, st.StrategyIndex, st.Hits, st.FallbackHits, st.Failures, st.ReliabilityScore))
 		}
 		md.WriteString("\n")
 	}
