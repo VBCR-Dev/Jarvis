@@ -161,7 +161,7 @@ func looksLikeCommand(line string) bool {
 		return strings.HasPrefix(rest, "{")
 	case "click", "double_click", "right_click", "move", "drag", "scroll", "wait":
 		return rest != "" && strings.ContainsRune("-0123456789", rune(rest[0]))
-	case "type":
+	case "type", "wait_for", "wait_gone":
 		return strings.HasPrefix(rest, "\"")
 	case "key", "hotkey":
 		return rest != "" && !strings.ContainsAny(rest, " \t")
@@ -450,9 +450,66 @@ func (p *LineParser) parseLine(rawLine string, lineNum int) (ParsedCommand, bool
 		}
 		return ParsedCommand{Kind: "wait", Raw: trimmed, Line: lineNum, WaitMS: ms}, true, nil
 
+	case "wait_for", "wait_gone":
+		text, ms, err := parseSemanticWaitArgs(rest, lineNum, verbLower)
+		if err != nil {
+			return ParsedCommand{}, false, err
+		}
+		return ParsedCommand{Kind: verbLower, Raw: trimmed, Line: lineNum, Text: text, WaitMS: ms}, true, nil
+
 	default:
 		return ParsedCommand{}, false, fmt.Errorf("line %d: unknown command %q", lineNum, verb)
 	}
+}
+
+func parseSemanticWaitArgs(rest string, lineNum int, verb string) (string, int, error) {
+	s := strings.TrimSpace(rest)
+	if len(s) < 2 || s[0] != '"' {
+		return "", 0, fmt.Errorf("line %d: %s requires quoted text argument", lineNum, verb)
+	}
+	end := -1
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return "", 0, fmt.Errorf("line %d: %s has unterminated quoted text", lineNum, verb)
+	}
+	text, err := strconv.Unquote(s[:end+1])
+	if err != nil {
+		return "", 0, fmt.Errorf("line %d: %s invalid quoted text: %w", lineNum, verb, err)
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", 0, fmt.Errorf("line %d: %s text must be non-empty", lineNum, verb)
+	}
+	maxMS := int(maxLineWait.Milliseconds())
+	tail := strings.TrimSpace(s[end+1:])
+	if tail == "" {
+		return text, maxMS, nil
+	}
+	fields := strings.Fields(tail)
+	if len(fields) != 1 {
+		return "", 0, fmt.Errorf("line %d: %s takes at most one optional timeout in ms", lineNum, verb)
+	}
+	ms, err := strconv.Atoi(fields[0])
+	if err != nil || ms < 0 {
+		return "", 0, fmt.Errorf("line %d: %s timeout ms must be a non-negative integer", lineNum, verb)
+	}
+	if ms > maxMS {
+		ms = maxMS
+	}
+	return text, ms, nil
 }
 
 func splitVerb(line string) (string, string) {

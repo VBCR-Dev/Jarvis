@@ -146,3 +146,41 @@ func TestLineParserJarvisTypedStepAndPublishCommands(t *testing.T) {
 		t.Fatalf("publish cmd = %+v", cmds[1])
 	}
 }
+
+func TestLineParserSemanticWaitForAndWaitGone(t *testing.T) {
+	p := NewLineParser(LineParserConfig{CoordMode: CoordModePixels, Width: 1000, Height: 800})
+	input := strings.Join([]string{
+		`wait_for "Transfer Complete"`,
+		`wait_for "Balance" 1500`,
+		`wait_gone "Loading..." 99999`,
+	}, "\n") + "\n"
+	cmds, err := p.Feed(input)
+	if err != nil {
+		t.Fatalf("Feed: %v", err)
+	}
+	if len(cmds) != 3 {
+		t.Fatalf("got %d cmds, want 3", len(cmds))
+	}
+	if cmds[0].Kind != "wait_for" || cmds[0].Text != "Transfer Complete" || cmds[0].WaitMS != 5000 {
+		t.Fatalf("cmd[0] = %+v, want wait_for default 5000ms", cmds[0])
+	}
+	if cmds[1].Kind != "wait_for" || cmds[1].Text != "Balance" || cmds[1].WaitMS != 1500 {
+		t.Fatalf("cmd[1] = %+v, want wait_for 1500ms", cmds[1])
+	}
+	if cmds[2].Kind != "wait_gone" || cmds[2].Text != "Loading..." || cmds[2].WaitMS != 5000 {
+		t.Fatalf("cmd[2] = %+v, want wait_gone capped at 5000ms", cmds[2])
+	}
+
+	if !looksLikeCommand(`wait_for "Ready" 500`) || !looksLikeCommand(`wait_gone "Spinner"`) {
+		t.Fatal("looksLikeCommand should recognize quoted wait_for / wait_gone")
+	}
+	if looksLikeCommand(`wait_for the screen to settle`) {
+		t.Fatal("looksLikeCommand must ignore unquoted prose")
+	}
+	for _, bad := range []string{`wait_for ""`, `wait_for "ok" -1`, `wait_gone "ok" abc`, `wait_for "unterminated`} {
+		bp := NewLineParser(LineParserConfig{CoordMode: CoordModePixels})
+		if _, err := bp.Feed(bad + "\n"); err == nil {
+			t.Errorf("Feed(%q) succeeded, want error", bad)
+		}
+	}
+}

@@ -143,6 +143,29 @@ func openStreamFixture(path string) (plannerProvider, error) {
 	return plannerProvider{Provider: inner, Fixture: name, PriceRevision: llmrouter.FixturePriceRevision}, nil
 }
 
+// openEscalationProvider opens an isolated llm.Provider for planner escalation
+// with its own budget authorizer and cache partition. Returns zero value and
+// nil error when cfg is nil.
+func openEscalationProvider(cfg *PlannerConfig, creds *credentials.Resolver, auth budget.Authorizer, clean func(string) string) (plannerProvider, error) {
+	if cfg == nil {
+		return plannerProvider{}, nil
+	}
+	return openPlannerProvider(*cfg, "", creds, auth, clean)
+}
+
+// discoveryEscalationPromptCacheKey isolates prompt cache partitions between
+// the primary planner and the escalation target.
+func discoveryEscalationPromptCacheKey(runID, provider, model string) string {
+	base := "jarvis:discovery:escalation:" + DiscoveryPromptRevision
+	if provider != "" || model != "" {
+		base += ":" + provider + ":" + model
+	}
+	if runID != "" {
+		base += ":" + runID
+	}
+	return base
+}
+
 // planner is the planner configuration for one request: the profile's, with the
 // request's provider, model and base URL applied.
 func (a *App) planner(req DiscoveryRequest) (PlannerConfig, error) {
@@ -155,6 +178,9 @@ func (a *App) planner(req DiscoveryRequest) (PlannerConfig, error) {
 	if llmrouter.IsFixture(cfg.Provider) {
 		if req.BaseURL != "" {
 			return PlannerConfig{}, errors.New("base_url does not apply to the fixture provider")
+		}
+		if req.Provider != "" && cfg.Escalation != nil && !llmrouter.IsFixture(cfg.Escalation.Provider) {
+			cfg.Escalation = nil
 		}
 	} else {
 		if req.Fixture != "" {

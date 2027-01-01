@@ -61,16 +61,17 @@ type ModelProfile struct {
 
 // PlannerConfig configures the multimodal planner used by App.Discover.
 type PlannerConfig struct {
-	Provider         string  `json:"provider"`
-	Model            string  `json:"model"`
-	Endpoint         string  `json:"endpoint,omitempty"`
-	Region           string  `json:"region,omitempty"`
-	KeyEnv           string  `json:"key_env,omitempty"`
-	DailyCapUSD      float64 `json:"daily_cap_usd,omitempty"`
-	InputUSDPerMTok  float64 `json:"input_usd_per_mtok,omitempty"`
-	OutputUSDPerMTok float64 `json:"output_usd_per_mtok,omitempty"`
-	ContextWindow    int     `json:"context_window,omitempty"`
-	MaxOutputTokens  int     `json:"max_output_tokens,omitempty"`
+	Provider         string         `json:"provider"`
+	Model            string         `json:"model"`
+	Endpoint         string         `json:"endpoint,omitempty"`
+	Region           string         `json:"region,omitempty"`
+	KeyEnv           string         `json:"key_env,omitempty"`
+	DailyCapUSD      float64        `json:"daily_cap_usd,omitempty"`
+	InputUSDPerMTok  float64        `json:"input_usd_per_mtok,omitempty"`
+	OutputUSDPerMTok float64        `json:"output_usd_per_mtok,omitempty"`
+	ContextWindow    int            `json:"context_window,omitempty"`
+	MaxOutputTokens  int            `json:"max_output_tokens,omitempty"`
+	Escalation       *PlannerConfig `json:"escalation,omitempty"`
 }
 
 // DeciderBackendConfig configures one bounded multiple-choice decider backend
@@ -108,10 +109,11 @@ type DeciderConfig struct {
 
 // ModelProfileSummary is a safe, credential-free summary exposed by jarvis doctor.
 type ModelProfileSummary struct {
-	PlannerProvider string   `json:"planner_provider"`
-	PlannerModel    string   `json:"planner_model"`
-	DeciderBackends []string `json:"decider_backends"`
-	ShadowBackend   string   `json:"shadow_backend,omitempty"`
+	PlannerProvider   string   `json:"planner_provider"`
+	PlannerModel      string   `json:"planner_model"`
+	EscalationPlanner string   `json:"escalation_planner,omitempty"`
+	DeciderBackends   []string `json:"decider_backends"`
+	ShadowBackend     string   `json:"shadow_backend,omitempty"`
 }
 
 // DefaultModelProfile returns the backward-compatible default workspace profile
@@ -137,6 +139,9 @@ func DefaultModelProfile() ModelProfile {
 // keyEnvs names the variables the profile takes keys from.
 func (p ModelProfile) keyEnvs() []string {
 	names := []string{p.Planner.KeyEnv, p.Decider.KeyEnv}
+	if p.Planner.Escalation != nil {
+		names = append(names, p.Planner.Escalation.KeyEnv)
+	}
 	for _, b := range p.Decider.Backends {
 		names = append(names, b.KeyEnv)
 	}
@@ -209,6 +214,7 @@ func (c PlannerConfig) withTarget(t llmrouter.Target) PlannerConfig {
 		InputUSDPerMTok: t.InputUSDPerMTok, OutputUSDPerMTok: t.OutputUSDPerMTok,
 		ContextWindow: t.ContextWindow, MaxOutputTokens: t.MaxOutputTokens,
 		DailyCapUSD: c.DailyCapUSD,
+		Escalation:  c.Escalation,
 	}
 }
 
@@ -277,6 +283,17 @@ func (p ModelProfile) NormalizeAndValidate() (ModelProfile, error) {
 }
 
 func (c PlannerConfig) normalizeAndValidate() (PlannerConfig, error) {
+	var escalation *PlannerConfig
+	if c.Escalation != nil {
+		if c.Escalation.Escalation != nil {
+			return PlannerConfig{}, errors.New("escalation: nested planner escalation is not allowed")
+		}
+		normEsc, err := c.Escalation.normalizeAndValidate()
+		if err != nil {
+			return PlannerConfig{}, fmt.Errorf("escalation: %w", err)
+		}
+		escalation = &normEsc
+	}
 	provider, model, err := llmrouter.ParseProvider(c.Provider)
 	if err != nil {
 		return PlannerConfig{}, err
@@ -288,13 +305,14 @@ func (c PlannerConfig) normalizeAndValidate() (PlannerConfig, error) {
 		if c.Model == "" {
 			c.Model = DiscoveryModel
 		}
-		return PlannerConfig{Provider: provider, Model: c.Model}, nil
+		return PlannerConfig{Provider: provider, Model: c.Model, Escalation: escalation}, nil
 	}
 	t, err := c.target().Normalize()
 	if err != nil {
 		return PlannerConfig{}, err
 	}
 	c = c.withTarget(t)
+	c.Escalation = escalation
 	if err := validateDailyCap(c.DailyCapUSD, llmrouter.PriceOf(t).ZeroCost); err != nil {
 		return PlannerConfig{}, err
 	}
@@ -507,6 +525,9 @@ func (p ModelProfile) Summary() ModelProfileSummary {
 		PlannerModel:    p.Planner.Model,
 		DeciderBackends: names,
 	}
+	if p.Planner.Escalation != nil {
+		out.EscalationPlanner = fmt.Sprintf("%s:%s", p.Planner.Escalation.Provider, p.Planner.Escalation.Model)
+	}
 	if p.Decider.Shadow != nil {
 		out.ShadowBackend = fmt.Sprintf("%s:%s", p.Decider.Shadow.Provider, p.Decider.Shadow.Model)
 	}
@@ -524,6 +545,9 @@ func (p ModelProfile) ReferencedProviders() []string {
 		}
 	}
 	add(p.Planner.Provider)
+	if p.Planner.Escalation != nil {
+		add(p.Planner.Escalation.Provider)
+	}
 	for _, b := range p.Decider.EffectiveBackends() {
 		add(b.Provider)
 	}

@@ -94,6 +94,9 @@ type discoveryToolResult struct {
 	// Replan is set when the split decider reports that the remaining planned
 	// commands no longer fit the screen. It is advice and never an approval.
 	Replan bool
+	// WaitTimeout is set when a semantic wait_for or wait_gone command expires,
+	// instructing the planner to skip trailing batched commands.
+	WaitTimeout bool
 	// Note is what was said about a step beside the screen after it.
 	Note string
 	// lost are the steps that were sent and are not kept.

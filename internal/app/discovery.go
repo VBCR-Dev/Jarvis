@@ -133,6 +133,9 @@ func (a *App) DiscoverWithOperator(req DiscoveryRequest, operator string) (strin
 	if !llmrouter.IsFixture(planner.Provider) {
 		_, keyErr = llmrouter.Credential(a.credentials, planner.target())
 	}
+	if keyErr == nil && planner.Escalation != nil && !llmrouter.IsFixture(planner.Escalation.Provider) {
+		_, keyErr = llmrouter.Credential(a.credentials, planner.Escalation.target())
+	}
 	binding, err := a.profile(req.Tenant)
 	if err != nil {
 		return "", errors.Join(keyErr, err)
@@ -344,6 +347,9 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	unattended := a.actsForAgent(a.runOperator(e))
 	scrubber := a.newScrubber()
 	llmrouter.WatchKeyEnv(scrubber, planner.KeyEnv)
+	if planner.Escalation != nil {
+		llmrouter.WatchKeyEnv(scrubber, planner.Escalation.KeyEnv)
+	}
 	privacy := capture.Scope(bankPrivacy(binding.Policy, req.Inputs), s)
 	e.mu.Lock()
 	e.privacy = privacy
@@ -473,6 +479,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 	exec.startAXWakeup(ctx)
 
 	var outcome agent.Outcome
+	var escalationEvents []plannerEscalationEvent
 	catalogCapabilityID := ""
 	opened := plannerProvider{}
 	if route.Exact != nil {
@@ -539,6 +546,20 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			return
 		}
 		lines := newLinePlanner(opened.Provider, exec, clean)
+		if planner.Escalation != nil {
+			escAuth, err := roleAuthorizer(ctx, a.cfg.Root, RolePlanner, planner.Escalation.Provider, planner.Escalation.DailyCapUSD, ledger)
+			if err != nil {
+				failure = err
+				return
+			}
+			escOpened, err := openEscalationProvider(planner.Escalation, a.credentials, escAuth, clean)
+			if err != nil {
+				failure = err
+				return
+			}
+			escCacheKey := discoveryEscalationPromptCacheKey(e.view.RunID, planner.Escalation.Provider, planner.Escalation.Model)
+			lines.configureEscalation(escOpened.Provider, planner.Escalation.Provider, planner.Escalation.Model, escCacheKey)
+		}
 		if err = registerDiscoveryTools(registry, exec, lines); err != nil {
 			failure = err
 			return
@@ -551,6 +572,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			contract: req.ContractPath != "",
 			memory:   a.memoryPromptContext(ctx, binding.Profile.Application, binding.Profile.Tenant, clean(req.Task), clean),
 		}, b, log, registry)
+		escalationEvents = lines.escalationEvents()
 		if stopErr := exec.stopped(); stopErr != nil {
 			// The step's own failure names the cause; the loop only saw the
 			// cancellation that followed it.
@@ -627,14 +649,15 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		Budget              budget.Snapshot `json:"budget"`
 		PriceRevision       string          `json:"price_revision"`
 
-		StreamRetries  int                  `json:"stream_retries,omitempty"`
-		DoneModel      string               `json:"done_model,omitempty"`
-		RiskModel      string               `json:"risk_model,omitempty"`
-		DeciderUsage   llm.Usage            `json:"decider_usage"`
-		SplitDecider   []splitDecisionAudit `json:"split_decider,omitempty"`
-		LumaGateSkips  int                  `json:"luma_gate_skips,omitempty"`
-		FastPathHits   int                  `json:"fast_path_hits,omitempty"`
-		FastPathEvents []fastPathAuditEvent `json:"fast_path_events,omitempty"`
+		StreamRetries  int                      `json:"stream_retries,omitempty"`
+		DoneModel      string                   `json:"done_model,omitempty"`
+		RiskModel      string                   `json:"risk_model,omitempty"`
+		DeciderUsage   llm.Usage                `json:"decider_usage"`
+		SplitDecider   []splitDecisionAudit     `json:"split_decider,omitempty"`
+		LumaGateSkips  int                      `json:"luma_gate_skips,omitempty"`
+		FastPathHits   int                      `json:"fast_path_hits,omitempty"`
+		FastPathEvents []fastPathAuditEvent     `json:"fast_path_events,omitempty"`
+		Escalations    []plannerEscalationEvent `json:"escalations,omitempty"`
 	}{
 		Role:                RolePlanner,
 		Model:               identity.Model,
@@ -660,6 +683,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		LumaGateSkips:       exec.frameGate.skipCount(),
 		FastPathHits:        fast.hits,
 		FastPathEvents:      fast.events,
+		Escalations:         escalationEvents,
 	}
 	if exec.splitter != nil && len(exec.splitter.backends) > 0 {
 		metadata.DoneModel, metadata.RiskModel = describeDeciders(models.Done), describeDeciders(models.Risk)
@@ -726,9 +750,23 @@ func registerDiscoveryTools(registry *tools.Registry, exec *discoveryExecutor, p
 			return err
 		}
 	}
-	return registry.Register(tools.Tool{
-		Schema:  llm.ToolSchema{Name: lineCommandTool, Description: "Run one line command: observe, step {json}, publish {json}, click X Y, or wait MS. A line written as plain text in your answer is run the same way and reported through this tool; do not send it again.", InputSchema: json.RawMessage(lineCommandSchema)},
+	if err := registry.Register(tools.Tool{
+		Schema:  llm.ToolSchema{Name: lineCommandTool, Description: "Run one line command: observe, step {json}, publish {json}, click X Y, wait MS, wait_for \"text\" [MS], or wait_gone \"text\" [MS]. A line written as plain text in your answer is run the same way and reported through this tool; do not send it again.", InputSchema: json.RawMessage(lineCommandSchema)},
 		Handler: planner.handleLine,
+		Group:   tools.GroupCore,
+	}); err != nil {
+		return err
+	}
+	if err := registry.Register(tools.Tool{
+		Schema:  llmrouter.ActBatchToolSchema(),
+		Handler: planner.handleActBatch,
+		Group:   tools.GroupCore,
+	}); err != nil {
+		return err
+	}
+	return registry.Register(tools.Tool{
+		Schema:  llmrouter.FinishToolSchema(),
+		Handler: planner.handleFinish,
 		Group:   tools.GroupCore,
 	})
 }
