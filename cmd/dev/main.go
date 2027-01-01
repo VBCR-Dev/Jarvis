@@ -51,7 +51,7 @@ func main() {
 }
 func run() (runErr error) {
 	if len(os.Args) < 2 {
-		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, pre-commit, gusset, qualify, qualify-linux, check-pins, pin-parity, check-specs, bundle-sources, package, release-evidence")
+		return errors.New("commands: bootstrap, workspace, build, lint, test, audit, pre-commit, gusset, qualify, qualify-linux, check-pins, pin-parity, promote-train, check-specs, bundle-sources, package, release-evidence")
 	}
 	action := os.Args[1]
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
@@ -64,9 +64,14 @@ func run() (runErr error) {
 	serial := f.Bool("serial", false, "test: run the steps one at a time in plan order, instead of one Go and one Rust step at once")
 	version := f.String("version", "", "release version (e.g. v0.3.0) for Info.plist stamping, versioned package archives, and release evidence")
 	out := f.String("out", "", "release-evidence: output path for build verification JSON (default: build/build-verification-<GOOS>-<GOARCH>.json)")
-	manifest := f.String("manifest", "", "pin-parity: optional path to active DevCouncil release-train.json manifest")
-	localWorkspace := f.String("local-workspace", "", "pin-parity: optional parent directory of sibling upstream checkouts to measure pin lag against")
+	manifest := f.String("manifest", "", "pin-parity/promote-train: path to DevCouncil release-train.json manifest")
+	localWorkspace := f.String("local-workspace", "", "pin-parity/promote-train: optional parent directory of sibling upstream checkouts")
 	maxLag := f.Int("max-lag", 0, "pin-parity: optional override for max upstream commit lag")
+	strictManifest := f.Bool("strict-manifest", false, "pin-parity: fail when the release-train manifest is paused unless --allow-paused-manifest is set")
+	allowPausedManifest := f.Bool("allow-paused-manifest", false, "pin-parity: explicitly override a paused manifest under --strict-manifest (still enforces upstream default-branch ancestry)")
+	verifyAncestry := f.Bool("verify-ancestry", false, "pin-parity: verify every pinned upstream commit is an ancestor of its upstream default branch")
+	skipPaused := f.Bool("skip-paused", false, "promote-train: exit cleanly without changes when the release-train manifest is paused")
+	skipTidy := f.Bool("skip-tidy", false, "promote-train: skip running go mod tidy after updating go.mod")
 	if err := f.Parse(os.Args[2:]); err != nil {
 		return err
 	}
@@ -132,11 +137,14 @@ func run() (runErr error) {
 		return checkPins(ctx, *manvi, *dc, *gusset)
 	case "pin-parity":
 		problems := checkPinParity(pinParityOptions{
-			Root:           root,
-			ManifestPath:   *manifest,
-			LocalWorkspace: *localWorkspace,
-			MaxLag:         *maxLag,
-			Notes:          func(note string) { fmt.Fprintln(os.Stderr, "pin-parity: note:", note) },
+			Root:                root,
+			ManifestPath:        *manifest,
+			LocalWorkspace:      *localWorkspace,
+			MaxLag:              *maxLag,
+			StrictManifest:      *strictManifest,
+			AllowPausedManifest: *allowPausedManifest,
+			VerifyAncestry:      *verifyAncestry,
+			Notes:               func(note string) { fmt.Fprintln(os.Stderr, "pin-parity: note:", note) },
 		})
 		if len(problems) > 0 {
 			for _, p := range problems {
@@ -145,6 +153,28 @@ func run() (runErr error) {
 			return fmt.Errorf("pin parity failed with %d problem(s)", len(problems))
 		}
 		fmt.Println("pin-parity: OK (Jarvis pins and toolchains aligned)")
+		return nil
+	case "promote-train":
+		res, err := promoteTrain(ctx, promoteTrainOptions{
+			Root:           root,
+			ManifestPath:   *manifest,
+			LocalWorkspace: *localWorkspace,
+			SkipPaused:     *skipPaused,
+			SkipTidy:       *skipTidy,
+			Out:            os.Stderr,
+		})
+		if err != nil {
+			return err
+		}
+		if res.Skipped {
+			fmt.Printf("promote-train: skipped paused train %q (%s)\n", res.TrainID, res.Reason)
+			return nil
+		}
+		if !res.Changed {
+			fmt.Printf("promote-train: already aligned with train %q\n", res.TrainID)
+			return nil
+		}
+		fmt.Printf("promote-train: promoted Jarvis pins to train %q\n", res.TrainID)
 		return nil
 	case "check-specs":
 		return command(root, "devcouncil", "spec", "validate", "--all", "--strict")

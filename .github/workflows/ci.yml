@@ -115,10 +115,13 @@ jobs:
         uses: ./.github/actions/prune-rust-cache
 
   pin-parity:
-    # Compares this repository's own pins with each other. It does not measure how
-    # far they lag their upstreams: that needs full upstream clones, and the
-    # release train that sets the limit (DevCouncil's release-train.json) is
-    # paused. `pin-parity --local-workspace` measures it where they exist.
+    # Compares upstream.lock.json, every github.com/bharathvbcr/<REPO>/... module
+    # in go.mod (including indirect sub-modules), and toolchains against the
+    # active DevCouncil release-train.json manifest. Uses a least-privilege
+    # read-only public fetch. When the train is intentionally paused during an
+    # incident (vars.RELEASE_TRAIN_ALLOW_PAUSED == 'true'), --verify-ancestry
+    # still enforces that every pinned commit is an ancestor of its upstream
+    # default branch.
     name: Pin parity
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -132,8 +135,30 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Fetch DevCouncil release-train manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/main/release-train.json" \
+            -o "$RUNNER_TEMP/release-train.json"
+
       - name: Run pin parity
-        run: go run ./cmd/dev pin-parity
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALLOW_PAUSED_MANIFEST: ${{ vars.RELEASE_TRAIN_ALLOW_PAUSED }}
+        run: |
+          set -euo pipefail
+          args=(
+            --manifest "$RUNNER_TEMP/release-train.json"
+            --strict-manifest
+            --verify-ancestry
+          )
+          if [[ "$ALLOW_PAUSED_MANIFEST" == "true" ]]; then
+            args+=(--allow-paused-manifest)
+          fi
+          go run ./cmd/dev pin-parity "${args[@]}"
 
   qualify-linux:
     name: qualify linux x11 (ubuntu-latest)
