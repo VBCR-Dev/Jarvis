@@ -29,12 +29,14 @@ type backgroundJob struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	finished time.Time
+	order    uint64 // of finishing: two jobs can finish within one clock step
 	running  bool
 }
 type jobRegistry struct {
 	mu       sync.Mutex
 	jobs     map[string]*backgroundJob
 	retained int
+	finishes uint64
 }
 
 func (j *jobRegistry) prune(now time.Time) {
@@ -47,11 +49,11 @@ func (j *jobRegistry) prune(now time.Time) {
 }
 func (j *jobRegistry) evictOldest(except string) bool {
 	var selected string
-	var oldest time.Time
+	var oldest uint64
 	for id, job := range j.jobs {
-		if id != except && !job.running && (selected == "" || job.finished.Before(oldest)) {
+		if id != except && !job.running && (selected == "" || job.order < oldest) {
 			selected = id
-			oldest = job.finished
+			oldest = job.order
 		}
 	}
 	if selected == "" {
@@ -113,6 +115,8 @@ func (j *jobRegistry) start(parent context.Context, operation string, limit time
 		defer j.mu.Unlock()
 		job.running = false
 		job.finished = time.Now()
+		j.finishes++
+		job.order = j.finishes
 		if err := ctx.Err(); err != nil {
 			failure = err
 		}
