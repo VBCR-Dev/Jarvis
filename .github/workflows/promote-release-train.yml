@@ -1,0 +1,105 @@
+name: Promote Release Train Pins
+
+# Fail closed: top-level permissions are read-only. Only the promotion job
+# requests write access to open a reviewable pull request (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC (after DevCouncil's 05:15 UTC release-train run).
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      manifest_ref:
+        description: "DevCouncil git ref to fetch release-train.json from"
+        required: false
+        type: string
+        default: main
+      dry_run:
+        description: "Compute pin promotion without pushing a branch or opening a PR"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  promote-release-train:
+    name: Promote verified DevCouncil release-train pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Jarvis
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch DevCouncil release-train manifest
+        shell: bash
+        env:
+          MANIFEST_REF: ${{ inputs.manifest_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          case "$MANIFEST_REF" in
+            ""|*[!A-Za-z0-9._/-]*|*..*|/*|*/)
+              echo "ERROR: invalid manifest_ref: $MANIFEST_REF" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL \
+            "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${MANIFEST_REF}/release-train.json" \
+            -o "$RUNNER_TEMP/release-train.json"
+
+      - name: Apply release-train pin promotion
+        id: promote
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          go run ./cmd/dev promote-train \
+            --manifest "$RUNNER_TEMP/release-train.json" \
+            --skip-paused
+          train_id="$(jq -r '.train_id // "unknown"' "$RUNNER_TEMP/release-train.json")"
+          echo "train_id=${train_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update promotion PR
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRAIN_ID: ${{ steps.promote.outputs.train_id }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- upstream.lock.json go.mod go.sum evidence/build-verification.json; then
+            echo "Jarvis pins already match release train ${TRAIN_ID}."
+            exit 0
+          fi
+          safe_id="$(printf '%s' "$TRAIN_ID" | tr -cd 'A-Za-z0-9._-')"
+          branch="chore/promote-release-train-${safe_id:-latest}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add upstream.lock.json go.mod go.sum evidence/build-verification.json
+          git commit -s -m "chore(release-train): promote pins to ${TRAIN_ID}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          title="chore(release-train): promote upstream pins to ${TRAIN_ID}"
+          body="Automated staged promotion from \`bharathvbcr/DevCouncil/release-train.json\` (\`${TRAIN_ID}\`). Updates \`upstream.lock.json\`, \`go.mod\` (all upstream sub-modules), \`go.sum\`, and \`evidence/build-verification.json\` after verifying upstream default-branch ancestry."
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "$title" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body "$body"
+          fi

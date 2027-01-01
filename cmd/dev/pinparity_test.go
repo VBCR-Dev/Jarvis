@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,5 +115,141 @@ func TestPinParity_ComparesARunningTrainAndNotesAPausedOne(t *testing.T) {
 	problems, notes := check(`"paused":true,"pause_reason":"no credentials",`)
 	if len(problems) != 0 || !strings.Contains(strings.Join(notes, "\n"), "no credentials") {
 		t.Fatalf("paused train: problems %q, notes %q", problems, notes)
+	}
+}
+
+func TestPinParity_DetectsIndirectSubmoduleDrift(t *testing.T) {
+	mixedGoMod := validJarvisGoMod + `
+require (
+	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261218000000-79ee911d6211 // indirect
+)
+`
+	dir := makeJarvisFixture(t, validJarvisLock, mixedGoMod)
+	problems := checkPinParity(pinParityOptions{Root: dir})
+	joined := strings.Join(problems, "\n")
+	if !strings.Contains(joined, "Manvi/hosttelemetry") || !strings.Contains(joined, "internal pin conflict") {
+		t.Fatalf("expected internal pin conflict for indirect Manvi/hosttelemetry, got: %v", problems)
+	}
+
+	alignedGoMod := validJarvisGoMod + `
+require (
+	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261219144918-f13549ef90d0 // indirect
+)
+`
+	alignedDir := makeJarvisFixture(t, validJarvisLock, alignedGoMod)
+	if problems := checkPinParity(pinParityOptions{Root: alignedDir}); len(problems) != 0 {
+		t.Fatalf("expected aligned indirect Manvi/hosttelemetry to pass, got: %v", problems)
+	}
+}
+
+func TestPinParity_StrictPausedManifestAndAncestryGuardrail(t *testing.T) {
+	dir := makeJarvisFixture(t, validJarvisLock, validJarvisGoMod)
+	manifest := filepath.Join(dir, "train.json")
+	body := `{
+  "train_id": "t-paused",
+  "paused": true,
+  "pause_reason": "incident freeze",
+  "upstreams": {
+    "DevCouncil": {"repo": "bharathvbcr/DevCouncil", "branch": "main", "commit": "1111111111111111111111111111111111111111"},
+    "Manvi": {"repo": "bharathvbcr/Manvi", "branch": "main", "commit": "2222222222222222222222222222222222222222"},
+    "gusset": {"repo": "bharathvbcr/gusset", "branch": "main", "commit": "3333333333333333333333333333333333333333"}
+  }
+}`
+	if err := os.WriteFile(manifest, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allAncestors := func(context.Context, string, string, string) (bool, error) { return true, nil }
+
+	// 1. Strict mode without explicit override fails even if ancestry is valid.
+	problems := checkPinParity(pinParityOptions{
+		Root:            dir,
+		ManifestPath:    manifest,
+		StrictManifest:  true,
+		AncestryChecker: allAncestors,
+	})
+	if len(problems) != 1 || !strings.Contains(problems[0], "refusing paused manifest in strict mode") {
+		t.Fatalf("strict paused without override: got %q", problems)
+	}
+
+	// 2. Strict mode with explicit override passes when all pinned commits are
+	// ancestors of their upstream default branches.
+	problems = checkPinParity(pinParityOptions{
+		Root:                dir,
+		ManifestPath:        manifest,
+		StrictManifest:      true,
+		AllowPausedManifest: true,
+		AncestryChecker:     allAncestors,
+	})
+	if len(problems) != 0 {
+		t.Fatalf("strict paused with override and valid ancestry: got %q", problems)
+	}
+
+	// 3. Paused manifest STILL fails if any pinned commit is not an ancestor of
+	// its upstream default branch (even with AllowPausedManifest).
+	problems = checkPinParity(pinParityOptions{
+		Root:                dir,
+		ManifestPath:        manifest,
+		StrictManifest:      true,
+		AllowPausedManifest: true,
+		AncestryChecker: func(_ context.Context, repo, branch, sha string) (bool, error) {
+			if repo == "bharathvbcr/Manvi" {
+				return false, nil
+			}
+			return true, nil
+		},
+	})
+	if len(problems) != 1 || !strings.Contains(problems[0], "ancestry violation: Manvi pin") {
+		t.Fatalf("paused manifest with unmerged Manvi commit: got %q", problems)
+	}
+
+	// 4. Ancestry lookup errors fail closed.
+	problems = checkPinParity(pinParityOptions{
+		Root:                dir,
+		ManifestPath:        manifest,
+		StrictManifest:      true,
+		AllowPausedManifest: true,
+		AncestryChecker: func(_ context.Context, repo, _ string, _ string) (bool, error) {
+			if repo == "bharathvbcr/gusset" {
+				return false, errors.New("network timeout")
+			}
+			return true, nil
+		},
+	})
+	if len(problems) != 1 || !strings.Contains(problems[0], "ancestry check failed for gusset") {
+		t.Fatalf("ancestry lookup error: got %q", problems)
+	}
+}
+
+func TestIsAncestorCompareStatus(t *testing.T) {
+	cases := []struct {
+		status   string
+		behindBy int
+		want     bool
+	}{
+		{"identical", 0, true},
+		{"ahead", 0, true},
+		{"ahead", 1, false},
+		{"behind", 3, false},
+		{"diverged", 2, false},
+		{"", 0, false},
+	}
+	for _, tc := range cases {
+		if got := isAncestorCompareStatus(tc.status, tc.behindBy); got != tc.want {
+			t.Errorf("isAncestorCompareStatus(%q, %d) = %v, want %v", tc.status, tc.behindBy, got, tc.want)
+		}
+	}
+}
+
+func TestParseCompareStatusAndBehind_IgnoresLargeTrailingPayload(t *testing.T) {
+	// Even if trailing files array is truncated/huge, status and behind_by
+	// are decoded without buffering the rest of the response.
+	payload := `{"base_commit":{"sha":"abc"},"status":"ahead","ahead_by":12,"behind_by":0,"files":[{"patch":"` + strings.Repeat("x", 1024)
+	status, behind, err := parseCompareStatusAndBehind(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if status != "ahead" || behind != 0 {
+		t.Fatalf("got (%q, %d), want (ahead, 0)", status, behind)
 	}
 }

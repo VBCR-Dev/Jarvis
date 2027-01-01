@@ -13,7 +13,7 @@ require (
 require (
 	github.com/awnumar/memcall v0.4.0 // indirect
 	github.com/awnumar/memguard v0.23.0 // indirect
-	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261230001316-79ee911d6211 // indirect
+	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261231104032-ed7db3a08167 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
