@@ -559,6 +559,23 @@ func TestPluginManifestIsWhatManviLoads(t *testing.T) {
 	if server.Name != "jarvis" || server.Command != "jarvis" || !slices.Equal(server.Args, []string{"mcp"}) || filepath.Base(server.Cwd) != "jarvis" {
 		t.Fatalf("server = %+v", server)
 	}
+	for _, wantVar := range []string{"JARVIS_AGENT_MODE", "JARVIS_MCP_SOCKET", "JARVIS_STATE_DIR", "GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} {
+		if !slices.Contains(server.EnvPassthrough, wantVar) {
+			t.Fatalf("plugins/jarvis/mcp.json env_passthrough missing %q: %v", wantVar, server.EnvPassthrough)
+		}
+	}
+	t.Setenv("JARVIS_AGENT_MODE", "default")
+	t.Setenv("GEMINI_API_KEY", "test-gemini-passthrough-key")
+	t.Setenv("UNDECLARED_SECRET_KEY", "must-not-leak")
+	childEnv := mcp.ChildEnv(server, server.Cwd)
+	if !slices.Contains(childEnv, "JARVIS_AGENT_MODE=default") || !slices.Contains(childEnv, "GEMINI_API_KEY=test-gemini-passthrough-key") {
+		t.Fatalf("ChildEnv did not forward declared env_passthrough vars: %v", childEnv)
+	}
+	for _, entry := range childEnv {
+		if strings.HasPrefix(entry, "UNDECLARED_SECRET_KEY=") {
+			t.Fatalf("ChildEnv leaked undeclared env var: %q", entry)
+		}
+	}
 	if _, _, err := lookupCommand(server.Args); err != nil {
 		t.Fatal(err)
 	}

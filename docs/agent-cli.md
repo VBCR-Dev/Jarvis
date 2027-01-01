@@ -327,16 +327,52 @@ which it keeps running until it is stopped.
 
 ### Loading Jarvis in a Manvi agent
 
-`plugins/jarvis/` is an Agent Plugin 1.0 manifest that runs `jarvis mcp`. Point
-Manvi's plugin directories at it with `jarvis` on `PATH`. Manvi refuses to start
-the server until its fingerprint is in `mcp-trust.json` or `MANVI_MCP_TRUST`. It
-starts it in the manifest's directory, from which `jarvis mcp` finds the checkout
-above it, and passes on few environment variables: `JARVIS_*` and
-`GEMINI_API_KEY` are not among them, so a daemon it starts runs in default mode
-and its live discovery has no credential.
+There are two ways to connect Jarvis to Manvi, depending on whether you want an
+agent tool server (MCP) or a unified host-plane NDJSON stream (`manvi serve`):
 
-The pinned Manvi has no `serve --module`, so Jarvis cannot be mounted inside a
-`manvi serve` host.
+1. **Agent Plugin 1.0 MCP (`plugins/jarvis/mcp.json`):** `plugins/jarvis/` is an
+   Agent Plugin 1.0 manifest that runs `jarvis mcp`. Point Manvi's plugin
+   directories at it with `jarvis` on `PATH`. Manvi refuses to start the server
+   until its SHA-256 fingerprint is authorized in `mcp-trust.json` or
+   `MANVI_MCP_TRUST`. Because `plugins/jarvis/mcp.json` declares
+   `env_passthrough` for `JARVIS_*` (`JARVIS_AGENT_MODE`, `JARVIS_MCP_SOCKET`,
+   `JARVIS_STATE_DIR`, `JARVIS_LOG_DIR`, `JARVIS_FILE_LOG`, `JARVIS_LOG_LEVEL`)
+   and provider API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+   `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY`,
+   `OPENROUTER_API_KEY`, `LOCAL_API_KEY`), Manvi forwards only those authorized
+   variables (preserving `baseEnvAllowlist` isolation for everything else and
+   arming its credential scrubber with forwarded values). It starts `jarvis mcp`
+   in the manifest's directory, from which it finds the checkout above it, so
+   live discovery and mode settings work out of the box once trusted.
+
+2. **Out-of-process host module (`manvi serve --module`):** To expose `jarvis.*`
+   operations alongside Manvi's own planes on a single NDJSON connection (for a
+   desktop or IDE host), pass a repeatable `--module /absolute/jarvis-module.json`
+   flag (or `MANVI_SERVE_MODULES`) to `manvi serve`:
+
+   ```json
+   {
+     "name": "jarvis",
+     "namespace": "jarvis",
+     "socket": "/tmp/jarvis-1000/jarvis.sock",
+     "command": "jarvis",
+     "args": ["serve", "--listen", "/tmp/jarvis-1000/jarvis.sock", "--idle-exit", "5m"],
+     "env_passthrough": ["JARVIS_AGENT_MODE", "GEMINI_API_KEY"]
+   }
+   ```
+
+   `command` and `args` are optional when `jarvis serve --listen` is already
+   running. Before dialing or spawning anything, `manvi serve` validates the
+   declaration (refusing reserved Manvi namespaces, relative paths, and invalid
+   `env_passthrough` identifiers) and checks its SHA-256 fingerprint against
+   `mcp-trust.json` / `MANVI_MCP_TRUST`. Untrusted or colliding registrations
+   fail closed before `manvi serve` accepts protocol input. Once trusted,
+   `manvi serve` verifies peer UID on the `0700`/`0600` Unix socket, runs a
+   `hello` handshake to discover `jarvis.*` operations, forwards requests and
+   `serve.cancel` cancellations with correlated wire errors (including
+   `E_CONTROLLER_BUSY` if another controller holds the socket), scrubs declared
+   `env`/`env_passthrough` secrets from child stderr and wire errors, and shuts
+   down any spawned module cleanly when stdin closes.
 
 ## Exit codes
 

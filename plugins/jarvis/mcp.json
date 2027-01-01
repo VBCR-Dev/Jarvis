@@ -5,6 +5,22 @@
       "command": "jarvis",
       "args": [
         "mcp"
+      ],
+      "env_passthrough": [
+        "JARVIS_AGENT_MODE",
+        "JARVIS_MCP_SOCKET",
+        "JARVIS_STATE_DIR",
+        "JARVIS_LOG_DIR",
+        "JARVIS_FILE_LOG",
+        "JARVIS_LOG_LEVEL",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "GROK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LOCAL_API_KEY"
       ]
     }
   }
