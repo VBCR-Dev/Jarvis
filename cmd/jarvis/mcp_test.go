@@ -22,15 +22,18 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
+// shortTempBase is a folder short enough to hold sockets a few folders down. The
+// system's own can be too long for a socket address on macOS; Windows has no /tmp.
+func shortTempBase() string {
+	if runtime.GOOS == "windows" {
+		return os.TempDir()
+	}
+	return "/tmp"
+}
+
 func shortSocketPath(t *testing.T) string {
 	t.Helper()
-	// The system's own folder can be too long for a socket address on macOS;
-	// Windows has no /tmp.
-	base := "/tmp"
-	if runtime.GOOS == "windows" {
-		base = os.TempDir()
-	}
-	dir, err := os.MkdirTemp(base, "jvs-")
+	dir, err := os.MkdirTemp(shortTempBase(), "jvs-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +404,7 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
-	dir, err := os.MkdirTemp("", "jt-")
+	dir, err := os.MkdirTemp(shortTempBase(), "jt-")
 	if err != nil {
 		panic(err)
 	}

@@ -140,6 +140,20 @@ func TestJobsCancellationFailureAndInvalidResults(t *testing.T) {
 	}
 }
 
+// The Windows clock moves in steps of up to 16 ms, so jobs share finish times.
+func TestJobsThatFinishedTogetherAreEvictedInOrder(t *testing.T) {
+	now := time.Now()
+	registry := jobRegistry{jobs: map[string]*backgroundJob{}}
+	for i := range maxJobs {
+		registry.jobs[string(rune('a'+i))] = &backgroundJob{finished: now, order: uint64(i + 1)}
+	}
+	for i := range maxJobs {
+		if !registry.evictOldest("") || registry.jobs[string(rune('a'+i))] != nil {
+			t.Fatalf("job %d was not evicted in its turn", i)
+		}
+	}
+}
+
 func TestJobsExpireAndEvictOnlyCompletedResults(t *testing.T) {
 	var registry jobRegistry
 	var first JobView

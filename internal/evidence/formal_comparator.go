@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/bharathvbcr/Jarvis/internal/realpath"
 )
@@ -150,21 +151,28 @@ func stagePinnedVerifier(raw []byte, ext string) (string, func(), error) {
 	}
 	discard := func() { _ = os.RemoveAll(dir) }
 	path := filepath.Join(dir, "verifier"+ext)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
-	if err != nil {
-		discard()
-		return "", nil, err
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		discard()
-		return "", nil, err
-	}
-	if err := f.Close(); err != nil {
+	if err := writeExecutable(path, raw); err != nil {
 		discard()
 		return "", nil, err
 	}
 	return path, discard, nil
+}
+
+// writeExecutable creates path with raw as its content. A process started while
+// the file is open for writing inherits the descriptor until it execs, and
+// Linux refuses to execute the file that long ("text file busy"), so none is
+// started before the file is closed.
+func writeExecutable(path string, raw []byte) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	return f.Close()
 }
 
 // VerifyAgainstHeldOutLock wraps Verify with pre- and post-execution
