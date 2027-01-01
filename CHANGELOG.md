@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The host builds on macOS again: the umbrella archive's lockfile held `libc` 0.2.189, which lacks a constant gusset uses on Apple systems.
 - `dev test` and `dev gusset` no longer go silent in Manvi's Go tests, as a Windows CI run did for 83 minutes until the job's own limit. The step now streams (`go test -json`, shown as the usual text), says what is running after two quiet minutes, is stopped after 45, and names every package and test that started and never finished. It runs with `-count=1`, as Manvi's own CI does: `go test`'s result cache looks up again, after the tests have passed and outside `-timeout`, every path in the module that they touched, which is the likely but unproven cause. The Rust binaries those tests execute are built in a step ahead of them.
 - On Windows, stopping a `dev test` step stops everything it started, through a job object. Only the direct child was stopped before.
 - The README says that private files on Windows are only as private as the product folder: Jarvis sets no access list there.
