@@ -75,8 +75,14 @@ func AgentSocketPath(explicit, root string, mode app.AgentMode) (string, error) 
 		name += "-yolo"
 	}
 	dir := fmt.Sprintf("jarvis-%d", os.Geteuid())
-	path := filepath.Join(os.TempDir(), dir, name+".sock")
-	if !filepath.IsAbs(path) || len(path) > maxSocketPath {
+	base := os.TempDir()
+	path, bound := filepath.Join(base, dir, name+".sock"), ""
+	// The host binds the path with its links resolved, which can be longer:
+	// macOS keeps its temporary folders under /var, a link to /private/var.
+	if real, err := filepath.EvalSymlinks(base); err == nil {
+		bound = filepath.Join(real, dir, name+".sock")
+	}
+	if !filepath.IsAbs(path) || max(len(path), len(bound)) > maxSocketPath {
 		path = filepath.Join("/tmp", dir, name+".sock")
 	}
 	return path, nil

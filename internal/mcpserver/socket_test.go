@@ -83,6 +83,16 @@ func TestAgentSocketPath(t *testing.T) {
 	if p := path("", root, app.AgentModeDefault); len(p) > maxSocketPath {
 		t.Errorf("default path is %d bytes", len(p))
 	}
+	// The host binds the resolved path, so that one has to fit as well.
+	long := filepath.Join(t.TempDir(), strings.Repeat("y", 100))
+	short := filepath.Join(socketDir(t), "l")
+	if err := errors.Join(os.Mkdir(long, 0o700), os.Symlink(long, short)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", short)
+	if p := path("", root, app.AgentModeDefault); strings.HasPrefix(p, short) {
+		t.Errorf("%s resolves to a path too long to bind", p)
+	}
 	for _, bad := range []string{"relative.sock", "/tmp/" + strings.Repeat("x", 120)} {
 		if _, err := AgentSocketPath(bad, root, app.AgentModeDefault); err == nil {
 			t.Errorf("%q was accepted", bad)
