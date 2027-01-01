@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,6 +23,8 @@ import (
 var (
 	releaseVersionPattern    = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
 	plistShortVersionPattern = regexp.MustCompile(`(<key>CFBundleShortVersionString</key>\s*<string>)([^<]*)(</string>)`)
+	commitHashPattern        = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	sha256HexPattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 func validateReleaseVersion(version string) error {
@@ -624,6 +627,7 @@ type buildVerification struct {
 	RecordedDate         string                    `json:"recorded_date"`
 	Platform             string                    `json:"platform"`
 	JarvisSourceRevision string                    `json:"jarvis_source_revision"`
+	JarvisSourceScope    string                    `json:"jarvis_source_scope,omitempty"`
 	Upstream             buildVerificationUpstream `json:"upstream"`
 	Files                []packageFile             `json:"files"`
 }
@@ -745,8 +749,9 @@ func writeBuildVerification(ctx context.Context, root, bundles, version, outPath
 }
 
 // checkBuildVerificationFreshness validates that evidence/build-verification.json
-// matches upstream.lock.json (Manvi, DevCouncil, and Gusset revisions plus the
-// lockfile's SHA-256) without requiring full release archive generation.
+// is a complete, non-partial manifest matching upstream.lock.json, shipped
+// binaries, upstream source bundles, and (when Git history is not shallow)
+// commit ancestry, date, and lockfile recency.
 func checkBuildVerificationFreshness(root string) error {
 	pins, err := readPinsFrom(root)
 	if err != nil {
@@ -768,6 +773,18 @@ func checkBuildVerificationFreshness(root string) error {
 	if manifest.SchemaVersion != 1 {
 		return fmt.Errorf("evidence/build-verification.json schema_version=%d, want 1", manifest.SchemaVersion)
 	}
+	if manifest.JarvisSourceScope != "" {
+		return fmt.Errorf("evidence/build-verification.json has non-empty jarvis_source_scope (%q); regenerate a full manifest", manifest.JarvisSourceScope)
+	}
+	if !commitHashPattern.MatchString(manifest.JarvisSourceRevision) {
+		return fmt.Errorf("evidence/build-verification.json jarvis_source_revision=%q is not a 40-hex commit hash", manifest.JarvisSourceRevision)
+	}
+	if len(manifest.RecordedDate) != len("2006-01-02") {
+		return fmt.Errorf("evidence/build-verification.json recorded_date=%q must match YYYY-MM-DD", manifest.RecordedDate)
+	}
+	if _, err := time.Parse("2006-01-02", manifest.RecordedDate); err != nil {
+		return fmt.Errorf("evidence/build-verification.json recorded_date=%q must match YYYY-MM-DD: %w", manifest.RecordedDate, err)
+	}
 	for _, check := range []struct {
 		name string
 		got  string
@@ -784,18 +801,82 @@ func checkBuildVerificationFreshness(root string) error {
 			return fmt.Errorf("evidence/build-verification.json upstream.%s=%s disagrees with upstream.lock.json=%s", check.name, check.got, check.want)
 		}
 	}
-	lockEntryFound := false
+
+	seen := make(map[string]packageFile, len(manifest.Files))
 	for _, f := range manifest.Files {
-		if f.Path == "upstream.lock.json" {
-			lockEntryFound = true
-			if f.SHA256 != lockSHA {
-				return fmt.Errorf("evidence/build-verification.json upstream.lock.json sha256=%s disagrees with on-disk sha256=%s", f.SHA256, lockSHA)
-			}
-			break
+		if f.Path == "" {
+			return errors.New("evidence/build-verification.json contains files entry with empty path")
+		}
+		if _, dup := seen[f.Path]; dup {
+			return fmt.Errorf("evidence/build-verification.json contains duplicate files entry for %s", f.Path)
+		}
+		if !sha256HexPattern.MatchString(f.SHA256) {
+			return fmt.Errorf("evidence/build-verification.json files entry %s has invalid sha256=%q", f.Path, f.SHA256)
+		}
+		if f.Bytes <= 0 {
+			return fmt.Errorf("evidence/build-verification.json files entry %s has non-positive bytes=%d", f.Path, f.Bytes)
+		}
+		seen[f.Path] = f
+	}
+
+	lockEntry, ok := seen["upstream.lock.json"]
+	if !ok {
+		return errors.New("evidence/build-verification.json missing files entry for upstream.lock.json")
+	}
+	if lockEntry.SHA256 != lockSHA {
+		return fmt.Errorf("evidence/build-verification.json upstream.lock.json sha256=%s disagrees with on-disk sha256=%s", lockEntry.SHA256, lockSHA)
+	}
+
+	suffix := ""
+	if strings.HasPrefix(manifest.Platform, "windows/") {
+		suffix = ".exe"
+	}
+	for _, name := range shippedBinaries {
+		wantPath := "build/" + name + suffix
+		if _, ok := seen[wantPath]; !ok {
+			return fmt.Errorf("evidence/build-verification.json missing files entry for %s", wantPath)
 		}
 	}
-	if !lockEntryFound {
-		return errors.New("evidence/build-verification.json missing files entry for upstream.lock.json")
+	for _, p := range pins.checkouts("", "", "") {
+		wantPath := "build/upstream/" + p.name + ".bundle"
+		if _, ok := seen[wantPath]; !ok {
+			return fmt.Errorf("evidence/build-verification.json missing files entry for %s", wantPath)
+		}
+	}
+
+	ctx := context.Background()
+	shallow, err := git(ctx, root, "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		return fmt.Errorf("check git shallow status: %w", err)
+	}
+	if shallow == "true" {
+		return nil
+	}
+
+	if _, err := git(ctx, root, "merge-base", "--is-ancestor", manifest.JarvisSourceRevision, "HEAD"); err != nil {
+		return fmt.Errorf("evidence/build-verification.json jarvis_source_revision=%s is not an ancestor of HEAD: %w", manifest.JarvisSourceRevision, err)
+	}
+	commitUnixStr, err := git(ctx, root, "show", "-s", "--format=%ct", manifest.JarvisSourceRevision)
+	if err != nil {
+		return fmt.Errorf("read commit date for jarvis_source_revision=%s: %w", manifest.JarvisSourceRevision, err)
+	}
+	commitUnix, err := strconv.ParseInt(commitUnixStr, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse commit timestamp %q for jarvis_source_revision=%s: %w", commitUnixStr, manifest.JarvisSourceRevision, err)
+	}
+	commitDate := time.Unix(commitUnix, 0).UTC().Format("2006-01-02")
+	if manifest.RecordedDate != commitDate {
+		return fmt.Errorf("evidence/build-verification.json recorded_date=%s disagrees with jarvis_source_revision %s UTC commit date=%s", manifest.RecordedDate, manifest.JarvisSourceRevision, commitDate)
+	}
+
+	lockCommit, err := git(ctx, root, "log", "-n", "1", "--format=%H", "--", "upstream.lock.json")
+	if err != nil {
+		return fmt.Errorf("find last commit modifying upstream.lock.json: %w", err)
+	}
+	if lockCommit != "" {
+		if _, err := git(ctx, root, "merge-base", "--is-ancestor", lockCommit, manifest.JarvisSourceRevision); err != nil {
+			return fmt.Errorf("evidence/build-verification.json jarvis_source_revision=%s is older than upstream.lock.json commit %s: %w", manifest.JarvisSourceRevision, lockCommit, err)
+		}
 	}
 	return nil
 }
