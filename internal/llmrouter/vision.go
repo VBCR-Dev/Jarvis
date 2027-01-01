@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -22,8 +23,9 @@ import (
 // transport supplies the retries, the admission gate, the proxy-free loopback
 // client and the refusal of cross-origin redirects.
 type visionAdapter struct {
-	target Target
-	client *transport.Client
+	target                Target
+	client                *transport.Client
+	cacheHintsUnsupported atomic.Bool
 }
 
 const (
@@ -137,6 +139,7 @@ type visionRequest struct {
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 	Reasoning           map[string]any  `json:"reasoning,omitempty"`
 	Think               *bool           `json:"think,omitempty"`
+	PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
 }
 
 type visionMessage struct {
@@ -170,14 +173,25 @@ func (a *visionAdapter) Stream(ctx context.Context, req llm.Request) (llm.Stream
 	} else if req.Effort != "" && !capability.SupportsReasoning {
 		return nil, fmt.Errorf("%s: reasoning effort is not supported", a.target.Provider)
 	}
-	body, err := a.encode(req)
+	body, sentCacheHints, err := a.encode(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", a.target.Provider, err)
 	}
+	retried := false
 	resp, err := a.client.Post(ctx, "/chat/completions", body)
-	if err != nil && a.target.Provider == OpenRouter && req.Effort == "" && reasoningMandatory(err) {
+	if err != nil && !retried && sentCacheHints && cacheHintRejected(err) {
+		a.cacheHintsUnsupported.Store(true)
+		retried = true
+		body, _, err = a.encode(req)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", a.target.Provider, err)
+		}
+		resp, err = a.client.Post(ctx, "/chat/completions", body)
+	}
+	if err != nil && !retried && a.target.Provider == OpenRouter && req.Effort == "" && reasoningMandatory(err) {
 		// Some OpenRouter models cannot run without reasoning. Ask again with
 		// the least of it and room for the answer.
+		retried = true
 		body.Reasoning = map[string]any{"effort": "low"}
 		body.MaxTokens = a.AppliedMaxTokens(req)
 		resp, err = a.client.Post(ctx, "/chat/completions", body)
@@ -211,11 +225,27 @@ func reasoningMandatory(err error) bool {
 	return strings.Contains(strings.ToLower(te.Body), "reasoning")
 }
 
-func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
+func cacheHintRejected(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) || (te.Status != http.StatusBadRequest && te.Status != http.StatusUnprocessableEntity) {
+		return false
+	}
+	lower := strings.ToLower(te.Body)
+	return strings.Contains(lower, "prompt_cache_key") || strings.Contains(lower, "cache_control")
+}
+
+func (a *visionAdapter) encode(req llm.Request) (*visionRequest, bool, error) {
 	out := &visionRequest{
 		Model: req.Model, Stream: true, StreamOptions: map[string]bool{"include_usage": true},
 		Temperature: req.Temperature, TopP: req.TopP, Stop: req.Stop,
 	}
+	useCacheHints := !a.cacheHintsUnsupported.Load() && !req.OneShot
+	sentCacheHints := false
+	if useCacheHints && req.PromptCacheKey != "" {
+		out.PromptCacheKey = req.PromptCacheKey
+		sentCacheHints = true
+	}
+	attachOpenRouterCacheControl := useCacheHints && a.target.Provider == OpenRouter && req.CachePrefixBlocks > 0
 	n := a.outputTokens(req)
 	switch a.target.Provider {
 	case OpenAI:
@@ -239,12 +269,24 @@ func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
 		out.ReasoningEffort = req.Effort
 	}
 	if strings.TrimSpace(req.System) != "" {
-		out.Messages = append(out.Messages, visionMessage{Role: "system", Content: req.System})
+		if attachOpenRouterCacheControl {
+			part := textPart(req.System)
+			part["cache_control"] = map[string]any{"type": "ephemeral"}
+			out.Messages = append(out.Messages, visionMessage{Role: "system", Content: []map[string]any{part}})
+			sentCacheHints = true
+		} else {
+			out.Messages = append(out.Messages, visionMessage{Role: "system", Content: req.System})
+		}
 	}
 	for i, m := range req.Messages {
 		msgs, err := encodeVisionMessage(m)
 		if err != nil {
-			return nil, fmt.Errorf("message %d: %w", i, err)
+			return nil, false, fmt.Errorf("message %d: %w", i, err)
+		}
+		if i == 0 && attachOpenRouterCacheControl && m.Role == llm.RoleUser && len(msgs) == 1 && msgs[0].Role == "user" {
+			if attachOpenRouterPrefixBreakpoint(&msgs[0], len(m.Content), req.CachePrefixBlocks) {
+				sentCacheHints = true
+			}
 		}
 		out.Messages = append(out.Messages, msgs...)
 	}
@@ -256,14 +298,41 @@ func (a *visionAdapter) encode(req llm.Request) (*visionRequest, error) {
 		if len(bytes.TrimSpace(t.InputSchema)) == 0 {
 			tool.Function.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
 		} else if !json.Valid(t.InputSchema) {
-			return nil, fmt.Errorf("tool %q has an invalid input schema", t.Name)
+			return nil, false, fmt.Errorf("tool %q has an invalid input schema", t.Name)
 		}
 		out.Tools = append(out.Tools, tool)
 	}
 	if req.NoToolCalls && len(out.Tools) > 0 {
 		out.ToolChoice = "none"
 	}
-	return out, nil
+	return out, sentCacheHints, nil
+}
+
+func attachOpenRouterPrefixBreakpoint(msg *visionMessage, origBlocks, prefixBlocks int) bool {
+	if prefixBlocks <= 0 || prefixBlocks > origBlocks {
+		return false
+	}
+	switch c := msg.Content.(type) {
+	case string:
+		if origBlocks != 1 || prefixBlocks != 1 {
+			return false
+		}
+		part := textPart(c)
+		part["cache_control"] = map[string]any{"type": "ephemeral"}
+		msg.Content = []map[string]any{part}
+		return true
+	case []map[string]any:
+		if len(c) != origBlocks {
+			return false
+		}
+		for idx := prefixBlocks - 1; idx >= 0; idx-- {
+			if c[idx]["type"] == "text" {
+				c[idx]["cache_control"] = map[string]any{"type": "ephemeral"}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func textPart(text string) map[string]any { return map[string]any{"type": "text", "text": text} }

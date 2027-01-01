@@ -59,7 +59,7 @@ func (p *recordingProvider) Stream(_ context.Context, req llm.Request) (llm.Stre
 func TestDiscoveryPrefixStabilityAndAXDeltasAcrossTurns(t *testing.T) {
 	b := bus.New()
 	log := session.NewLog()
-	if err := attachDiscoveryCacheHints(b, "run-prefix-1"); err != nil {
+	if err := attachDiscoveryCacheHints(b, "north", "bank-demo", computer.ModeDrive); err != nil {
 		t.Fatal(err)
 	}
 	registry := tools.NewRegistry(b)
@@ -198,7 +198,7 @@ func TestDiscoveryPrefixStabilityAndAXDeltasAcrossTurns(t *testing.T) {
 		t.Fatalf("delta tool results did not shrink vs anchor: anchor=%d d2=%d d3=%d", len(toolTexts[0]), len(toolTexts[1]), len(toolTexts[2]))
 	}
 
-	wantKey := discoveryPromptCacheKey("run-prefix-1")
+	wantKey := discoveryPromptCacheKey("north", "bank-demo", computer.ModeDrive, provider.requests[0].Tools)
 	firstTools, err := json.Marshal(provider.requests[0].Tools)
 	if err != nil {
 		t.Fatal(err)
@@ -310,5 +310,122 @@ func TestAssistSetsOneShotAndSendsCompactDeduplicatedSnapshot(t *testing.T) {
 		if strings.Contains(tb.Text, volatile) {
 			t.Fatalf("assist snapshot leaked volatile field %q: %s", volatile, tb.Text)
 		}
+	}
+}
+
+func TestDiscoveryPromptCacheKeyCrossRunStabilityAndIsolation(t *testing.T) {
+	runOnce := func(tenant, app string, mode computer.SessionMode, schemas []llm.ToolSchema) string {
+		t.Helper()
+		b := bus.New()
+		log := session.NewLog()
+		if err := attachDiscoveryCacheHints(b, tenant, app, mode); err != nil {
+			t.Fatal(err)
+		}
+		registry := tools.NewRegistry(b)
+		for _, schema := range schemas {
+			s := schema
+			if err := registry.Register(tools.Tool{
+				Schema: s,
+				Handler: func(context.Context, tools.Call) tools.Result {
+					return tools.Result{Content: llm.Content{llm.TextBlock{Text: "ok"}}}
+				},
+				Group: tools.GroupCore,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		provider := &recordingProvider{}
+		loop, err := agent.NewLoop(agent.Config{
+			Provider:        provider,
+			Model:           DiscoveryModel,
+			SystemPrompt:    discoverySystemPrompt(DiscoveryPromptRevision),
+			MaxSteps:        2,
+			MaxTokens:       1024,
+			AssertInvariant: true,
+		}, b, log, registry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loop.Run(context.Background(), llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: "lookup balance"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.requests) != 1 {
+			t.Fatalf("recorded %d requests, want 1", len(provider.requests))
+		}
+		return provider.requests[0].PromptCacheKey
+	}
+
+	toolA := llm.ToolSchema{
+		Name:        "desktop_observe",
+		Description: "Observe window",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+	}
+	toolB := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`),
+	}
+	toolBWhitespace := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage("{\n  \"type\": \"object\",\n  \"properties\": {\n    \"id\": { \"type\": \"string\" }\n  }\n}"),
+	}
+	toolBModified := llm.ToolSchema{
+		Name:        "desktop_click",
+		Description: "Click control",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"},"double":{"type":"boolean"}}}`),
+	}
+
+	// Cross-run stability: two consecutive runs with identical prefix share the exact same key.
+	run1Key := runOnce("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	run2Key := runOnce("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	if run1Key == "" || run1Key != run2Key {
+		t.Fatalf("consecutive runs did not share PromptCacheKey: run1=%q run2=%q", run1Key, run2Key)
+	}
+	if !strings.Contains(run1Key, DiscoveryPromptRevision) {
+		t.Fatalf("PromptCacheKey %q missing DiscoveryPromptRevision %q", run1Key, DiscoveryPromptRevision)
+	}
+
+	// Canonical tool schema stability: different registration order and JSON whitespace produce the same key.
+	reorderedKey := discoveryPromptCacheKey("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolBWhitespace, toolA})
+	if reorderedKey != run1Key {
+		t.Fatalf("canonical tool schema key drifted: got %q, want %q", reorderedKey, run1Key)
+	}
+
+	// Tool schema sensitivity: modifying or adding a tool changes the key.
+	modifiedSchemaKey := runOnce("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolBModified})
+	if modifiedSchemaKey == run1Key {
+		t.Fatalf("modified tool schema produced identical key %q", modifiedSchemaKey)
+	}
+	subsetSchemaKey := runOnce("north", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA})
+	if subsetSchemaKey == run1Key {
+		t.Fatalf("subset tool schema produced identical key %q", subsetSchemaKey)
+	}
+
+	// Mode sensitivity: dry_run vs drive vs background produce distinct keys.
+	dryRunKey := runOnce("north", "bank-demo", computer.ModeDryRun, []llm.ToolSchema{toolA, toolB})
+	bgKey := runOnce("north", "bank-demo", computer.ModeBackground, []llm.ToolSchema{toolA, toolB})
+	if dryRunKey == run1Key || bgKey == run1Key || dryRunKey == bgKey {
+		t.Fatalf("modes did not produce distinct keys: drive=%q dry_run=%q background=%q", run1Key, dryRunKey, bgKey)
+	}
+
+	// Tenant and application isolation.
+	southKey := runOnce("south", "bank-demo", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	if southKey == run1Key {
+		t.Fatalf("different tenants produced identical key %q", southKey)
+	}
+	otherAppKey := runOnce("north", "other-app", computer.ModeDrive, []llm.ToolSchema{toolA, toolB})
+	if otherAppKey == run1Key {
+		t.Fatalf("different applications produced identical key %q", otherAppKey)
+	}
+
+	// Delimiter escaping prevents cross-field collisions.
+	colonKey1 := discoveryPromptCacheKey("a:b", "c", computer.ModeDrive, []llm.ToolSchema{toolA})
+	colonKey2 := discoveryPromptCacheKey("a", "b:c", computer.ModeDrive, []llm.ToolSchema{toolA})
+	if colonKey1 == colonKey2 {
+		t.Fatalf("colon-separated tenant/app collided: %q", colonKey1)
 	}
 }
