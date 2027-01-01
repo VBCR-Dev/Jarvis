@@ -121,6 +121,7 @@ type TaskMemoryEntry struct {
 	Revision          string               `json:"revision"`
 	CapabilitySHA256  string               `json:"capability_sha256"`
 	CapabilityPath    string               `json:"capability_path"`
+	ContractPath      string               `json:"contract_path,omitempty"`
 	Parameters        []workflow.Parameter `json:"parameters,omitempty"`
 	ReadOnly          bool                 `json:"read_only"`
 	WindowFingerprint UIFingerprint        `json:"window_fingerprint,omitempty"`
@@ -455,6 +456,9 @@ func (s *TaskMemoryStore) UpsertEntry(entry TaskMemoryEntry, clean func(string) 
 				// The first phrasing stays the key; later ones match exactly
 				// through the descriptions.
 				entry.IntentHash = cur.IntentHash
+			}
+			if entry.ContractPath == "" {
+				entry.ContractPath = cur.ContractPath
 			}
 			if entry.DriftedAt == "" {
 				entry.DriftedAt = cur.DriftedAt

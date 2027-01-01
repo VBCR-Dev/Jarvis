@@ -87,6 +87,7 @@ type App struct {
 	routerReplayHook      func(context.Context, StartRequest) (RunView, error)
 	routerDiscoveryHook   func(context.Context, DiscoveryRequest) (RunView, error)
 	onQualificationNeeded func(catalog.Entry)
+	qualifySem            chan struct{}
 	voice                 voiceState
 	instantRepeat         instant.RepeatState // the last scroll of the fast path, for "again"
 	humanActs             atomic.Uint64
@@ -443,7 +444,7 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	resolver := credentials.NewResolver()
 	llmrouter.RegisterCredentials(resolver)
 	ctx, cancel := context.WithCancel(ctx)
-	return &App{
+	app := &App{
 		cfg:            cfg,
 		verifierSHA256: verifierSHA,
 		ctx:            ctx,
@@ -453,12 +454,15 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 		modelProfile:   profile,
 		taskMemory:     newTaskMemoryStore(root),
 		hints:          NewHintStore(root),
+		qualifySem:     make(chan struct{}, defaultMaxQualificationWorkers),
 		adapters: map[string]TargetAdapter{
 			BankApplication:        &BankAdapter{},
 			VaniDesktopApplication: &VaniDesktopAdapter{},
 		},
 		defaultAdapter: &DesktopAdapter{},
-	}, nil
+	}
+	app.onQualificationNeeded = app.scheduleQualification
+	return app, nil
 }
 
 // ModelProfile returns the active workspace planner/decider ModelProfile.

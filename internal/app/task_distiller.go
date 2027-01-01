@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/evidence"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"github.com/bharathvbcr/Manvi/manvi/workflow/catalog"
 )
@@ -96,7 +99,7 @@ func (a *App) rememberDiscovery(req DiscoveryRequest, profile Profile, e *runEnt
 	}
 	published := exec.isPublished()
 	e.mu.Lock()
-	observation, capability := e.view.Observation, e.view.Capability
+	observation, capability, operator := e.view.Observation, e.view.Capability, e.operator
 	e.mu.Unlock()
 	if !published {
 		capability = workflow.Capability{} // the view still names the last one-step program
@@ -125,11 +128,42 @@ func (a *App) rememberDiscovery(req DiscoveryRequest, profile Profile, e *runEnt
 		NonSensitiveVals:  values,
 		WindowFingerprint: fingerprint,
 	}, clean)
+	if failure != nil {
+		return
+	}
+	if published {
+		if req.skipAutoDistill {
+			return
+		}
+		if capability.ID == "" || isDiscoveryProgram(capability.ID) || len(capability.Steps) == 0 {
+			return
+		}
+		a.ScheduleDistillation(DistillInput{
+			operator:          operator,
+			RunID:             e.view.RunID,
+			Tenant:            req.Tenant,
+			Application:       profile.Application,
+			Task:              req.Task,
+			CapabilityID:      capability.ID,
+			Description:       capability.Description,
+			Parameters:        capability.Parameters,
+			Targets:           capability.Targets,
+			Steps:             capability.Steps,
+			Outputs:           capability.Outputs,
+			Outcomes:          capability.Outcomes,
+			Recoveries:        capability.Recoveries,
+			NonSensitiveVals:  values,
+			WindowFingerprint: fingerprint,
+			Scrubber:          clean,
+		})
+		return
+	}
 	extracts := slices.ContainsFunc(steps, func(s workflow.Step) bool { return s.Kind == "extract" })
-	if published || failure != nil || !extracts {
+	if !extracts {
 		return
 	}
 	a.ScheduleDistillation(DistillInput{
+		operator:          operator,
 		RunID:             e.view.RunID,
 		Tenant:            req.Tenant,
 		Application:       profile.Application,
@@ -270,6 +304,11 @@ func (a *App) DistillNow(in DistillInput) (catalog.Entry, bool, error) {
 		descs = append(descs, desc)
 	}
 
+	contractPath, err := a.ensureCompanionContract(entry, publishedCap)
+	if err != nil {
+		return entry, dedup, err
+	}
+
 	memEntry := TaskMemoryEntry{
 		Tenant:            in.Tenant,
 		Application:       binding.Profile.Application,
@@ -279,6 +318,7 @@ func (a *App) DistillNow(in DistillInput) (catalog.Entry, bool, error) {
 		Revision:          entry.Revision,
 		CapabilitySHA256:  entry.SHA256,
 		CapabilityPath:    entry.Path,
+		ContractPath:      contractPath,
 		Parameters:        append([]workflow.Parameter(nil), publishedCap.Parameters...),
 		ReadOnly:          isReadOnlyCapability(publishedCap),
 		WindowFingerprint: fp,
@@ -363,10 +403,13 @@ func generalizeAcrossRuns(profile Profile, in DistillInput, history []Trajectory
 	}
 
 	// Rewrite literal step inputs whose values match a generalized non-sensitive key.
+	isTextInputStep := func(kind string) bool {
+		return kind == "set_value" || kind == "type_text"
+	}
 	steps := make([]workflow.Step, len(in.Steps))
 	for i, s := range in.Steps {
 		steps[i] = s
-		if s.Kind == "set_value" && s.Input.Source == "literal" && s.Input.Literal.Type == "string" {
+		if isTextInputStep(s.Kind) && s.Input.Source == "literal" && s.Input.Literal.Type == "string" {
 			lit := s.Input.Literal.Text
 			for _, k := range slices.Sorted(maps.Keys(generalizedKeys)) {
 				if curVal, ok := in.NonSensitiveVals[k]; ok && curVal == lit {
@@ -375,11 +418,11 @@ func generalizeAcrossRuns(profile Profile, in DistillInput, history []Trajectory
 				}
 			}
 		}
-		if s.Kind == "set_value" && s.Input.Source == "input" && s.Input.Key != "" {
-			if sp, ok := sensitiveByName[s.Input.Key]; ok {
+		if isTextInputStep(s.Kind) && steps[i].Input.Source == "input" && steps[i].Input.Key != "" {
+			if sp, ok := sensitiveByName[steps[i].Input.Key]; ok {
 				addParam(sp)
-			} else if _, ok := paramMap[s.Input.Key]; !ok {
-				addParam(workflow.Parameter{Name: s.Input.Key, Type: "string", Sensitive: false})
+			} else if _, ok := paramMap[steps[i].Input.Key]; !ok {
+				addParam(workflow.Parameter{Name: steps[i].Input.Key, Type: "string", Sensitive: false})
 			}
 		}
 	}
@@ -432,4 +475,123 @@ func deriveCapabilityID(application, task string) string {
 		id = id[:80]
 	}
 	return id
+}
+
+func safeContractSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || len(seg) > 96 {
+		return false
+	}
+	return !strings.ContainsAny(seg, `/\`)
+}
+
+// companionContractRelPath returns the workspace-relative path of the immutable
+// companion contract file for a published catalog revision. Companion contracts
+// live under .local/contracts/ rather than .local/catalog/<id>/ so catalog.Store.List
+// never mistakes them for capability artifacts.
+func companionContractRelPath(id, revision string) (string, error) {
+	if !safeContractSegment(id) || !safeContractSegment(revision) {
+		return "", errors.New("invalid capability identity for companion contract")
+	}
+	return filepath.ToSlash(filepath.Join(".local", "contracts", id, revision+".contract.json")), nil
+}
+
+// distilledContract builds an auditable evidence.Contract for a distilled or
+// published capability revision, requiring outcome.kind == "success" and
+// checking every declared output.
+func distilledContract(cap workflow.Capability) evidence.Contract {
+	criteria := []evidence.Criterion{
+		{
+			ID:       "outcome-success",
+			Fact:     "outcome.kind",
+			Required: true,
+			Predicate: evidence.Predicate{
+				Op:    "equals",
+				Value: json.RawMessage(`"success"`),
+			},
+		},
+	}
+
+	// Map each extracted output name to its target text_field control name when available.
+	extractTargetName := map[string]string{}
+	for _, s := range cap.Steps {
+		if s.Kind != "extract" || s.Output == "" || s.Target == "" {
+			continue
+		}
+		if _, exists := extractTargetName[s.Output]; exists {
+			continue
+		}
+		sel, ok := cap.Targets[s.Target]
+		if !ok {
+			continue
+		}
+		for _, rung := range sel.Ladder() {
+			if rung.Role == "text_field" && strings.TrimSpace(rung.Name) != "" {
+				extractTargetName[s.Output] = strings.TrimSpace(rung.Name)
+				break
+			}
+		}
+	}
+
+	seenOutputs := map[string]bool{}
+	for _, out := range cap.Outputs {
+		name := strings.TrimSpace(out.Name)
+		if name == "" || seenOutputs[name] {
+			continue
+		}
+		seenOutputs[name] = true
+		fact := "ui." + name
+		required := false
+		if targetName, ok := extractTargetName[name]; ok {
+			fact = "ui." + targetName
+			required = true
+		} else if out.Type == "money" && strings.EqualFold(name, "balance") {
+			fact = "balance_minor"
+			required = true
+		}
+		criteria = append(criteria, evidence.Criterion{
+			ID:       "output-" + name,
+			Fact:     fact,
+			Required: required,
+			Predicate: evidence.Predicate{
+				Op: "exists",
+			},
+		})
+	}
+
+	contractID := cap.ID
+	if cap.Revision != "" {
+		contractID += ".r" + cap.Revision
+	}
+	contractID += ".distilled"
+
+	return evidence.Contract{
+		SchemaVersion: 1,
+		ID:            contractID,
+		Criteria:      criteria,
+	}
+}
+
+// ensureCompanionContract writes an immutable companion contract JSON file on
+// disk for entry if it does not already exist and returns its workspace-relative path.
+func (a *App) ensureCompanionContract(entry catalog.Entry, cap workflow.Capability) (string, error) {
+	relPath, err := companionContractRelPath(entry.ID, entry.Revision)
+	if err != nil {
+		return "", err
+	}
+	absPath := a.resolve(relPath)
+	if _, err := os.Stat(absPath); err == nil {
+		return relPath, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	contract := distilledContract(cap)
+	raw, err := json.MarshalIndent(contract, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	raw = append(raw, '\n')
+	if err := writeAtomic(absPath, raw); err != nil {
+		return "", err
+	}
+	return relPath, nil
 }

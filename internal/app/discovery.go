@@ -58,6 +58,9 @@ type DiscoveryRequest struct {
 	// skipCatalogRoute is set by the task router, which has already matched the
 	// catalog: a drifted capability must not be picked again by the pre-loop one.
 	skipCatalogRoute bool
+	// skipAutoDistill is set by the task router so rememberDiscovery does not
+	// schedule a duplicate distillation alongside discoverTask.
+	skipAutoDistill bool
 }
 
 type discoveryGetRequest struct {
@@ -451,6 +454,10 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			return nil, err
 		}
 		publishedResult = &result
+		contractPath, contractErr := a.ensureCompanionContract(entry, p.Capability())
+		if contractErr != nil {
+			_ = record(computer.Record{Kind: "warning", Stage: "task_memory", Actor: "discovery", Reason: clean(contractErr.Error())})
+		}
 		if err := a.taskMemory.UpsertEntry(TaskMemoryEntry{
 			Tenant:            req.Tenant,
 			Application:       binding.Profile.Application,
@@ -459,6 +466,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 			Revision:          entry.Revision,
 			CapabilitySHA256:  entry.SHA256,
 			CapabilityPath:    entry.Path,
+			ContractPath:      contractPath,
 			Parameters:        capability.Parameters,
 			ReadOnly:          isReadOnlyCapability(capability),
 			WindowFingerprint: FingerprintFromObservation(exec.last, clean),
