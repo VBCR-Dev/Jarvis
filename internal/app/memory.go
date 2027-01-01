@@ -240,16 +240,38 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 	clean, guard := a.memoryCleaner(privacy)
 	frames, frameCount := readFramesForMemory(ctx, view.EvidenceDir, privacy, clean, guard)
 
-	var hits []evidence.LocatorHit
+	var selectorOutcomes []memory.SelectorOutcome
 	var recoveries []evidence.RecoveryApplied
 	outcome := view.State.Outcome
+	hasRecordedFailures := false
 	if recorder != nil {
 		recorder.mu.Lock()
 		bundle := recorder.bundle
+		recordedOutcomes := slices.Clone(recorder.selectorOutcomes)
 		recorder.mu.Unlock()
-		for _, h := range bundle.LocatorHits {
-			h.Target = clean(h.Target)
-			hits = append(hits, h)
+		if len(recordedOutcomes) > 0 {
+			for _, o := range recordedOutcomes {
+				if o.IsFailure() {
+					hasRecordedFailures = true
+				}
+				mo := o.toMemoryOutcome(clean)
+				if mo.Target != "" {
+					selectorOutcomes = append(selectorOutcomes, mo)
+				}
+			}
+		} else {
+			for _, h := range bundle.LocatorHits {
+				target := clean(h.Target)
+				if target == "" {
+					continue
+				}
+				selectorOutcomes = append(selectorOutcomes, memory.SelectorOutcome{
+					Target:        target,
+					StrategyIndex: h.StrategyIndex,
+					Fallback:      h.StrategyIndex > 0,
+					Kind:          string(SelectorOutcomeHit),
+				})
+			}
 		}
 		for _, rec := range bundle.Recoveries {
 			rec.ID = clean(rec.ID)
@@ -258,6 +280,14 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 		}
 		if outcome == "" && bundle.Outcome != nil {
 			outcome = bundle.Outcome.ID
+		}
+	}
+	if !hasRecordedFailures && len(view.Records) > 0 {
+		for _, o := range selectorOutcomesFromRecords(view.Records, view.Capability, view.RunID) {
+			mo := o.toMemoryOutcome(clean)
+			if mo.Target != "" {
+				selectorOutcomes = append(selectorOutcomes, mo)
+			}
 		}
 	}
 
@@ -297,10 +327,10 @@ func (a *App) ingestFinishedRun(ctx context.Context, timedOut bool, e *runEntry,
 			StartedAt:          startedAt,
 			FinishedAt:         time.Now().UTC(),
 		},
-		Frames:      frames,
-		LocatorHits: hits,
-		Recoveries:  recoveries,
-		Guard:       guard,
+		Frames:           frames,
+		SelectorOutcomes: selectorOutcomes,
+		Recoveries:       recoveries,
+		Guard:            guard,
 	})
 }
 
@@ -376,12 +406,13 @@ func (a *App) memoryPromptContext(ctx context.Context, application, tenant, quer
 		return ""
 	}
 	res, err := store.QueryContext(qctx, memory.QueryOptions{
-		Application:  application,
-		Tenant:       tenant,
-		Query:        query,
-		MaxQuirks:    6,
-		MaxSelectors: 8,
-		MaxPaths:     8,
+		Application:    application,
+		Tenant:         tenant,
+		Query:          query,
+		MaxQuirks:      6,
+		MaxSelectors:   8,
+		MaxPaths:       8,
+		MinReliability: memory.DefaultMinPromptSelectorReliability,
 	})
 	if err != nil {
 		return ""
