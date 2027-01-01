@@ -108,8 +108,8 @@ func toolError(format string, args ...any) discoveryToolResult {
 }
 
 // startAXWakeup subscribes to pushed accessibility updates when the desktop
-// offers them. The pinned computer.Client does not, so production captures use
-// the bounded retry wait.
+// offers them (including computer.Client on macOS); otherwise captures fall
+// back to the bounded retry wait.
 func (x *discoveryExecutor) startAXWakeup(ctx context.Context) {
 	x.wakeup = NewAXWakeup()
 	x.axPushed = AttachAXSource(ctx, x.desktop, x.privacy, x.wakeup)

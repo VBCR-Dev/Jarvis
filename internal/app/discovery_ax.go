@@ -14,9 +14,9 @@ import (
 )
 
 // AXUpdateSource is an optional hook a computer.Desktop may implement to push
-// accessibility element-table updates as they happen. The pinned
-// computer.Client does not implement it, so with the native broker no push
-// subscription exists and captures use the bounded waits below.
+// accessibility element-table updates as they happen. computer.Client
+// implements it via the native broker's subscribe_ax push stream (falling back
+// cleanly to bounded waits on platforms where subscribe_ax is unsupported).
 type AXUpdateSource interface {
 	SubscribeAX(ctx context.Context) (<-chan computer.Observation, error)
 }
