@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 
+	"github.com/bharathvbcr/Jarvis/internal/capture"
 	"github.com/bharathvbcr/Manvi/manvi/computer"
 )
 
@@ -129,9 +131,79 @@ func (a *App) replaySink(recorder *Recorder, e *runEntry) func(computer.Record) 
 		}
 		e.mu.Lock()
 		e.learning.observe(record)
+		runID := e.view.RunID
+		run := e.run
+		prevInterventions := e.lastInterventionCount
 		e.mu.Unlock()
-		return e.appendRecord(record)
+		if err := e.appendRecord(record); err != nil {
+			return err
+		}
+		frameFree := record
+		if frameFree.Observation != nil {
+			withoutFrame := capture.WithoutPixels(*frameFree.Observation)
+			frameFree.Observation = &withoutFrame
+		}
+		frameFree = ownedCopy(frameFree)
+		a.PublishEvent(AppEvent{
+			URI:   RunResourceURI(runID),
+			Topic: EventTopicRun,
+			ID:    runID,
+			Kind:  "run_record",
+			Payload: map[string]any{
+				"run_id": runID,
+				"record": frameFree,
+			},
+		})
+		if isInterventionRecord(frameFree) {
+			a.PublishEvent(AppEvent{
+				URI:   RunInterventionsResourceURI(runID),
+				Topic: EventTopicIntervention,
+				ID:    runID,
+				Kind:  "intervention",
+				Payload: map[string]any{
+					"run_id": runID,
+					"record": frameFree,
+				},
+			})
+		}
+		if run != nil {
+			ivs := run.Interventions()
+			if len(ivs) > prevInterventions {
+				e.mu.Lock()
+				start := e.lastInterventionCount
+				if len(ivs) > start {
+					e.lastInterventionCount = len(ivs)
+				}
+				e.mu.Unlock()
+				for i := start; i < len(ivs); i++ {
+					a.PublishEvent(AppEvent{
+						URI:   RunInterventionsResourceURI(runID),
+						Topic: EventTopicIntervention,
+						ID:    runID,
+						Kind:  "intervention_requested",
+						Payload: map[string]any{
+							"run_id":       runID,
+							"intervention": ownedCopy(ivs[i]),
+						},
+					})
+				}
+			}
+		}
+		return nil
 	}
+}
+
+func isInterventionRecord(r computer.Record) bool {
+	if strings.EqualFold(r.Kind, "intervention") || strings.EqualFold(r.Kind, "approval") {
+		return true
+	}
+	if strings.EqualFold(r.Stage, "awaiting_approval") || strings.EqualFold(r.Stage, "intervention") {
+		return true
+	}
+	if r.Event != nil && (r.Event.Kind == "approval_required" || r.Event.Kind == "intervention") {
+		return true
+	}
+	return false
 }
 
 // discoverySink is the record sink of a discovery run.

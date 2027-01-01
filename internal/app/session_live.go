@@ -125,13 +125,12 @@ func (s *interactiveSession) speak(ctx context.Context, prompt string, clip sess
 	}
 	if len(clip.pcm) > 0 {
 		s.mu.Lock()
-		if s.stream != nil && EncodeFrame(s.stream, SessionStreamFrame{Type: FrameTypePCM16Audio, Audio: &PCM16AudioFrame{
-			Direction: AudioDirectionInput, SampleRateHz: uint32(clip.rate), Channels: 1, Epoch: s.epoch, Data: clip.pcm,
-		}}) != nil {
-			s.stream = nil
-		}
+		epoch := s.epoch
 		audio := s.audio
 		s.mu.Unlock()
+		s.app.publishSessionAudioFrame(s.id, PCM16AudioFrame{
+			Direction: AudioDirectionInput, SampleRateHz: uint32(clip.rate), Channels: 1, Epoch: epoch, Data: clip.pcm,
+		})
 		select {
 		case audio <- clip:
 		default:

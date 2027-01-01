@@ -265,6 +265,16 @@ var mcpToolDefs = map[string]mcpToolDef{
 		description: "Transcribe PCM16LE audio with a speech server on loopback (human-only; requires yolo mode over MCP).",
 		schema:      `{"type":"object","properties":{"pcm_base64":{"type":"string","description":"Base64 PCM16LE mono audio."},"sample_rate":{"type":"integer","minimum":0,"description":"Sample rate in Hz (default 16000)."},"loopback_url":{"type":"string","description":"Base URL of an OpenAI-compatible speech server on loopback."},"model":{"type":"string","description":"Speech model."},"language":{"type":"string","description":"Language hint."}},"required":["pcm_base64","loopback_url"],"additionalProperties":false}`,
 	},
+	"jarvis.ax.observe": {
+		description: "Read a compact, scrubbed OS accessibility snapshot of a reviewed target process in read-only background mode without opening a desktop-locking session.",
+		readOnly:    true,
+		schema:      `{"type":"object","properties":{"tenant":{"type":"string","description":"Reviewed desktop profile in profiles/, such as waylode or north."},"pid":{"type":"integer","minimum":0,"description":"Target process ID. Required for any application other than the synthetic bank."},"window":{"type":"string","description":"Optional exact window title to require."}},"required":["tenant"],"additionalProperties":false}`,
+	},
+	"jarvis.ax.query": {
+		description: "Query filtered, scrubbed OS accessibility elements of a reviewed target process in read-only background mode without opening a desktop-locking session.",
+		readOnly:    true,
+		schema:      `{"type":"object","properties":{"tenant":{"type":"string","description":"Reviewed desktop profile in profiles/, such as waylode or north."},"pid":{"type":"integer","minimum":0,"description":"Target process ID. Required for any application other than the synthetic bank."},"window":{"type":"string","description":"Optional exact window title to require."},"role":{"type":"string","description":"Optional case-insensitive accessibility role filter (for example button or text_field)."},"name":{"type":"string","description":"Optional exact control name filter."},"identifier":{"type":"string","description":"Optional exact control identifier filter."},"query":{"type":"string","description":"Optional case-insensitive substring filter across role, name, value, and identifier."},"editable":{"type":"boolean","description":"Optional editable state filter."},"enabled":{"type":"boolean","description":"Optional enabled state filter."},"limit":{"type":"integer","minimum":0,"maximum":500,"description":"Maximum number of matched elements to return (default 100, max 500)."}},"required":["tenant"],"additionalProperties":false}`,
+	},
 }
 
 // MCPTools returns the typed MCP tool definitions exposed in mode, sorted by
@@ -272,10 +282,13 @@ var mcpToolDefs = map[string]mcpToolDef{
 //
 // In default mode, OpAgent and OpProcessScoped operations are exposed.
 // In yolo mode, yolo-admitted OpHumanOnly operations are also exposed.
-// jarvis.inputs.get is never exposed in any mode.
+// jarvis.inputs.get and jarvis.voice.start are never exposed in any mode.
 func MCPTools(mode AgentMode) []MCPTool {
 	tools := make([]MCPTool, 0, len(agentOps))
 	for op, policy := range agentOps {
+		if op == "jarvis.voice.start" {
+			continue
+		}
 		switch policy.class {
 		case OpAgent, OpProcessScoped:
 		case OpHumanOnly:

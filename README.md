@@ -57,6 +57,8 @@ Every `jarvis.*` op the host serves is classified in `internal/app/agent.go` (`a
 | `jarvis.session.step` | process-scoped | observe, plan, deny, guide, barge_in; `approve` and `voice` are human-only without `--yolo` |
 | `jarvis.session.get` | process-scoped | an agent reaches only sessions an agent opened |
 | `jarvis.session.close` | process-scoped | - |
+| `jarvis.ax.observe` | process-scoped | read-only background AX snapshot without acquiring a desktop lock |
+| `jarvis.ax.query` | process-scoped | read-only background AX element query without acquiring a desktop lock |
 | `jarvis.catalog.promote` | human-only | admitted to `jarvis call` in yolo mode; params may be inline |
 | `jarvis.inputs.put` | human-only | admitted to `jarvis call` in yolo mode |
 | `jarvis.inputs.delete` | human-only | admitted to `jarvis call` in yolo mode |

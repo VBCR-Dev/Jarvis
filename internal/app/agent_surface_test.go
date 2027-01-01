@@ -27,6 +27,8 @@ func TestMCPToolSchemasMatchTheRequests(t *testing.T) {
 		"jarvis.session.step":          SessionStepRequest{},
 		"jarvis.session.get":           SessionGetRequest{},
 		"jarvis.session.close":         SessionCloseRequest{},
+		"jarvis.ax.observe":            AXObserveRequest{},
+		"jarvis.ax.query":              AXQueryRequest{},
 		"jarvis.voice.start":           VoiceStartRequest{},
 		"jarvis.voice.stop":            empty{},
 		"jarvis.voice.status":          empty{},
@@ -172,5 +174,10 @@ func TestVoiceToolsAreListedOnlyInYolo(t *testing.T) {
 	voice := func(tool MCPTool) bool { return strings.HasPrefix(tool.Name, "jarvis.voice.") }
 	if slices.ContainsFunc(MCPTools(AgentModeDefault), voice) || !slices.ContainsFunc(MCPTools(AgentModeYolo), voice) {
 		t.Fatal("voice operations must be listed in yolo mode only")
+	}
+	for _, mode := range []AgentMode{AgentModeDefault, AgentModeYolo} {
+		if slices.ContainsFunc(MCPTools(mode), func(tool MCPTool) bool { return tool.Name == "jarvis.voice.start" }) {
+			t.Fatalf("jarvis.voice.start must not be listed in MCPTools(%q)", mode)
+		}
 	}
 }

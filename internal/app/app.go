@@ -94,6 +94,7 @@ type App struct {
 	inputInjector         InputInjector
 	// uiReplayHook stands in for a tier that uses the application, in tests.
 	uiReplayHook func(*runEntry, *workflow.Program) error
+	events       eventHub
 }
 type StartRequest struct {
 	CapabilityPath string                    `json:"capability_path"`
@@ -384,10 +385,11 @@ type runEntry struct {
 	frameIndexScanned bool
 	// earlierTiers are the tiers that ran before this one, latest first. The view
 	// keeps their records, and each has its frames in a directory of its own.
-	earlierTiers []*runEntry
-	policy       *PolicyDocument // the reviewed policy of a replay
-	learning     runLearning
-	lastUsed     time.Time // guarded by App.mu
+	earlierTiers          []*runEntry
+	policy                *PolicyDocument // the reviewed policy of a replay
+	learning              runLearning
+	lastUsed              time.Time // guarded by App.mu
+	lastInterventionCount int       // guarded by e.mu
 }
 
 func New(ctx context.Context, cfg Config) (*App, error) {
@@ -483,6 +485,7 @@ func (a *App) SetModelProfile(p ModelProfile) error {
 }
 func (a *App) Close() error {
 	a.cancel()
+	a.events.closeAll()
 	a.StopVoice()
 	// ScheduleDistillation checks the context and joins the group under a.mu, so
 	// after this empty section no distillation can join while Close waits.
@@ -710,6 +713,18 @@ func (a *App) admitRun(spec runAdmission) (context.Context, *runEntry, map[strin
 	entry.lastUsed = time.Now()
 	a.runs[id] = entry
 	a.mu.Unlock()
+	a.PublishEvent(AppEvent{
+		URI:   RunResourceURI(id),
+		Topic: EventTopicRun,
+		ID:    id,
+		Kind:  "run_started",
+		Payload: map[string]any{
+			"run_id":   id,
+			"phase":    spec.phase,
+			"mode":     spec.mode,
+			"operator": op,
+		},
+	})
 	return ctx, entry, inputs, nil
 }
 
@@ -730,7 +745,24 @@ func (a *App) finishRun(e *runEntry, finalize func(*runEntry)) {
 		e.view.LatencyMillis = max(time.Since(e.startedAt).Milliseconds(), 0)
 	}
 	e.view.Finished = true
+	runID := e.view.RunID
+	phase := e.view.State.Phase
+	errText := e.view.Error
+	timedOut := e.view.TimedOut
 	e.mu.Unlock()
+	a.PublishEvent(AppEvent{
+		URI:   RunResourceURI(runID),
+		Topic: EventTopicRun,
+		ID:    runID,
+		Kind:  "run_finished",
+		Payload: map[string]any{
+			"run_id":    runID,
+			"phase":     phase,
+			"finished":  true,
+			"error":     errText,
+			"timed_out": timedOut,
+		},
+	})
 	close(e.done)
 }
 

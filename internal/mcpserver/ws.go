@@ -28,9 +28,10 @@ const (
 
 // wsConn is a minimal RFC 6455 server-side WebSocket connection using Go stdlib.
 type wsConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
+	conn         net.Conn
+	br           *bufio.Reader
+	writeMu      sync.Mutex
+	writeTimeout time.Duration
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -188,7 +189,11 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	// A client that stops reading must not hold the calls answering it.
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeStall)); err != nil {
+	timeout := c.writeTimeout
+	if timeout <= 0 {
+		timeout = writeStall
+	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
 

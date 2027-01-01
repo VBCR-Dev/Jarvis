@@ -15,6 +15,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Jarvis/internal/app"
@@ -70,6 +71,98 @@ type Server struct {
 	cfg   ServerConfig
 	tools []tool
 	ops   map[string]app.MCPTool
+
+	defaultSubs *subscriptionSet
+	sessionsMu  sync.Mutex
+	sessions    map[string]*subscriptionSet
+}
+
+const maxSessionSubSets = 1024
+
+type subscriptionSet struct {
+	mu   sync.RWMutex
+	uris map[string]struct{}
+}
+
+func newSubscriptionSet() *subscriptionSet {
+	return &subscriptionSet{uris: map[string]struct{}{}}
+}
+
+func (s *subscriptionSet) Add(uri string) {
+	s.mu.Lock()
+	if s.uris == nil {
+		s.uris = map[string]struct{}{}
+	}
+	s.uris[uri] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *subscriptionSet) Remove(uri string) {
+	s.mu.Lock()
+	delete(s.uris, uri)
+	s.mu.Unlock()
+}
+
+func (s *subscriptionSet) Matches(eventURI string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for subURI := range s.uris {
+		if app.MatchResourceURI(subURI, eventURI) {
+			return true
+		}
+	}
+	return false
+}
+
+type subSetContextKey struct{}
+
+func withSubscriptionSet(ctx context.Context, subs *subscriptionSet) context.Context {
+	if subs == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, subSetContextKey{}, subs)
+}
+
+func subscriptionSetFromContext(ctx context.Context) *subscriptionSet {
+	if ctx == nil {
+		return nil
+	}
+	subs, _ := ctx.Value(subSetContextKey{}).(*subscriptionSet)
+	return subs
+}
+
+func (s *Server) subsFor(ctx context.Context) *subscriptionSet {
+	if subs := subscriptionSetFromContext(ctx); subs != nil {
+		return subs
+	}
+	return s.defaultSubs
+}
+
+func (s *Server) sessionSubs(sessionID string) *subscriptionSet {
+	if sessionID == "" {
+		return s.defaultSubs
+	}
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if subs, ok := s.sessions[sessionID]; ok {
+		return subs
+	}
+	if len(s.sessions) >= maxSessionSubSets {
+		// Evict an arbitrary stale session entry to bound memory.
+		for k := range s.sessions {
+			delete(s.sessions, k)
+			break
+		}
+	}
+	subs := newSubscriptionSet()
+	s.sessions[sessionID] = subs
+	return subs
+}
+
+// SubscribeEvents registers a bounded fan-out event subscription on the
+// backing App.
+func (s *Server) SubscribeEvents(buffer int) *app.EventSubscription {
+	return s.cfg.App.SubscribeEvents(buffer)
 }
 
 type annotations struct {
@@ -97,7 +190,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Version == "" {
 		cfg.Version = "dev"
 	}
-	s := &Server{cfg: cfg, ops: map[string]app.MCPTool{}}
+	s := &Server{
+		cfg:         cfg,
+		ops:         map[string]app.MCPTool{},
+		defaultSubs: newSubscriptionSet(),
+		sessions:    map[string]*subscriptionSet{},
+	}
 	for _, t := range app.MCPTools(cfg.Mode) {
 		s.tools = append(s.tools, tool{
 			Tool:        mcp.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema, ReadOnly: t.ReadOnly},
@@ -122,6 +220,67 @@ type rpcResponse struct {
 	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *mcp.RPCError   `json:"error,omitempty"`
+}
+
+type rpcNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type resourceUpdatedParams struct {
+	URI       string         `json:"uri"`
+	Topic     app.EventTopic `json:"topic"`
+	ID        string         `json:"id"`
+	Sequence  uint64         `json:"sequence"`
+	Timestamp string         `json:"timestamp"`
+	Kind      string         `json:"kind"`
+	Event     any            `json:"event,omitempty"`
+}
+
+// encodeResourceNotification formats an AppEvent as a standard MCP
+// notifications/resources/updated JSON-RPC 2.0 message. Binary PCM16 audio
+// payloads are skipped because MCP notifications carry UTF-8 JSON only.
+func encodeResourceNotification(ev app.AppEvent) ([]byte, bool) {
+	payload := ev.Payload
+	switch p := payload.(type) {
+	case app.PCM16AudioFrame, *app.PCM16AudioFrame:
+		return nil, false
+	case app.SessionEvent:
+		if len(p.Audio) > 0 {
+			if p.Type == "voice_audio" && p.Transcript == "" && p.Action == nil && p.Overlay == nil && p.Reason == "" {
+				return nil, false
+			}
+			p.Audio = nil
+			payload = p
+		}
+	case *app.SessionEvent:
+		if p != nil && len(p.Audio) > 0 {
+			if p.Type == "voice_audio" && p.Transcript == "" && p.Action == nil && p.Overlay == nil && p.Reason == "" {
+				return nil, false
+			}
+			cp := *p
+			cp.Audio = nil
+			payload = cp
+		}
+	}
+	raw, err := json.Marshal(rpcNotification{
+		JSONRPC: mcp.JSONRPCVersion,
+		Method:  "notifications/resources/updated",
+		Params: resourceUpdatedParams{
+			URI:       ev.URI,
+			Topic:     ev.Topic,
+			ID:        ev.ID,
+			Sequence:  ev.Sequence,
+			Timestamp: ev.Timestamp,
+			Kind:      ev.Kind,
+			Event:     payload,
+		},
+	})
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 func encodeResponse(id json.RawMessage, result any, rpcErr *mcp.RPCError) []byte {
@@ -175,10 +334,37 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) (any, *mcp.RPCErr
 		}
 		return mcp.InitializeResult{
 			ProtocolVersion: version,
-			Capabilities:    mcp.ServerCapabilities{Tools: &mcp.ToolsCapability{}},
-			ServerInfo:      mcp.Implementation{Name: serverName, Version: s.cfg.Version},
+			Capabilities: mcp.ServerCapabilities{
+				Tools:     &mcp.ToolsCapability{},
+				Resources: &mcp.ResourcesCapability{Subscribe: true},
+			},
+			ServerInfo: mcp.Implementation{Name: serverName, Version: s.cfg.Version},
 		}, nil
 	case "ping":
+		return struct{}{}, nil
+	case "resources/subscribe":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.URI) == "" {
+			return nil, &mcp.RPCError{Code: mcp.CodeInvalidParams, Message: "resources/subscribe requires a uri string"}
+		}
+		if err := app.ValidateResourceURI(p.URI); err != nil {
+			return nil, &mcp.RPCError{Code: mcp.CodeInvalidParams, Message: err.Error()}
+		}
+		s.subsFor(ctx).Add(p.URI)
+		return struct{}{}, nil
+	case "resources/unsubscribe":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.URI) == "" {
+			return nil, &mcp.RPCError{Code: mcp.CodeInvalidParams, Message: "resources/unsubscribe requires a uri string"}
+		}
+		if err := app.ValidateResourceURI(p.URI); err != nil {
+			return nil, &mcp.RPCError{Code: mcp.CodeInvalidParams, Message: err.Error()}
+		}
+		s.subsFor(ctx).Remove(p.URI)
 		return struct{}{}, nil
 	case "tools/list":
 		return struct {

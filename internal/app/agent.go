@@ -158,6 +158,8 @@ var agentOps = map[string]opPolicy{
 	"jarvis.session.step":     {class: OpProcessScoped},
 	"jarvis.session.get":      {class: OpProcessScoped},
 	"jarvis.session.close":    {class: OpProcessScoped},
+	"jarvis.ax.observe":       {class: OpProcessScoped},
+	"jarvis.ax.query":         {class: OpProcessScoped},
 }
 
 // safeControls are the jarvis.run.control kinds that can only stop or
