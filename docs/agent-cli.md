@@ -249,15 +249,24 @@ Each tool is one `jarvis.*` operation under its own name, with a typed schema
 underscores (`jarvis_run_list`), for clients that allow no dots.
 
 - Default mode lists the `agent` and `process-scoped` operations. `--yolo` adds
-  the `human-only` ones except `jarvis.inputs.get`, which is refused in every
-  mode.
+  the `human-only` ones except `jarvis.inputs.get` (refused in every mode) and
+  `jarvis.voice.start` (omitted from `tools/list` in every mode because the
+  host captures no microphone; calling it directly still returns a refusal).
 - Every call passes one gate, `app.AdmitAgentLive`, before it is sent and again
   in the host that runs it. It is the `jarvis call` gate with `process-scoped`
   operations admitted: a person's decisions stay refused, `run.control` takes
   only the safe kinds, and path params must resolve inside the root and outside
   `.local/`.
+- `jarvis.ax.observe` and `jarvis.ax.query` inspect native OS accessibility
+  elements for a reviewed tenant profile and explicit `pid` (for non-bank apps)
+  without opening an interactive session or acquiring a desktop lock. Each call
+  attaches ephemerally in read-only `background` mode, scrubs sensitive values
+  (credentials, password/secure controls, and `sensitive_targets`), returns a
+  compact `axdiff` snapshot or filtered normalized nodes, and detaches
+  immediately.
 - `jarvis.session.*` steps an application by hand. An answer with `busy` set is
-  still being worked on: poll `jarvis.session.get` with the last `event_cursor`.
+  still being worked on: subscribe to `jarvis://sessions/<session_id>` (or poll
+  `jarvis.session.get` with the last `event_cursor`).
   An agent may open a session in `dry_run`, `background` or `guide`; `drive`,
   `voice_enabled` and the step kinds `approve` and `voice` need yolo mode, and a
   session that a person opened is refused in every mode. Close it when done: it
@@ -309,21 +318,85 @@ seconds for its turn, then answers `E_CONTROLLER_BUSY`. Requests on the socket
 are gated by the host whoever sends them. Its mode is the host's
 `JARVIS_AGENT_MODE`, which a client cannot raise.
 
-### HTTP and WebSocket
+### HTTP, SSE, and WebSocket
 
-`jarvis mcp --http 127.0.0.1:PORT` serves `POST /mcp`, a WebSocket at
-`GET /mcp/ws` (or `GET /mcp` with an upgrade), and `GET /healthz`.
+`jarvis mcp --http 127.0.0.1:PORT` serves `POST /mcp`, MCP Streamable HTTP SSE
+at `GET /mcp` (`Accept: text/event-stream`), a WebSocket at `GET /mcp/ws` (or
+`GET /mcp` with a WebSocket upgrade), and `GET /healthz`.
 `jarvis serve --mcp-listen 127.0.0.1:PORT` serves the same from inside a host,
 which it keeps running until it is stopped.
 
 - It binds only to `127.0.0.1`. Port 0 picks a free port, printed on stderr.
-- Every request needs `Authorization: Bearer TOKEN`, else 401. The token is new
-  at each launch and is written only to a `0600` file, never to a log:
-  `mcp-PORT.token` in the private state directory (`JARVIS_STATE_DIR`,
+- Every request (including `GET /mcp` SSE and `GET /mcp/ws` upgrades) passes
+  through `authMiddleware` and needs `Authorization: Bearer TOKEN`, else 401.
+  The token is new at each launch and is written only to a `0600` file, never to
+  a log: `mcp-PORT.token` in the private state directory (`JARVIS_STATE_DIR`,
   `$XDG_STATE_HOME/jarvis` or `~/.local/state/jarvis` on Linux,
   `~/Library/Application Support/Jarvis` on macOS), or `--token-file PATH`
   (`--mcp-token-file` for `serve`). It is removed on shutdown.
 - A request with an `Origin` other than `127.0.0.1` or `localhost` gets 403.
+
+#### Resource subscriptions and push notifications
+
+`initialize` advertises `capabilities.resources.subscribe: true`. Clients
+subscribe with `resources/subscribe` and unsubscribe with
+`resources/unsubscribe` using canonical Jarvis resource URIs:
+
+| Resource URI | Events delivered |
+|---|---|
+| `jarvis://runs` | All run lifecycle (`run_started`, `run_record`, `run_finished`) and intervention events |
+| `jarvis://runs/<run_id>` | Lifecycle, record, and intervention events for one run |
+| `jarvis://runs/<run_id>/interventions` | Intervention and approval-gate events for one run |
+| `jarvis://interventions` | Intervention and approval-gate events across all runs |
+| `jarvis://sessions` | Events across all interactive sessions |
+| `jarvis://sessions/<session_id>` | Events for one interactive session (`session_opened`, `mode_changed`, `planned_action`, `action_executed`, `step_failed`, `session_closed`, etc.) |
+
+- **SSE (`GET /mcp`):** Open `GET /mcp` with `Authorization: Bearer TOKEN` and
+  `Accept: text/event-stream`. Pass `Mcp-Session-Id` on both `POST /mcp`
+  (`resources/subscribe`) and `GET /mcp` to correlate per-client subscriptions
+  (or pass `?uri=jarvis://...` on `GET /mcp`, or omit `Mcp-Session-Id` to share
+  the default subscription set). Matching events arrive as SSE `event: message`
+  frames carrying JSON-RPC 2.0 `notifications/resources/updated` payloads.
+- **WebSocket (`GET /mcp/ws`):** Send `resources/subscribe` and
+  `resources/unsubscribe` on the same WebSocket used for `tools/call`. Matching
+  `notifications/resources/updated` JSON-RPC 2.0 text frames are pushed on that
+  connection as events occur.
+- **Bounded queues and slow consumers:** Each subscriber has a bounded channel
+  (default 64 events) and a bounded write deadline. A stalled SSE or WebSocket
+  client is detached/closed immediately without delaying `interactiveSession`
+  steps, host runs, or `Gateway.Close`.
+- **UTF-8 JSON only:** Binary PCM16 audio frames are omitted from MCP JSON-RPC
+  notifications. Embedded Go callers that need binary PCM16 frames can still
+  attach via `App.AttachSessionStream`, which subscribes to the same fan-out
+  hub and encodes frames with `EncodeFrame`.
+- **Approval boundaries unchanged:** Push notifications surface approval and
+  intervention requests immediately, but `jarvis.run.control` `approve` and
+  `resume` actions remain restricted to human operators or `--yolo` mode.
+
+### External-app onboarding (WayLode & desktop hosts)
+
+External desktop applications onboard using a reviewed policy
+(`policies/<app>.json`) and a tenant desktop profile (`profiles/<tenant>.json`)
+following `profiles/external-app.contract.md`. Jarvis ships a validated WayLode
+reference pair at `profiles/waylode.json` and `policies/waylode.json`.
+
+Typical external-app integration flow:
+
+1. **Create and validate the profile pair:** Copy the contract in
+   `profiles/external-app.contract.md` into `policies/<app>.json` and
+   `profiles/<tenant>.json` (or use `waylode`).
+2. **Connect over loopback HTTP/WS:** Start `jarvis serve --mcp-listen 127.0.0.1:8787`
+   (or `jarvis mcp --http 127.0.0.1:8787`), read the `0600` bearer token file,
+   and send `Authorization: Bearer <token>` on `POST /mcp`, `GET /mcp` (SSE),
+   or `GET /mcp/ws`.
+3. **Inspect OS controls without locking the desktop:** Call
+   `jarvis.ax.observe` or `jarvis.ax.query` with `{"tenant":"waylode","pid":<PID>}`.
+   No interactive session or desktop lock is acquired.
+4. **Subscribe for live run/approval notifications:** Send `resources/subscribe`
+   for `jarvis://runs/<run_id>` or `jarvis://runs/<run_id>/interventions` (or
+   `jarvis://sessions/<session_id>`). React to `notifications/resources/updated`
+   without polling loops, and route approvals through a human operator (or
+   explicit `--yolo` mode when authorized).
 
 ### Loading Jarvis in a Manvi agent
 

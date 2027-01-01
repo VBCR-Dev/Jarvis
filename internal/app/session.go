@@ -178,10 +178,15 @@ type interactiveSession struct {
 	muted        bool
 	speaking     bool
 
-	events     []SessionEvent
-	eventSeq   uint64
-	audioBytes int
-	stream     io.Writer
+	events      []SessionEvent
+	eventSeq    uint64
+	audioBytes  int
+	streamPumps []*sessionStreamPump
+}
+
+type sessionStreamPump struct {
+	sub  *EventSubscription
+	done chan struct{}
 }
 
 func (a *App) configureSession(register opRegistrar) error {
@@ -357,17 +362,67 @@ func (a *App) CloseSession(ctx context.Context, req SessionCloseRequest) (Sessio
 }
 
 // AttachSessionStream copies the session's events and spoken audio to w as
-// frames that DecodeFrame reads. It is for a Go program that embeds the App; no
-// operation offers it. A write that fails detaches w, and a slow one holds the
-// session up.
+// frames that DecodeFrame reads. It subscribes to App's bounded fan-out event
+// hub so a failed or slow writer detaches without stalling the session.
 func (a *App) AttachSessionStream(sessionID string, w io.Writer) error {
 	s, err := a.session(sessionID)
 	if err != nil {
 		return err
 	}
+	if w == nil {
+		return nil
+	}
+	sub := a.events.subscribe(DefaultEventBufferSize, func(ev AppEvent) bool {
+		return ev.Topic == EventTopicSession && ev.ID == sessionID
+	})
+	pump := &sessionStreamPump{
+		sub:  sub,
+		done: make(chan struct{}),
+	}
 	s.mu.Lock()
-	s.stream = w
+	if s.closed {
+		s.mu.Unlock()
+		sub.Close()
+		close(pump.done)
+		return nil
+	}
+	s.streamPumps = append(s.streamPumps, pump)
 	s.mu.Unlock()
+
+	go func() {
+		defer close(pump.done)
+		defer sub.Close()
+		for ev := range sub.Events() {
+			switch p := ev.Payload.(type) {
+			case PCM16AudioFrame:
+				audio := p
+				if EncodeFrame(w, SessionStreamFrame{Type: FrameTypePCM16Audio, Audio: &audio}) != nil {
+					return
+				}
+			case SessionEvent:
+				sev := p
+				frame := SessionStreamFrame{Type: FrameTypeJSONControl, Event: &sev}
+				if len(sev.Audio) > 0 {
+					frame = SessionStreamFrame{
+						Type: FrameTypePCM16Audio,
+						Audio: &PCM16AudioFrame{
+							Direction:    AudioDirectionOutput,
+							SampleRateHz: liveOutputRateHz,
+							Channels:     1,
+							Epoch:        sev.Epoch,
+							Data:         sev.Audio,
+						},
+					}
+				}
+				if EncodeFrame(w, frame) != nil {
+					return
+				}
+				if sev.Type == "session_closed" {
+					return
+				}
+			}
+		}
+	}()
 	return nil
 }
 
@@ -477,7 +532,24 @@ func (s *interactiveSession) serve(ctx context.Context, req SessionOpenRequest, 
 			s.lastError = s.clean(failure.Error())
 		}
 		s.emitLocked(SessionEvent{Type: "session_closed", Reason: reason})
+		pumps := s.streamPumps
+		s.streamPumps = nil
 		s.mu.Unlock()
+		// Allow fast in-process stream writers to finish flushing session_closed
+		// before finishRun closes e.done, without waiting on stalled writers.
+		if len(pumps) > 0 {
+			drainTimer := time.NewTimer(100 * time.Millisecond)
+			for _, p := range pumps {
+				if p.sub.Dropped() {
+					continue
+				}
+				select {
+				case <-p.done:
+				case <-drainTimer.C:
+				}
+			}
+			drainTimer.Stop()
+		}
 		a.finishRun(e, func(e *runEntry) {
 			e.run = nil
 			if failure != nil {
@@ -759,16 +831,7 @@ func (s *interactiveSession) emitLocked(ev SessionEvent) {
 		s.events[0] = SessionEvent{}
 		s.events = s.events[1:]
 	}
-	if s.stream == nil {
-		return
-	}
-	frame := SessionStreamFrame{Type: FrameTypeJSONControl, Event: &ev}
-	if len(ev.Audio) > 0 {
-		frame = SessionStreamFrame{Type: FrameTypePCM16Audio, Audio: &PCM16AudioFrame{Direction: AudioDirectionOutput, SampleRateHz: liveOutputRateHz, Channels: 1, Epoch: ev.Epoch, Data: ev.Audio}}
-	}
-	if EncodeFrame(s.stream, frame) != nil {
-		s.stream = nil
-	}
+	s.app.publishSessionEvent(ev)
 }
 
 func (s *interactiveSession) result(cursor uint64) SessionStepResult {

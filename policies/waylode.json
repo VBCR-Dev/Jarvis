@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "application": "waylode",
+  "window_matchers": [
+    {"title_prefix": "WayLode"}
+  ],
+  "editable_fields": [
+    {"role": "text_field", "name": "Filter"},
+    {"role": "text_field", "name": "Search"}
+  ],
+  "read_only_targets": [
+    {"role": "button", "name": "Refresh"},
+    {"role": "button", "name": "Inspect"},
+    {"role": "button", "name": "Details"},
+    {"role": "button", "name": "Close"},
+    {"role": "text_field", "name": "Filter"},
+    {"role": "text_field", "name": "Search"}
+  ],
+  "permitted_step_kinds": [
+    "press",
+    "click",
+    "set_value",
+    "scroll",
+    "extract",
+    "assert",
+    "wait",
+    "conclude"
+  ],
+  "permitted_effects": ["read"],
+  "sensitive_targets": [
+    {"role": "text_field", "name": "API Token"},
+    {"role": "text_field", "name": "Secret"}
+  ],
+  "unattended_change": false
+}

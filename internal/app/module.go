@@ -409,6 +409,7 @@ func (a *App) configureWith(register opRegistrar) error {
 		a.configureDiscovery(register),
 		a.configureVoice(register),
 		a.configureSession(register),
+		a.configureAX(register),
 	)
 }
 

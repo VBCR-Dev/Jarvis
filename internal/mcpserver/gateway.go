@@ -42,10 +42,16 @@ type Config struct {
 	Server *Server
 	// Log receives startup and failure diagnostics, never the token.
 	Log io.Writer
+	// EventBufferSize optionally bounds each SSE or WebSocket subscriber's
+	// notification queue. Zero uses app.DefaultEventBufferSize.
+	EventBufferSize int
+	// WriteTimeout optionally bounds a single SSE or WebSocket notification
+	// write. Zero uses writeStall.
+	WriteTimeout time.Duration
 }
 
-// Gateway serves MCP over loopback HTTP (POST /mcp) and WebSocket (GET /mcp/ws,
-// or GET /mcp with an upgrade).
+// Gateway serves MCP over loopback HTTP (POST /mcp, GET /mcp SSE) and
+// WebSocket (GET /mcp/ws, or GET /mcp with an upgrade).
 type Gateway struct {
 	cfg       Config
 	listener  net.Listener
@@ -55,9 +61,10 @@ type Gateway struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu     sync.Mutex
-	closed bool
-	socks  map[*wsConn]struct{} // hijacked, so http.Server no longer closes them
+	mu       sync.Mutex
+	closed   bool
+	socks    map[*wsConn]struct{} // hijacked, so http.Server no longer closes them
+	sseConns map[*http.ResponseController]struct{}
 
 	closeOnce sync.Once
 	closeErr  error
@@ -96,7 +103,9 @@ func Start(cfg Config) (*Gateway, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Gateway{
 		cfg: cfg, listener: ln, token: token, tokenFile: tokenPath,
-		ctx: ctx, cancel: cancel, socks: map[*wsConn]struct{}{},
+		ctx: ctx, cancel: cancel,
+		socks:    map[*wsConn]struct{}{},
+		sseConns: map[*http.ResponseController]struct{}{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", g.handleMCP)
@@ -134,6 +143,10 @@ func (g *Gateway) Close(ctx context.Context) error {
 		for ws := range g.socks {
 			_ = ws.Close()
 		}
+		now := time.Now()
+		for rc := range g.sseConns {
+			_ = rc.SetWriteDeadline(now)
+		}
 		g.mu.Unlock()
 		err := g.server.Shutdown(ctx)
 		if err != nil {
@@ -160,6 +173,36 @@ func (g *Gateway) untrack(ws *wsConn) {
 	g.mu.Lock()
 	delete(g.socks, ws)
 	g.mu.Unlock()
+}
+
+func (g *Gateway) trackSSE(rc *http.ResponseController) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.sseConns[rc] = struct{}{}
+	return true
+}
+
+func (g *Gateway) untrackSSE(rc *http.ResponseController) {
+	g.mu.Lock()
+	delete(g.sseConns, rc)
+	g.mu.Unlock()
+}
+
+func (g *Gateway) eventBufferSize() int {
+	if g.cfg.EventBufferSize > 0 {
+		return g.cfg.EventBufferSize
+	}
+	return app.DefaultEventBufferSize
+}
+
+func (g *Gateway) writeTimeout() time.Duration {
+	if g.cfg.WriteTimeout > 0 {
+		return g.cfg.WriteTimeout
+	}
+	return writeStall
 }
 
 func removeTokenFile(path, token string) error {
@@ -318,8 +361,12 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		g.handleMCPWS(w, r)
 		return
 	}
+	if r.Method == http.MethodGet {
+		g.handleMCPSSE(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -333,7 +380,12 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
 	}
-	out := g.cfg.Server.Handle(r.Context(), body)
+	sessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	ctx := withSubscriptionSet(r.Context(), g.cfg.Server.sessionSubs(sessionID))
+	out := g.cfg.Server.Handle(ctx, body)
+	if sessionID != "" {
+		w.Header().Set("Mcp-Session-Id", sessionID)
+	}
 	if out == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -342,23 +394,144 @@ func (g *Gateway) handleMCP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+func acceptsEventStream(accept string) bool {
+	trimmed := strings.TrimSpace(accept)
+	if trimmed == "" {
+		return true
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		media, _, _ := strings.Cut(part, ";")
+		media = strings.ToLower(strings.TrimSpace(media))
+		if media == "text/event-stream" || media == "*/*" || media == "text/*" {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) handleMCPSSE(w http.ResponseWriter, r *http.Request) {
+	if !acceptsEventStream(r.Header.Get("Accept")) {
+		http.Error(w, "not acceptable: text/event-stream required", http.StatusNotAcceptable)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	var querySubs *subscriptionSet
+	if uris := r.URL.Query()["uri"]; len(uris) > 0 {
+		querySubs = newSubscriptionSet()
+		for _, uri := range uris {
+			if err := app.ValidateResourceURI(uri); err != nil {
+				http.Error(w, "invalid uri: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			querySubs.Add(uri)
+		}
+	}
+	sessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+	sessionSubs := g.cfg.Server.sessionSubs(sessionID)
+	rc := http.NewResponseController(w)
+	if !g.trackSSE(rc) {
+		return
+	}
+	defer g.untrackSSE(rc)
+
+	sub := g.cfg.Server.SubscribeEvents(g.eventBufferSize())
+	defer sub.Close()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if sessionID != "" {
+		w.Header().Set("Mcp-Session-Id", sessionID)
+	}
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	matches := func(eventURI string) bool {
+		if querySubs != nil && querySubs.Matches(eventURI) {
+			return true
+		}
+		return sessionSubs.Matches(eventURI)
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-g.ctx.Done():
+			return
+		case ev, ok := <-sub.Events():
+			if !ok {
+				return
+			}
+			if !matches(ev.URI) {
+				continue
+			}
+			payload, emit := encodeResourceNotification(ev)
+			if !emit {
+				continue
+			}
+			_ = rc.SetWriteDeadline(time.Now().Add(g.writeTimeout()))
+			if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
 func (g *Gateway) handleMCPWS(w http.ResponseWriter, r *http.Request) {
 	ws, err := upgradeWebSocket(w, r)
 	if err != nil {
 		return
 	}
+	ws.writeTimeout = g.writeTimeout()
 	defer func() { _ = ws.Close() }()
 	if !g.track(ws) {
 		return
 	}
 	defer g.untrack(ws)
 
-	ctx, cancel := context.WithCancel(g.ctx)
+	subs := newSubscriptionSet()
+	ctx, cancel := context.WithCancel(withSubscriptionSet(g.ctx, subs))
+	sub := g.cfg.Server.SubscribeEvents(g.eventBufferSize())
 	var wg sync.WaitGroup
 	// The peer is gone (or broke the protocol) once reading fails, so nobody is
-	// left to answer: cancel, then wait for the calls to notice.
+	// left to answer: cancel, close subscription, then wait for goroutines.
 	defer wg.Wait()
+	defer sub.Close()
 	defer cancel()
+
+	wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-sub.Events():
+				if !ok {
+					if sub.Dropped() {
+						_ = ws.Close()
+					}
+					return
+				}
+				if !subs.Matches(ev.URI) {
+					continue
+				}
+				payload, emit := encodeResourceNotification(ev)
+				if !emit {
+					continue
+				}
+				if err := ws.WriteText(payload); err != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
+	})
+
 	slots := make(chan struct{}, maxWSInFlight)
 	for {
 		msg, err := ws.ReadText()

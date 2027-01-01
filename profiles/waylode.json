@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "tenant": "waylode",
+  "application": "waylode",
+  "policy": "waylode",
+  "platforms": ["darwin", "windows", "linux"],
+  "window_matcher": {
+    "title_prefix": "WayLode"
+  },
+  "read_only_targets": [
+    {"role": "button", "name": "Refresh"},
+    {"role": "button", "name": "Inspect"},
+    {"role": "button", "name": "Details"},
+    {"role": "button", "name": "Close"},
+    {"role": "text_field", "name": "Filter"},
+    {"role": "text_field", "name": "Search"}
+  ]
+}
