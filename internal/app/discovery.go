@@ -1,12 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -385,7 +389,7 @@ func (a *App) discover(ctx context.Context, e *runEntry, req DiscoveryRequest, p
 		failure = err
 		return
 	}
-	if err = attachDiscoveryCacheHints(b, e.view.RunID); err != nil {
+	if err = attachDiscoveryCacheHints(b, req.Tenant, binding.Profile.Application, req.Mode); err != nil {
 		failure = err
 		return
 	}
@@ -946,21 +950,73 @@ func discoveryUsageFromLLM(u llm.Usage) DiscoveryUsage {
 	}
 }
 
-func discoveryPromptCacheKey(runID string) string {
-	if runID == "" {
-		return "jarvis:discovery:" + DiscoveryPromptRevision
+var cacheKeyPartEscaper = strings.NewReplacer(
+	"%", "%25",
+	":", "%3A",
+	"\r", "%0D",
+	"\n", "%0A",
+)
+
+func escapeCacheKeyPart(s string) string {
+	return cacheKeyPartEscaper.Replace(strings.TrimSpace(s))
+}
+
+func hashToolSchemas(schemas []llm.ToolSchema) string {
+	type canonicalTool struct {
+		name        string
+		description string
+		inputSchema []byte
 	}
-	return "jarvis:discovery:" + DiscoveryPromptRevision + ":" + runID
+	items := make([]canonicalTool, len(schemas))
+	for i, s := range schemas {
+		raw := bytes.TrimSpace(s.InputSchema)
+		var compacted bytes.Buffer
+		if len(raw) > 0 && json.Compact(&compacted, raw) == nil {
+			raw = compacted.Bytes()
+		}
+		items[i] = canonicalTool{
+			name:        s.Name,
+			description: s.Description,
+			inputSchema: raw,
+		}
+	}
+	slices.SortFunc(items, func(a, b canonicalTool) int {
+		if c := strings.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.description, b.description); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.inputSchema, b.inputSchema)
+	})
+	h := sha256.New()
+	for _, item := range items {
+		fmt.Fprintf(h, "%d:%s|%d:%s|%d:", len(item.name), item.name, len(item.description), item.description, len(item.inputSchema))
+		h.Write(item.inputSchema)
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func discoveryPromptCacheKey(tenant, application string, mode computer.SessionMode, schemas []llm.ToolSchema) string {
+	return strings.Join([]string{
+		"jarvis",
+		"discovery",
+		DiscoveryPromptRevision,
+		escapeCacheKeyPart(tenant),
+		escapeCacheKeyPart(application),
+		escapeCacheKeyPart(string(mode)),
+		hashToolSchemas(schemas),
+	}, ":")
 }
 
 // attachDiscoveryCacheHints lets a provider reuse its cache of the growing
-// conversation from one step to the next. It changes what is billed, never what
-// the model reads.
-func attachDiscoveryCacheHints(b *bus.Bus, runID string) error {
-	cacheKey := discoveryPromptCacheKey(runID)
+// conversation from one step to the next and across consecutive runs with the
+// same static prefix. It changes what is billed, never what the model reads.
+func attachDiscoveryCacheHints(b *bus.Bus, tenant, application string, mode computer.SessionMode) error {
 	_, err := bus.OnWaterfall(b, func(ev agent.LLMRequest, next bus.Next[agent.LLMRequest]) agent.LLMRequest {
 		if ev.Request.PromptCacheKey == "" {
-			ev.Request.PromptCacheKey = cacheKey
+			ev.Request.PromptCacheKey = discoveryPromptCacheKey(tenant, application, mode, ev.Request.Tools)
 		}
 		if ev.Request.CachePrefixBlocks == 0 && len(ev.Request.Messages) > 0 && len(ev.Request.Messages[0].Content) > 0 {
 			ev.Request.CachePrefixBlocks = len(ev.Request.Messages[0].Content)
