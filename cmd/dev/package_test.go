@@ -369,8 +369,17 @@ func TestBootstrapRunsOfflineWithoutWorkspaceOrUpstreamModules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fresh offline bootstrap failed: %v\n%s", err, output)
 	}
+	// bootstrap asks the system where it runs, which names the temporary folder
+	// without its links: on macOS /var is one.
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := func(work []byte, root string) bool {
+		return bytes.Contains(work, []byte(strconv.Quote(filepath.Join(root, ".local", "upstream", "Manvi", "manvi"))))
+	}
 	work, err := os.ReadFile(filepath.Join(root, "go.work"))
-	if err != nil || !bytes.Contains(work, []byte(strconv.Quote(filepath.Join(root, ".local", "upstream", "Manvi", "manvi")))) {
+	if err != nil || !names(work, root) && !names(work, real) {
 		t.Fatalf("workspace missing or wrong: %q %v", work, err)
 	}
 	for _, item := range []struct {
